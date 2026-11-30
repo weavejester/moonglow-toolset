@@ -6414,7 +6414,10 @@ fn editors_at_scale() {
             choose.click();
             h.run_steps(3);
             let filter = |n: &egui_kittest::kittest::AccessKitNode<'_>| {
-                n.role() == egui::accesskit::Role::TextInput && n.placeholder() == Some("Filter")
+                n.role() == egui::accesskit::Role::TextInput
+                    && n.placeholder() == Some("Filter")
+                    && !["Filter Module Tree", "Filter Outliner"]
+                        .contains(&n.label().unwrap_or_default().as_str())
             };
             let shown = h.query_all(egui_kittest::kittest::by().predicate(filter)).next().is_some();
             assert!(shown, "{name}: the values' list not open ({table})");

@@ -772,6 +772,19 @@ which open and close every kind at once (their keys, Options ›
 Keyboard's Expand All and Collapse All, work there while the Outliner
 has the arrow keys).
 
+**Filter**, under the header, lists only the objects whose name or tag
+has every word you type, as the Module panel's Filter does. Each kind
+with a match opens, and you can close it again. Its count shows how many
+match ("3 of 46"). Kinds with no match stay in the list, so you can still
+use their eyes. The Filter changes only the list: the area's view still
+shows the same objects. It stays on when you switch to another area, and
+applies to that area too. **Clear Outliner Filter**, the button after the
+field, lists everything again and scrolls to the selected object. If
+nothing is selected, the list goes back to where it was. While the
+Outliner has the arrow keys, Ctrl+F (**Find**) goes to the Filter. There,
+Down goes to the first object found, Escape clears the Filter, and Escape
+again goes back to the rows.
+
 **The eyes** are the area view's Show toggles: one state, two controls.
 Click a kind's eye to hide its objects in the view (the eye is struck
 through, the kind's row turns gray, and its toggle on the area's header goes off), and again to show them; a toggle on

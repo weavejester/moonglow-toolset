@@ -144,9 +144,10 @@ fn apart<'t>(h: &'t Harness<'_, Moonglow>, name: &'t str) -> egui_kittest::Node<
 
 /// Whether `n` is a dropdown's or a list's Filter field (its placeholder
 /// "Filter"), not the module tree's, which says the same and is named
-/// "Filter Module Tree".
+/// "Filter Module Tree", nor the Outliner's, named "Filter Outliner".
 fn list_filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
-    n.placeholder() == Some("Filter") && n.label().as_deref() != Some("Filter Module Tree")
+    n.placeholder() == Some("Filter")
+        && ![Some("Filter Module Tree"), Some("Filter Outliner")].contains(&n.label().as_deref())
 }
 
 fn shoot(h: &mut Harness<'_, Moonglow>, dir: &std::path::Path, name: &str) {
@@ -11939,6 +11940,16 @@ fn shell_outliner() {
     }
     shoot(&mut h, &dir, "shell_outliner_kinds");
     crop(&mut h, "shell_outliner_kinds_crop");
+    // Text typed in its Filter: the kinds with a match are open, and each
+    // kind's count shows how many match.
+    h.get_by_label("Filter Outliner").click();
+    h.step();
+    h.get_by_label("Filter Outliner").type_text("plague");
+    for _ in 0..20 {
+        h.step();
+    }
+    shoot(&mut h, &dir, "shell_outliner_filter");
+    crop(&mut h, "shell_outliner_filter_crop");
 }
 
 #[test]

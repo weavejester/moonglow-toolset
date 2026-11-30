@@ -30,6 +30,11 @@
 //! deletes the object (those chosen with it), Escape hands them back, as
 //! the module tree's.
 //!
+//! A **Filter** under the header lists only the objects whose name or tag
+//! matches, as the module tree's Filter does ([`filter_field`]). Every kind
+//! keeps its row, so its eye can still be clicked. A kind's count shows how
+//! many match ("3 of 46"), and the kinds with a match open as you type.
+//!
 //! Beside a conversation (M4's U15, the Conversation board's) it lists the
 //! conversation's **Bookmarks** ([`bookmarks`]): its header names the
 //! conversation, one group "Bookmarks" with its icon and count holds a row
@@ -48,6 +53,7 @@ use std::collections::BTreeSet;
 
 use egui::Ui;
 use mg_core::ResRef;
+use mg_core::text::Needle;
 use mg_resman::ResKey;
 
 use crate::Moonglow;
@@ -60,6 +66,10 @@ pub const OUTLINER: &str = "Outliner";
 
 /// The Outliner's header's name, apart from the Outliner's own group.
 pub(crate) const OUTLINER_HEADER: &str = "Outliner Header";
+
+/// The Outliner's Filter's name for a screen reader. Its hint is "Filter",
+/// the same as the module tree's.
+const OUTLINER_FILTER: &str = "Filter Outliner";
 
 /// The Outliner's own state (its rows' open states are egui's).
 #[derive(Debug, Default)]
@@ -91,6 +101,9 @@ pub(crate) struct Outliner {
     /// The area listed last: its rows' state (the keys' row, the anchor,
     /// what the keys open) is let go of with another area in front.
     listed_area: Option<ResRef>,
+    /// The area listed and how far it was scrolled before anything was
+    /// typed in the Filter. Clearing the Filter scrolls back to there.
+    unfiltered_offset: Option<(ResRef, f32)>,
     /// The list that has the keys (`Keys::Marks`): a conversation's
     /// bookmarks or a table's columns, the Outliner's or a floating
     /// editor's window's.
@@ -378,6 +391,52 @@ pub(crate) fn window_ui(app: &mut Moonglow, ui: &mut Ui, owner: Owner) {
     }
 }
 
+/// What the Outliner's Filter holds, and what happened to it this frame.
+struct Filtering {
+    filter: Needle,
+    changed: bool,
+    /// Down was pressed in the field, to go to the first match.
+    down: bool,
+}
+
+/// The Outliner's Filter for an area's objects. It works like the module
+/// tree's: Find's keys (Ctrl+F) go to it while the Outliner has the keys
+/// (`here`), Escape clears it, Escape again goes back to the rows, and Down
+/// goes to the first match. The text is kept when another area comes to the
+/// front, and cleared when the module is closed.
+fn filter_field(app: &mut Moonglow, ui: &mut Ui, here: bool) -> Filtering {
+    let id = egui::Id::new("outliner-filter");
+    let mut text = app.buffers.get(&id).cloned().unwrap_or_default();
+    // (The same margins as the module tree's Filter.)
+    let bar = egui::Margin { left: 8, right: 8, top: 4, bottom: 4 };
+    let left = egui::Frame::new()
+        .inner_margin(bar)
+        .show(ui, |ui| {
+            crate::widgets::SearchField::new(egui::Id::new("outliner-filter-field"), &mut text)
+                .icon(mg_uikit::Icon::Filter)
+                .hint("Filter")
+                .name(OUTLINER_FILTER)
+                .clear_tip("Clear the filter")
+                .clear_name("Clear Outliner Filter")
+                .find_when(here)
+                .down()
+                .show(ui)
+                .left
+        })
+        .inner;
+    if left.is_some() {
+        take_keys(app, ui.ctx());
+    }
+    let filter = Needle::new(&text);
+    app.buffers.insert(id, text);
+    let changed = crate::widgets::text_changed(ui, id, filter.as_str());
+    if changed {
+        let changes = egui::Id::new(tree::OUTLINER_FILTER_CHANGES);
+        ui.data_mut(|d| *d.get_temp_mut_or(changes, 0_u64) += 1);
+    }
+    Filtering { filter, changed, down: left == Some(crate::widgets::FilterLeft::Down) }
+}
+
 fn panel(app: &mut Moonglow, ui: &mut Ui) {
     let Some(area) = area(app) else { return };
     let ctx = ui.ctx().clone();
@@ -443,6 +502,13 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
+    let Filtering { filter, changed, down } = filter_field(app, ui, here);
+    let cleared = changed && filter.is_empty();
+    // (The Filter may have hidden the selected object. Once it is cleared,
+    // that object's row is brought into sight.)
+    if cleared {
+        app.outliner.reveal = last.is_some();
+    }
     let shown = crate::area_view::kinds_shown(app, area);
     let menu_commands = app.plugin_menu_commands_cached();
     let in_hand = last.map(|(kind, index)| (kind, index, app.outliner.reveal));
@@ -458,19 +524,27 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     let chosen = (outliner.chosen.len() > 1).then_some(&outliner.chosen);
     let Some(ws) = ws.as_ref() else { return };
     let contents = tree::fresh_contents(area_contents, area_names, ws, game.as_deref(), area);
+    let found = area_names.outliner_finds(area, contents, &filter);
+    let found = found.as_ref().map(|f| f.as_slice());
 
-    let mut rows =
-        egui::ScrollArea::vertical().id_salt("outliner-rows").auto_shrink(false).show(ui, |ui| {
-            mg_uikit::list_rows(ui);
-            // (Its row's arrow 2 px under the header, as the board has it.)
-            ui.add_space(2.0);
-            let look = Look::Outliner { shown, fold };
-            let commands = &menu_commands;
-            tree::contents_ui(
-                ui, area, contents, None, &mut go, in_hand, chosen, &mut keys, commands, look,
-                read_only,
-            )
-        });
+    let mut scroll = egui::ScrollArea::vertical().id_salt("outliner-rows").auto_shrink(false);
+    if cleared && let Some((_, y)) = outliner.unfiltered_offset.filter(|o| o.0 == area) {
+        scroll = scroll.vertical_scroll_offset(y);
+    }
+    let mut rows = scroll.show(ui, |ui| {
+        mg_uikit::list_rows(ui);
+        // (Its row's arrow 2 px under the header, as the board has it.)
+        ui.add_space(2.0);
+        let look = Look::Outliner { shown, fold };
+        let commands = &menu_commands;
+        tree::contents_ui(
+            ui, area, contents, found, &mut go, in_hand, chosen, &mut keys, commands, look,
+            read_only,
+        )
+    });
+    if filter.is_empty() {
+        outliner.unfiltered_offset = Some((area, rows.state.offset.y));
+    }
     let went = rows.inner;
     if went {
         app.outliner.reveal = false;
@@ -490,6 +564,15 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     tree::area_key_rows(&mut listed, area, &keys.listed, 0);
     if std::mem::take(&mut app.outliner.to_first) {
         app.outliner.cursor = listed.first().map(|r| r.0);
+        app.outliner.cursor_moved = true;
+        ctx.request_repaint();
+    }
+    // Down from the Filter: to the first object it finds in an open kind,
+    // or to the first row if there is none or nothing is typed.
+    if down {
+        let object = |at: &TreeAt| !filter.is_empty() && matches!(at, TreeAt::Object(..));
+        let first = listed.iter().map(|r| r.0).find(object);
+        app.outliner.cursor = first.or(listed.first().map(|r| r.0));
         app.outliner.cursor_moved = true;
         ctx.request_repaint();
     }

@@ -551,7 +551,7 @@ fn a_click_on_a_row_leaves_the_outliner_still() {
     rest(&mut h);
     // A row cut by the Outliner's foot, its middle in sight (the rows
     // scrolled by the wheel so far as to make one so).
-    let foot = HEIGHT - 24.0;
+    let foot = h.get_by_label(mg_ui::OUTLINER).rect().bottom();
     let spanning = |h: &Harness<'_, Moonglow>| {
         (h.get_by_label(mg_ui::OUTLINER).query_all_by_label_contains("tag CHEST_"))
             .find(|n| n.rect().top() < foot - 1.0 && n.rect().bottom() > foot + 1.0)
@@ -787,8 +787,163 @@ fn the_outliner_folds_to_its_header_in_the_least_window() {
     until(&mut h, "its rows back", |h| outliner_row(h, "3 placeables").is_some());
 }
 
+/// Types `text` into the Outliner's Filter, and waits for what it shows.
+fn type_into_outliner_filter(h: &mut Harness<'_, Moonglow>, text: &str) {
+    in_outliner(h, OUTLINER_FILTER).click();
+    settle(h);
+    in_outliner(h, OUTLINER_FILTER).type_text(text);
+    settle(h);
+}
+
+/// The Filter lists only the objects whose name or tag matches, whatever
+/// the case. It opens their kinds, which can be closed again, and every
+/// kind keeps its row and its eye. With no match, no object is listed. The
+/// module tree is left as it was. Clearing the Filter lists everything.
+#[test]
+fn the_filter_lists_only_the_objects_it_finds() {
+    let Some((mut h, area)) = outliner_harness("outliner-filter", 12) else { return };
+    type_into_outliner_filter(&mut h, "chest_1");
+    until(&mut h, "the two found", |h| outliner_row(h, "tag CHEST_11").is_some());
+    assert!(outliner_row(&h, "tag CHEST_10").is_some());
+    assert!(outliner_row(&h, "tag CHEST_01").is_none(), "left out");
+    assert!(expanded(&in_outliner(&h, "2 of 12 placeables")));
+    let none = in_outliner(&h, "0 of 2 waypoints");
+    assert_eq!(none.accesskit_node().data().is_expanded(), None, "no arrow");
+    in_outliner(&h, "0 creatures");
+    assert!(h.query_by_label("Areas (1)").is_some(), "the module tree is not filtered");
+    // A kind with no match still has its eye.
+    in_outliner(&h, "Show Waypoints").click();
+    let shown =
+        |h: &Harness<'_, Moonglow>| h.state().area_views[&area].show[ObjectKind::Waypoint.index()];
+    until(&mut h, "hidden", |h| !shown(h));
+    // A kind it opened can be closed, and stays closed until the Filter
+    // changes.
+    in_outliner(&h, "2 of 12 placeables").click();
+    until(&mut h, "closed", |h| !expanded(&in_outliner(h, "2 of 12 placeables")));
+    settle(&mut h);
+    assert!(!expanded(&in_outliner(&h, "2 of 12 placeables")), "still closed");
+    type_into_outliner_filter(&mut h, "1");
+    until(&mut h, "opened again", |h| {
+        outliner_row(h, "1 of 12 placeables").is_some_and(|n| expanded(&n))
+    });
+    assert!(outliner_row(&h, "tag CHEST_10").is_none(), "narrowed to CHEST_11");
+    // No match: no object is listed, rather than all of them.
+    type_into_outliner_filter(&mut h, "nothing");
+    until(&mut h, "none found", |h| outliner_row(h, "0 of 12 placeables").is_some());
+    assert!(outliner_row(&h, "tag CHEST_").is_none());
+    h.get_by_label("Clear Outliner Filter").click();
+    until(&mut h, "all listed", |h| {
+        h.get_by_label(mg_ui::OUTLINER).query_by_label("12 placeables").is_some()
+    });
+    settle(&mut h);
+    assert!(outliner_row(&h, "of 12 placeables").is_none());
+    assert!(h.query_by_label("Clear Outliner Filter").is_none());
+}
+
+/// What the Filter finds follows an edit and its Undo. The Filter keeps its
+/// text when another area comes to the front, and filters that area.
+#[test]
+fn the_filter_follows_an_edit_and_the_area_in_front() {
+    let app = outliner_app_with("outliner-filter-areas", 3, Mode::Floating, true);
+    let Some((mut h, area, other)) = app else { return };
+    type_into_outliner_filter(&mut h, "renamed");
+    until(&mut h, "none found", |h| outliner_row(h, "0 of 3 placeables").is_some());
+    let tag = mg_edit::Edit::SetField {
+        key: ResKey::new(area, ResType::GIT),
+        path: mg_edit::GffPath::root().item("Placeable List", 1),
+        label: "Tag".into(),
+        value: Some(mg_gff::Value::String(b"RENAMED".to_vec())),
+    };
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("Tag", vec![tag])));
+    until(&mut h, "found once renamed", |h| outliner_row(h, "1 of 3 placeables").is_some());
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    until(&mut h, "not after Undo", |h| outliner_row(h, "0 of 3 placeables").is_some());
+    // The other area, with the same Filter.
+    h.get_by_label("Clear Outliner Filter").click();
+    settle(&mut h);
+    type_into_outliner_filter(&mut h, "chest_02");
+    until(&mut h, "its row", |h| outliner_row(h, "tag CHEST_02").is_some());
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Area(other.unwrap())));
+    until(&mut h, "the other area filtered", |h| {
+        outliner_row(h, "0 waypoints").is_some()
+            && outliner_row(h, "1 of 3 placeables").is_some_and(|n| expanded(&n))
+            && outliner_row(h, "tag CHEST_02").is_some()
+    });
+    assert!(outliner_row(&h, "tag CHEST_01").is_none());
+}
+
+/// Selecting an object the Filter hides leaves the window at rest, whether
+/// the Filter hides its whole kind or only that object. Clearing the Filter
+/// brings the selected object's row into sight.
+#[test]
+fn an_object_the_filter_hides_is_shown_once_it_is_cleared() {
+    let Some((mut h, area)) = outliner_harness("outliner-filter-hidden", 40) else { return };
+    for (typed, count) in [("nothing", "0 of 40 placeables"), ("chest_01", "1 of 40 placeables")] {
+        in_outliner(&h, "Collapse All").click();
+        settle(&mut h);
+        type_into_outliner_filter(&mut h, typed);
+        until(&mut h, "filtered", |h| outliner_row(h, count).is_some());
+        let hidden = vec![(ObjectKind::Placeable, 39)];
+        h.state_mut().area_views.get_mut(&area).unwrap().selection = hidden;
+        // (The window comes to rest: it isn't repainting every frame.)
+        let started = std::time::Instant::now();
+        loop {
+            h.step();
+            let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            if !delay.is_zero() {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 10, "{typed}: the window never rests");
+        }
+        assert!(outliner_row(&h, "tag CHEST_39").is_none(), "{typed}: hidden");
+        h.get_by_label("Clear Outliner Filter").click();
+        until(&mut h, "the row marked", |h| {
+            outliner_row(h, "tag CHEST_39").is_some_and(|n| selected(&n))
+        });
+        h.state_mut().area_views.get_mut(&area).unwrap().selection.clear();
+        settle(&mut h);
+    }
+}
+
+/// The Filter's keys: Find's (Ctrl+F) go to it while the Outliner has the
+/// keys, Down goes to the first object it finds, Escape clears it, and
+/// Escape again goes back to the rows.
+#[test]
+fn the_filter_s_keys() {
+    let Some((mut h, area)) = outliner_harness("outliner-filter-keys", 12) else { return };
+    let keys = |h: &Harness<'_, Moonglow>| mg_ui::palette_view::arrow_keys_are(&h.ctx);
+    let focused = |h: &Harness<'_, Moonglow>| in_outliner(h, OUTLINER_FILTER).is_focused();
+    in_outliner(&h, "12 placeables").click();
+    until(&mut h, "the keys", |h| keys(h) == "Outliner");
+    // (Away from the view, which takes the keys back while the pointer is
+    // in it.)
+    h.hover_at(egui::pos2(600.0, 20.0));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    until(&mut h, "the Filter focused", focused);
+    in_outliner(&h, OUTLINER_FILTER).type_text("chest_1");
+    until(&mut h, "found", |h| {
+        outliner_row(h, "2 of 12 placeables").is_some() && outliner_row(h, "tag CHEST_10").is_some()
+    });
+    settle(&mut h);
+    h.key_press(egui::Key::ArrowDown);
+    until(&mut h, "the first found", |h| {
+        outliner_row(h, "tag CHEST_10").is_some_and(|n| selected(&n))
+    });
+    assert!(!focused(&h) && keys(&h) == "Outliner");
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "gone to", |h| selection(h, area) == [(ObjectKind::Placeable, 10)]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    until(&mut h, "the Filter focused again", focused);
+    h.key_press(egui::Key::Escape);
+    until(&mut h, "cleared", |h| outliner_row(h, "of 12 placeables").is_none());
+    assert!(focused(&h), "still in the field");
+    h.key_press(egui::Key::Escape);
+    until(&mut h, "back in the rows", |h| !focused(h) && keys(h) == "Outliner");
+    assert_eq!(selection(&h, area), [(ObjectKind::Placeable, 10)], "the selection kept");
+}
+
 /// Tab goes through the Outliner by named stops only (its header's
-/// buttons, each kind's row and eye, an object's row), in order; Space
+/// buttons, its Filter, each kind's row and eye, an object's row), in order; Space
 /// and Enter on a focused eye hide and show its kind.
 #[test]
 fn tab_goes_through_the_outliner_by_named_stops() {
@@ -816,6 +971,7 @@ fn tab_goes_through_the_outliner_by_named_stops() {
     // (A kind with nothing placed: its eye alone, its row no stop.)
     let order = [
         "Collapse All",
+        OUTLINER_FILTER,
         "Show Creatures",
         "Show Doors",
         "Show Encounters",

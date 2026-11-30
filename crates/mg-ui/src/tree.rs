@@ -61,6 +61,9 @@ pub(crate) struct AreaNames {
     groups: Option<Groups>,
     /// What the Filter finds, kept while it has the same typed.
     filtered: Filtered,
+    /// What the Outliner's Filter finds, with the area and the text it was
+    /// found for. Kept so that the area isn't searched again every frame.
+    outliner_found: Option<(ResRef, String, Arc<Vec<Order>>)>,
     /// Set once every area in `ws.module` has been read into `app.area_contents`
     /// for `(ws.identity(), ws.revision(), ws.module.len())`, avoiding repeated
     /// per-frame `ResType::ARE` scans while the Filter is active.
@@ -107,12 +110,18 @@ fn found_in(contents: &AreaContents, filter: &Needle) -> Option<Vec<Order>> {
     if filter.is_empty() {
         return None;
     }
-    let found: Vec<Order> = (contents.iter())
+    let found = matches_in(contents, filter);
+    found.iter().any(|f: &Order| !f.is_empty()).then_some(found)
+}
+
+/// The placed objects of an area whose name or tag matches `filter`, as a
+/// list for each kind. A kind with no matches has an empty list.
+fn matches_in(contents: &AreaContents, filter: &Needle) -> Vec<Order> {
+    (contents.iter())
         .map(|c| {
             (c.order.iter().copied()).filter(|&i| filter.finds_folded(&c.rows[i].sought)).collect()
         })
-        .collect();
-    found.iter().any(|f: &Order| !f.is_empty()).then_some(found)
+        .collect()
 }
 
 /// What a resource's stored data is told apart by, for what was read from
@@ -415,8 +424,33 @@ impl AreaNames {
     /// in it is looked for again.
     fn read_again(&mut self, area: ResRef) {
         self.filtered.areas.remove(&area);
+        self.outliner_found.take_if(|f| f.0 == area);
         self.areas_all_read = None;
         self.reads += 1;
+    }
+
+    /// What the Outliner's Filter finds in `area`, or `None` if nothing is
+    /// typed. If nothing matches, every kind's list is empty. (The module
+    /// tree's [`found_in`] gives `None` there, and the area is listed whole.)
+    pub(crate) fn outliner_finds(
+        &mut self,
+        area: ResRef,
+        contents: &AreaContents,
+        filter: &Needle,
+    ) -> Option<Arc<Vec<Order>>> {
+        if filter.is_empty() {
+            self.outliner_found = None;
+            return None;
+        }
+        if let Some((a, typed, found)) = &self.outliner_found
+            && *a == area
+            && typed == filter.as_str()
+        {
+            return Some(found.clone());
+        }
+        let found = Arc::new(matches_in(contents, filter));
+        self.outliner_found = Some((area, filter.as_str().to_string(), found.clone()));
+        Some(found)
     }
 
     pub(crate) fn info(
@@ -826,7 +860,10 @@ pub(crate) fn contents_ui(
                 None if tags => tagged_order.clone(),
                 None => order.clone(),
             };
-            let count = if filtered {
+            // (A kind with nothing placed stays "0" in the Outliner, not
+            // "0 of 0".)
+            let counts_found = filtered && !(outliner && rows.is_empty());
+            let count = if counts_found {
                 format!("{} of {}", shown.len(), rows.len())
             } else {
                 rows.len().to_string()
@@ -834,7 +871,11 @@ pub(crate) fn contents_ui(
             // (Named with its count, as its row shows them: "Creatures
             // (46)", "Creatures (3 of 46)"; the Outliner's "46 creatures",
             // apart from the tree's beside it.)
+            // (With a filter, the Outliner's is "3 of 46 creatures".)
             let title = match outliner {
+                true if counts_found => {
+                    format!("{} of {}", shown.len(), kind_count(*kind, rows.len()))
+                }
                 true => kind_count(*kind, rows.len()),
                 false => format!("{} ({count})", kind.label()),
             };
@@ -845,6 +886,10 @@ pub(crate) fn contents_ui(
             if shown.is_empty() && outliner {
                 // (A row with its count and its eye, without an arrow:
                 // nothing to open.)
+                // (If the filter hides the object to scroll to, there is
+                // nothing to wait for. Otherwise the Outliner would repaint
+                // every frame until the filter changed.)
+                went |= filtered && in_hand.is_some_and(|(k, _, go_to)| k == *kind && go_to);
                 let row = mg_uikit::TreeRow::new(kind.label()).kind_icon(icon).count(&count);
                 let row = row.label(&title).quiet(!seen).sense(egui::Sense::hover());
                 let row = row.eye(seen, eye_name, eye_tip).show_parts(ui);
@@ -894,10 +939,15 @@ pub(crate) fn contents_ui(
             // of what is typed, and can be closed after: it was held open,
             // a click on its arrow undone the next frame, a builder's
             // report.)
-            let opened_for = egui::Id::new(("tree-kind-filter", area, *kind));
+            // (The Outliner's Filter counts its own changes.)
+            let (opened_for, changes) = match outliner {
+                true => ("outliner-kind-filter", OUTLINER_FILTER_CHANGES),
+                false => ("tree-kind-filter", "tree-filter-changes"),
+            };
+            let opened_for = egui::Id::new((opened_for, area, *kind));
             let newly_found = filtered
                 && ui.data_mut(|d| {
-                    let now = d.get_temp::<u64>(egui::Id::new("tree-filter-changes"));
+                    let now = d.get_temp::<u64>(egui::Id::new(changes));
                     let was = d.get_temp::<Option<u64>>(opened_for);
                     d.insert_temp(opened_for, now);
                     was != Some(now)
@@ -1266,6 +1316,10 @@ fn well_target(ui: &Ui, rect: egui::Rect, center: bool) -> bool {
     ui.data_mut(|d| d.insert_temp(egui::Id::new("tree-well-target"), target));
     true
 }
+
+/// The id of the number of times the Outliner's Filter has changed. Each
+/// change opens the kinds with a match once ([`contents_ui`]).
+pub(crate) const OUTLINER_FILTER_CHANGES: &str = "outliner-filter-changes";
 
 /// The Module panel's name: the group its body is in (its Filter and the
 /// tree), apart from the Left Dock's tab bar (whose Module Properties is a

@@ -1656,11 +1656,16 @@ pub(crate) fn icon_drawn(
 /// empty, as a dropdown's does).
 pub(crate) const TREE_FILTER: &str = "Filter Module Tree";
 
+/// The Outliner's Filter's accessible name. It says "Filter" while empty
+/// too.
+pub(crate) const OUTLINER_FILTER: &str = "Filter Outliner";
+
 /// Whether `n` is a dropdown's or a list's Filter field (its placeholder
 /// "Filter"), not the module tree's (which says the same, named
-/// [`TREE_FILTER`]).
+/// [`TREE_FILTER`]), nor the Outliner's ([`OUTLINER_FILTER`]).
 pub(crate) fn list_filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
-    n.placeholder() == Some("Filter") && n.label().as_deref() != Some(TREE_FILTER)
+    n.placeholder() == Some("Filter")
+        && ![Some(TREE_FILTER), Some(OUTLINER_FILTER)].contains(&n.label().as_deref())
 }
 
 /// Whether `n` is the module tree's Filter field.

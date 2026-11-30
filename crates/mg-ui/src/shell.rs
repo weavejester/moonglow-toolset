@@ -3035,6 +3035,10 @@ pub(crate) const OVER_TYPES_HIGH: f32 = 412.0;
 pub(crate) const OVER_FACTIONS_HIGH: f32 = 452.0;
 /// The Outliner's least height: its header and four rows.
 pub(crate) const OUTLINER_LEAST: f32 = 116.0;
+/// The height of the Outliner's Filter beside an area, with its margins
+/// and the gap under it. It is added to [`OUTLINER_LEAST`] so that there is
+/// still room for four rows.
+pub(crate) const OUTLINER_FILTER_HIGH: f32 = 34.0;
 
 /// The Left Dock's least width: its tab bar's tabs as icons and the
 /// Module panel's four header buttons, side by side (the tabs' words
@@ -4527,8 +4531,10 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
             // (A dock too short for both at their least: the Outliner
             // folds to its header first, the panel over it keeping at
             // least its own least, and the seam rests.)
-            let folded = outliner && whole - MODULE_PANEL_LEAST < OUTLINER_LEAST;
-            let most = (whole - OUTLINER_LEAST).max(MODULE_PANEL_LEAST);
+            let filter = crate::outliner::area(app).map_or(0.0, |_| OUTLINER_FILTER_HIGH);
+            let least = OUTLINER_LEAST + filter;
+            let folded = outliner && whole - MODULE_PANEL_LEAST < least;
+            let most = (whole - least).max(MODULE_PANEL_LEAST);
             let range = MODULE_PANEL_LEAST..=most;
             // (The board's seam where none is chosen: 496, 760 in a wide
             // window, GalleryWide's.)
