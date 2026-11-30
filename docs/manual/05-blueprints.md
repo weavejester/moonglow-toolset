@@ -3,7 +3,7 @@ type: Manual Page
 title: Blueprints
 description: Blueprints - the palettes in the Right Dock (types, Standard and Custom, search, List and Gallery, Group by, categories, the right-click menu), the Appearance Gallery, the blueprint editors (header with OK and Cancel, the page list and pages on one scroll, sections in columns, each kind's pages including a creature's Sound set and Faction on Basic), the wizards, Update Instances, and instances in the Properties panel.
 tags: [manual, blueprints, palettes]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-25T20:08:28Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-30T00:50:19Z }
 ---
 
 # Blueprints
@@ -158,7 +158,9 @@ top. The game's categories are the starting point; with a change the
 module gets a list of its own, kept in the module (`placeablepal.itp` for
 placeables, and so on: the palette skeleton that content packs ship in
 their haks), and the blueprints' Category lists and the custom palette
-follow it.
+follow it. A new category takes the list's next free number (one a
+removed category had is given again only once the later ones are
+taken), up to 255 categories in all.
 - **Drag a row** to move it: onto another's upper half to go before it,
   onto its lower half to go after it, or into it if it is a group; held
   near the list's top or bottom, it scrolls the list, as the wheel does
@@ -258,7 +260,10 @@ the dock), and not while something is dragged. In a window 2560
 points wide or more, the Gallery's column of the Right Dock is 480
 points wide (drag the line between the columns to change it; that
 width is kept). The pictures are made a few at a time as they come
-into sight, and only those in sight and the row after them. A shield is pictured from its front (its model
+into sight, and only those in sight and the row after them. Each is pictured from its front, a little to the
+side: a creature from the side it faces, a placeable from the side it
+faces at Bearing 0 (south, as the game and Aurora show it; the
+Preview opens on the same side), a shield from its front (its model
 faces its bearer), and a thing made for a wall from the side that
 shows it; the light goes round with the view. Each fills its picture
 as it stands, a long or tall thing too (a dragon, a banner).
@@ -332,7 +337,7 @@ whose header holds **Placeables**, **Creatures** and **Doors** (which
 table's appearances), **Find**, the size slider and the count ("838
 appearances (appearance.2da)", or "12 of 838" while Find narrows it;
 where the tab is narrow, the slider and the count go into the header's
-**⋯** (More)); under it a line says what a click does, with **Use
+**…** (More)); under it a line says what a click does, with **Use
 the Selection** where it was opened for one object (with a placeable
 selected in the area and the Placeables shown: "A click takes a
 placeable to place. Right click gives it to the 1 placeable
@@ -482,7 +487,11 @@ blueprint's stack: uncheck it to keep it).
 New blueprints come from the **Wizards** menu (or the palette's **New…**). Each
 type's wizard asks what Aurora's asks (the base item for an item, the
 appearance for a placeable, the classes for a creature…), a palette
-category and a name, then opens the new blueprint's properties. The Name
+category and a name, then makes the blueprint, and opens its Properties
+where the last page's **Launch Properties Dialog** box is checked
+(unchecked at first but in the Sound Wizard and in one the Appearance
+Gallery's double click opens; checked in every wizard with Tools › Options › General › [**Open a new blueprint's
+Properties**](10-options.md) on). The Name
 page shows the ResRef and Tag the blueprint gets, made from the name as
 Aurora makes them (after [your builder code](03-modules.md#your-builder-code),
 in a project where you have one): type others there to choose your own.
@@ -490,6 +499,19 @@ A ResRef the module has already is refused there; one taken between that
 page and **Finish** gives the next free one from it, and no blueprint is
 replaced. The Creature Wizard offers the racial types that have a name,
 and a monster's portraits whatever its gender.
+
+The wizards' lists of one choice (the Area Wizard's tilesets, the Creature Wizard's
+racial types, classes and factions, the Item Wizard's item types and the Store
+Wizard's stores) take the keys of a list box while they have the keyboard: **Up** and
+**Down** move the choice by one, **Home** and **End** go to the first and the last,
+**Page Up** and **Page Down** move it a page, and letters typed in quick succession (a
+pause of a second starts over) go to the first row that begins with them; the same
+letter again goes round the rows that begin with it. The choice is scrolled into sight.
+A click on the list gives it the keyboard, as does a page's opening where it has no
+text field; on the Area Wizard's first page the name field has the keyboard first, so
+typing there never moves the list, and **Down** (or **Up**, **Page Down**, **Page Up**)
+in the field goes on into the list. In the Store Wizard, **Down** from the search field
+does the same. A double click still goes on.
 
 Each wizard (the Creature Wizard and the blueprint wizards) shows a step
 list at its left ("Step N of M", with a check on the steps done, the
@@ -863,7 +885,7 @@ Shared parts:
   model is one header row:
   **Animation**, **Play** or **Pause**, **Frame**, the **Lights**,
   **Shadow** and **Shaders** switches and **Export Files…**, with what
-  has no room in its **⋯** (More), and **Pop Out**, always there; the
+  has no room in its **…** (More), and **Pop Out**, always there; the
   panel's own header says the model's name, its nodes, meshes and parts
   and its supermodel. The Status Bar gives the view's ways beside it:
   Drag to turn the view, Right Drag or Middle Drag to move it, Wheel to
@@ -975,12 +997,14 @@ that names none, or one portraits.2da lacks, leaves the portrait as it is.
   parts, it gets them (each 1, no belt or shoulders) and head 1 in the
   same step, since the game draws no body without them. A head of 0, or
   none, is no head: the game draws the neck alone. **Pop
-  Out**, in the Preview's **⋯** (More), moves the model to a tab or window of its
+  Out**, in the Preview's **…** (More), moves the model to a tab or window of its
   own (to keep elsewhere); the panel says so, and **Bring Back** returns
   it there.
 - **Feats** shows the feats the creature has beside the list to choose
   from, under **Assigned**; a feat's remove button (**Remove** and its
-  name) takes it away.
+  name) takes it away. As in Aurora, **OK** writes the creature's feats
+  in the order of their names, whether or not anything changed (one step
+  of Undo of its own).
 - **Feats** and **Spells** are found by name (**Find**) and by category:
   the toolset's categories of feats (combat, defensive, magical…), and
   spells' talent categories (harmful ranged, beneficial healing…).

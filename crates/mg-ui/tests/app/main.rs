@@ -7,6 +7,9 @@
 //! module of its subject; what several share goes in `common`.
 
 mod common;
+// (Moonglow's cache folder the tests' own, set before `main`.)
+#[path = "../support/own_cache.rs"]
+mod own_cache;
 
 mod appearance_tab;
 mod area_header;
@@ -32,11 +35,13 @@ mod dock_pictures;
 mod dock_tabs;
 mod drawing;
 mod fields;
+mod find_in_palette;
 mod focus_frames;
 mod form_columns;
 mod form_pages;
 mod free_doors;
 mod galleries;
+mod gallery_creature;
 mod gallery_keys;
 mod game_data_holders;
 mod gpu_memory;
@@ -49,8 +54,10 @@ mod journal_factions;
 mod lists_together;
 mod looks;
 mod menus;
+mod minimized_windows;
 mod module_panel;
 mod modules;
+mod new_blueprint_properties;
 mod nui_panels;
 mod open_editors;
 mod options_and_keys;
@@ -59,6 +66,7 @@ mod outline_color;
 mod outliner;
 mod palettes;
 mod part_emitters;
+mod player_light;
 mod plugin_kinds;
 mod plugins;
 mod preview_panel;
@@ -66,22 +74,28 @@ mod projects;
 mod properties_panel;
 mod quick_open;
 mod read_only;
+mod recent_modules;
 mod renderer_check;
 mod resources;
 mod resources_panel;
 mod right_dock;
 mod script_bottom;
+mod script_find;
 mod script_header;
 mod script_keys;
 mod scripts;
 mod search;
+mod selection_boxes;
 mod shell;
+mod shift_height;
+mod sky_box_gallery;
 mod sounds;
 mod status_bar;
 mod status_hints;
 mod table_panels;
 mod tables;
 mod talk_panels;
+mod test_module_local;
 mod tile_edges;
 mod tile_properties;
 mod tiles;
@@ -96,6 +110,7 @@ mod updates;
 mod welcome;
 mod window_pane_sizes;
 mod windows;
+mod wizard_keys;
 mod yields;
 
 /// A file of this folder not named above as a module is not compiled: its

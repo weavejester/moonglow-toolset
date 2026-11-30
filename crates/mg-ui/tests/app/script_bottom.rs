@@ -79,7 +79,7 @@ fn switch(h: &mut Harness<'_, Moonglow>, name: &str) {
 /// The cursor of `key`'s editor (characters: where it is, where the
 /// selection began).
 fn cursor_of(h: &Harness<'_, Moonglow>, key: ResKey) -> Option<(usize, usize)> {
-    let state = egui::text_edit::TextEditState::load(&h.ctx, egui::Id::new(("script", key)))?;
+    let state = egui::text_edit::TextEditState::load(&h.ctx, egui::Id::unique(("script", key)))?;
     let r = state.cursor.char_range()?;
     Some((r.primary.index.into(), r.secondary.index.into()))
 }
@@ -281,7 +281,7 @@ fn an_error_has_a_wavy_underline_and_the_status_bar_says_it() {
         let wave = &painted[0];
         // Under the line's own text, `int n = 1 +;`, from its first
         // character to after its last.
-        let editor = h.ctx.read_response(egui::Id::new(("script", key))).unwrap().rect;
+        let editor = h.ctx.read_response(egui::Id::unique(("script", key))).unwrap().rect;
         let (left, right) = (wave[0].x, wave.last().unwrap().x);
         assert!(left > editor.left() + 20.0, "after the indentation: {left} in {editor:?}");
         let char_w = (right - left) / "int n = 1 +;".len() as f32;
@@ -373,7 +373,7 @@ fn a_floating_script_under_the_pointer_has_the_status_bar_s_count_and_message() 
     let key = keys[0];
     settle(&mut h);
     assert!(h.state().script_error_for_test(key).is_some(), "the check found its error");
-    let editor = h.ctx.read_response(egui::Id::new(("script", key))).unwrap().rect;
+    let editor = h.ctx.read_response(egui::Id::unique(("script", key))).unwrap().rect;
     let bar = |h: &Harness<'_, Moonglow>| {
         let said = h.state().status_said();
         let count = said.iter().any(|s| s == "Line 1, column 1");
@@ -561,7 +561,7 @@ fn a_small_script_window_keeps_two_thirds_for_its_code() {
         let room = leaf.rect.height();
         let pane = window_pane(&h, keys[0]);
         let pane_high = leaf.rect.bottom() - pane.top();
-        let editor = h.ctx.read_response(egui::Id::new(("script", keys[0]))).unwrap().rect;
+        let editor = h.ctx.read_response(egui::Id::unique(("script", keys[0]))).unwrap().rect;
         assert!(pane_high <= room / 3.0 + 2.0, "{high}: the pane {pane_high} of {room}");
         assert!(pane_high >= 26.0, "{high}: its tab bar at least: {pane_high}");
         assert!(editor.top() < pane.top(), "{high}: the code above it");
@@ -786,7 +786,7 @@ fn end_of_file_and_include_errors_are_underlined_and_said_in_either_host() {
             settle(&mut h);
             let at = mg_ui::script_tools::line_start(text, line);
             assert_eq!(cursor_of(&h, key), Some((at, at)), "{mode:?} {key}: to line {line}");
-            let editor = h.ctx.read_response(egui::Id::new(("script", key))).unwrap().rect;
+            let editor = h.ctx.read_response(egui::Id::unique(("script", key))).unwrap().rect;
             assert!(editor.contains(wave[0]), "{mode:?} {key}: in its editor");
         }
     }
@@ -1618,6 +1618,7 @@ fn a_name_s_declaration_shows_in_a_tip() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -40.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.hover_at(egui::pos2(1.0, 1.0));
@@ -1741,4 +1742,141 @@ fn closing_a_dirty_script_tab_asks_to_save_and_dont_save_drops_edits() {
         Some("void main()\n{\n}\n"),
         "dirty buffer discarded on Don't Save"
     );
+}
+
+/// A floating script's Reference narrows to [`mg_ui::SCRIPT_PANE_LEAST`],
+/// its names cut short, not to the longest name nor the docks' least (a
+/// builder's report on 5.5.0); it still opens at the docks' least.
+#[test]
+fn a_script_window_s_reference_narrows_past_its_names() {
+    let (mut h, keys) = scripts_window(
+        Mode::Floating,
+        "ui-script-pane-least",
+        &[("aaa", "void main()\n{\n}\n")],
+        1600.0,
+    );
+    let leaf = |h: &Harness<'_, Moonglow>, key: ResKey| {
+        let at = h.state().dock.find_tab(&Tab::Script(key)).unwrap();
+        h.state().dock.iter_leaves().find(|(p, _)| p.surface == at.surface).unwrap().1.rect
+    };
+    let side = |h: &Harness<'_, Moonglow>, key: ResKey| {
+        let window = leaf(h, key);
+        let left = (h.get_all_by_label(mg_ui::SCRIPT_REFERENCE))
+            .map(|g| g.get_by_role(egui::accesskit::Role::TextInput).rect().left() - 8.0)
+            .find(|l| window.x_range().contains(*l))
+            .expect("its Reference");
+        window.right() - left
+    };
+    own_window(&mut h, &Tab::Script(keys[0]), egui::pos2(60.0, 60.0), egui::vec2(1000.0, 700.0));
+    settle(&mut h);
+    let wide = side(&h, keys[0]);
+    assert!((wide - mg_ui::RIGHT_DOCK_LEAST).abs() < 4.0, "opens at the docks' least: {wide}");
+    let edge = leaf(&h, keys[0]).right() - wide;
+    let y = leaf(&h, keys[0]).center().y;
+    drag(&mut h, egui::pos2(edge, y), egui::pos2(edge + 400.0, y));
+    settle(&mut h);
+    let thin = side(&h, keys[0]);
+    assert!((thin - mg_ui::SCRIPT_PANE_LEAST).abs() < 4.0, "as thin as its least: {thin}");
+    // Docked (As Tabs): the Right Dock, holding Reference alone, too.
+    let (mut h, _) = scripts_window(
+        Mode::Tabs,
+        "ui-script-dock-least",
+        &[("aaa", "void main()\n{\n}\n")],
+        1600.0,
+    );
+    settle(&mut h);
+    let dock = |h: &Harness<'_, Moonglow>| {
+        let body = h.get_by_label(mg_ui::SCRIPT_REFERENCE);
+        let left = body.get_by_role(egui::accesskit::Role::TextInput).rect().left() - 8.0;
+        h.ctx.content_rect().right() - left
+    };
+    let wide = dock(&h);
+    assert!(wide >= mg_ui::RIGHT_DOCK_LEAST - 4.0, "opens no narrower than the docks': {wide}");
+    let edge = h.ctx.content_rect().right() - wide;
+    let y = h.ctx.content_rect().center().y;
+    drag(&mut h, egui::pos2(edge, y), egui::pos2(edge + 600.0, y));
+    settle(&mut h);
+    let thin = dock(&h);
+    // (Its filter set in a few points more by the dock's frame.)
+    assert!((thin - mg_ui::SCRIPT_PANE_LEAST).abs() < 10.0, "the dock as thin: {thin}");
+}
+
+/// The Reference Pane switch at the script header's right end, and View ›
+/// Reference Pane, hide a script's Reference and show it again, for
+/// every script, kept in the settings; Help stays, under the text.
+#[test]
+fn the_reference_pane_is_shown_and_hidden() {
+    let (mut h, keys) = scripts_window(
+        Mode::Floating,
+        "ui-script-pane-hide",
+        &[("aaa", "void main()\n{\n}\n")],
+        1600.0,
+    );
+    own_window(&mut h, &Tab::Script(keys[0]), egui::pos2(60.0, 60.0), egui::vec2(1000.0, 700.0));
+    settle(&mut h);
+    let shown = |h: &Harness<'_, Moonglow>| h.query_by_label(mg_ui::SCRIPT_REFERENCE).is_some();
+    assert!(shown(&h));
+    let switch = || "Reference Pane";
+    let helps = h.query_all_by_label("Help").count();
+    h.get_by_label(mg_ui::SCRIPT_HEADER).get_by_label(switch()).click();
+    settle(&mut h);
+    assert!(!shown(&h), "hidden by the header's switch");
+    assert_eq!(h.query_all_by_label("Help").count(), helps, "Help stays");
+    assert!(h.state().settings.hide_script_reference, "kept in the settings");
+    assert!(h.state().settings.saved_text().contains("hide_script_reference:true"));
+    menu_command(&mut h, "View", "Reference Pane");
+    settle(&mut h);
+    assert!(shown(&h), "shown by View › Reference Pane");
+    assert!(!h.state().settings.hide_script_reference);
+    // Docked (As Tabs): the Right Dock's Reference goes too.
+    let (mut h, _) = scripts_window(
+        Mode::Tabs,
+        "ui-script-pane-hide-docked",
+        &[("aaa", "void main()\n{\n}\n")],
+        1600.0,
+    );
+    settle(&mut h);
+    assert!(shown(&h));
+    menu_command(&mut h, "View", "Reference Pane");
+    settle(&mut h);
+    assert!(!shown(&h), "the Right Dock's Reference hidden");
+}
+
+/// Two scripts in windows of their own: Ctrl+F, their texts without the
+/// keys, opens Find on the one whose header was pressed last, the other's
+/// window under the pointer or not.
+#[test]
+fn ctrl_f_finds_in_the_script_pressed_last() {
+    let (mut h, keys) = scripts_window(
+        Mode::Floating,
+        "ui-script-ctrl-f-two",
+        &[("aaa", "void main()\n{\n}\n"), ("bbb", "void main()\n{\n}\n")],
+        1600.0,
+    );
+    own_window(&mut h, &Tab::Script(keys[0]), egui::pos2(20.0, 60.0), egui::vec2(450.0, 500.0));
+    own_window(&mut h, &Tab::Script(keys[1]), egui::pos2(500.0, 60.0), egui::vec2(450.0, 500.0));
+    settle(&mut h);
+    let header_at = |h: &Harness<'_, Moonglow>, left: bool| {
+        let rects = h.get_all_by_label(mg_ui::SCRIPT_HEADER).map(|n| n.rect());
+        let mut rects: Vec<egui::Rect> = rects.collect();
+        rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        if left { rects[0] } else { rects[rects.len() - 1] }
+    };
+    for (left, key) in [(true, keys[0]), (false, keys[1]), (true, keys[0])] {
+        h.state_mut().script_tools.search.open = false;
+        settle(&mut h);
+        let header = header_at(&h, left);
+        click_pos(&h, header.left_center() + egui::vec2(4.0, 0.0));
+        settle(&mut h);
+        // (The pointer then over the other script's window.)
+        let other = header_at(&h, !left);
+        h.hover_at(other.center() + egui::vec2(0.0, 80.0));
+        settle(&mut h);
+        assert!(!h.ctx.egui_wants_keyboard_input(), "nothing has the keys");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        settle(&mut h);
+        let search = &h.state().script_tools.search;
+        assert!(search.open, "Find opened");
+        assert_eq!(search.script, Some(key), "on the script pressed last");
+    }
 }

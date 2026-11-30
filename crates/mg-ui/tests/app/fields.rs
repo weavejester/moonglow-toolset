@@ -54,7 +54,7 @@ fn a_color_is_pasted_into_a_color_button() {
     };
     let mut h = Harness::new_ui_state(
         |ui, rgb: &mut [u8; 3]| {
-            mg_ui::color_button::edit_srgb(ui, rgb);
+            mg_ui::color_button::edit_srgb(ui, rgb).accessible_name("Color");
         },
         [10, 20, 30],
     );
@@ -1028,6 +1028,7 @@ fn an_item_s_properties_tried_are_set_back_by_cancel() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -40.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run_steps(2);
@@ -1997,6 +1998,7 @@ fn a_list_in_the_raw_fields_view_lays_out_the_items_in_sight() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -1_000_000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     let deadline = std::time::Instant::now() + SETTLE_TIME;
@@ -2260,6 +2262,46 @@ fn area_properties_cancel_sets_back_its_sound_alone() {
     assert!(h.state().dock.find_tab(&Tab::AreaProperties(area)).is_none(), "closed");
     assert_eq!(eax(&mut h), was, "the audio environment is set back");
     assert_eq!(props(&mut h).integer("MusicDay"), Some(music), "the music stays");
+}
+
+/// Area Properties' music delay is in seconds, as Aurora shows it, and the
+/// GIT's MusicDelay in milliseconds, as the game reads it (El Grillo's
+/// report): 90000 shows as 90, a step up stores 91000. Moonglow up to
+/// 5.6.0 showed the milliseconds and stored what was typed.
+#[test]
+fn the_music_delay_is_shown_in_seconds_and_stored_in_milliseconds() {
+    let Some((mut h, area)) = area_ui_harness("area-music-delay") else { return };
+    h.run_steps(3);
+    let git = ResKey::new(area, ResType::GIT);
+    let delay = |h: &mut Harness<'_, Moonglow>| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.doc(&git).unwrap().root.child("AreaProperties").unwrap().integer("MusicDelay")
+    };
+    let set = mg_edit::Edit::SetField {
+        key: git,
+        path: mg_edit::GffPath::root().field("AreaProperties"),
+        label: "MusicDelay".into(),
+        value: Some(mg_gff::Value::Int(90000)),
+    };
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("Set", vec![set])));
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::AreaProperties(area)));
+    h.run_steps(5);
+    h.get_by_label("Area Properties pages").get_by_label("Audio").click();
+    h.run_steps(3);
+    assert!(h.query_by_value("90").is_some(), "90 s shown");
+    assert!(h.query_by_value("90000").is_none());
+    let up = h.get_by_label("Music, Playing Delay: One More").rect().center();
+    h.hover_at(up);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: up,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    assert_eq!(delay(&mut h), Some(91000), "a second more, in milliseconds");
 }
 
 #[test]
@@ -2629,6 +2671,7 @@ fn filters_find_names_case_and_accents_aside() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -40.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         settle(&mut h);
@@ -2802,19 +2845,24 @@ fn the_form_widgets_and_the_color_chooser_are_exported() {
         }
     }
     let palette = mg_image::Rgba { width: 256, height: 176, data };
-    let mut h = Harness::new_ui_state(
-        |ui, color: &mut u8| {
-            mg_ui::widgets::install_fonts(ui.ctx());
-            mg_ui::widgets::section_heading(ui, "Colors");
-            mg_ui::widgets::field_label(ui, "Cloth 1");
-            if let Some(c) =
-                mg_ui::widgets::palette_color(ui, "cloth1", Some(&palette), "Cloth 1", *color, None)
-            {
-                *color = c;
-            }
-        },
-        3u8,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(mg_uikit::FieldLabels::install).build_ui_state(
+            |ui, color: &mut u8| {
+                mg_ui::widgets::install_fonts(ui.ctx());
+                mg_ui::widgets::section_heading(ui, "Colors");
+                // (A form's row: the label names the box beside it.)
+                ui.horizontal(|ui| {
+                    mg_ui::widgets::field_label(ui, "Cloth 1");
+                    let pal = Some(&palette);
+                    let picked =
+                        mg_ui::widgets::palette_color(ui, "cloth1", pal, "Cloth 1", *color, None);
+                    if let Some(c) = picked {
+                        *color = c;
+                    }
+                });
+            },
+            3u8,
+        );
     h.run();
     h.get_by_label("Colors");
     let combo = egui::accesskit::Role::ComboBox;
@@ -3087,11 +3135,7 @@ fn a_click_elsewhere_with_the_menu_open_sets_the_field_s_text() {
     let field = h.query_all_by_value("SAMPLE").find(is_input).expect("the tag's field");
     let (rect, id) = (field.rect(), field.accesskit_node().id());
     // The words "Tag" before it, to click.
-    let other = h
-        .get_all_by_label("Tag")
-        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
-        .expect("the field's label")
-        .rect();
+    let other = label_nodes(&h, "Tag").next().expect("the field's label").rect();
     h.get(egui_kittest::kittest::by().predicate(|n| n.id() == id)).click();
     settle(&mut h);
     press_now(&mut h, egui::Modifiers::COMMAND, egui::Key::A);

@@ -291,8 +291,13 @@ pub(crate) fn window_harness(app: Moonglow) -> Harness<'static, Moonglow> {
 /// click before at 60 frames a second (else the three are a triple click).
 /// Advances egui's simulated input clock by `seconds` in one frame step,
 /// avoiding multi-second 60-step frame burns for timers and double-click delays.
+/// (Two steps at that time: a tip it brings is laid out unseen at its
+/// first, and egui 0.37 leaves what is unseen out of the accessibility
+/// tree.)
 pub(crate) fn advance_clock(h: &mut Harness<'_, Moonglow>, seconds: f64) {
     let now = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(now + seconds);
+    h.run_steps(1);
     h.input_mut().time = Some(now + seconds);
     h.run_steps(1);
     h.input_mut().time = None;
@@ -390,6 +395,53 @@ pub(crate) fn user_folder(dir: &std::path::Path, subfolders: &[&str]) -> std::pa
         std::fs::create_dir_all(user.join(sub)).unwrap();
     }
     user
+}
+
+thread_local! {
+    static GAME_SHADERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test` with the area harnesses (and the set-ups that ask
+/// [`chosen_game_shaders`]) choosing the Shaders switch `on`: the game's
+/// shaders drawing through the window, or Moonglow's own, which is what
+/// they choose otherwise. A test that compares pictures runs its body for
+/// both. (The test's own thread: the choice is put back after it.)
+pub(crate) fn with_game_shaders(on: bool, test: impl FnOnce()) {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            GAME_SHADERS.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(GAME_SHADERS.with(|c| c.replace(on)));
+    test();
+}
+
+/// The Shaders switch a set-up chooses: off, or what
+/// [`with_game_shaders`] asked for.
+pub(crate) fn chosen_game_shaders() -> bool {
+    GAME_SHADERS.with(|c| c.get())
+}
+
+/// With the game's shaders chosen ([`with_game_shaders`]), frames until
+/// their programs, made while the frames go on, draw (at most a minute);
+/// with Moonglow's own, nothing.
+pub(crate) fn game_shaders_ready(h: &mut Harness<'_, Moonglow>) {
+    if !chosen_game_shaders() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        h.run_steps(1);
+        let d = h.state().viewport.as_ref().unwrap().renderer.drawn;
+        if d.game > 0 && d.game_pending == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            h.run_steps(2);
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 60, "the game's programs never drew: {d:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// The GPU for a test that draws (the area view, a model view, a
@@ -708,12 +760,44 @@ pub(crate) fn apart_all<'t>(
     h.query_all_by_label(name).filter(|n| !in_toolbar(n))
 }
 
+/// The labels reading `text`, those that name a field too (kittest's
+/// queries by a label give the field such a label names, not the label).
+pub(crate) fn label_nodes<'t>(
+    h: &'t Harness<'_, Moonglow>,
+    text: &'t str,
+) -> impl Iterator<Item = egui_kittest::Node<'t>> + 't {
+    let by = egui_kittest::kittest::By::new()
+        .role(egui::accesskit::Role::Label)
+        .label(text)
+        .include_labels();
+    h.query_all(by)
+}
+
+/// The label `text` itself (one), not the fields it names: a row's
+/// several fields each take its words (`mg_uikit::FieldLabels`).
+#[track_caller]
+pub(crate) fn label_node<'t>(
+    h: &'t Harness<'_, Moonglow>,
+    text: &'t str,
+) -> egui_kittest::Node<'t> {
+    let mut all = label_nodes(h, text);
+    let first = all.next().unwrap_or_else(|| panic!("no label {text:?}"));
+    assert!(all.next().is_none(), "two or more labels {text:?}");
+    first
+}
+
 /// Whether `n` is in the group named `group` (`mg_uikit::name_group`).
 pub(crate) fn in_group(n: &egui_kittest::Node<'_>, group: &str) -> bool {
+    use egui::accesskit::Role;
     let mut up = n.accesskit_node().parent();
     while let Some(p) = up {
         if p.label().as_deref() == Some(group) {
             return true;
+        }
+        // (A menu, popup or tooltip is not in what opened it: egui 0.37
+        // hangs it under its button in the tree, where 0.36 had it apart.)
+        if matches!(p.role(), Role::Menu | Role::Dialog | Role::Tooltip) {
+            return false;
         }
         up = p.parent();
     }
@@ -743,6 +827,12 @@ pub(crate) fn in_toolbar(n: &egui_kittest::Node<'_>) -> bool {
         ];
         if p.label().is_some_and(|l| bars.contains(&l.as_str())) {
             return true;
+        }
+        // (A menu or a dropdown's list of a bar is not on it: as in
+        // `in_group`.)
+        use egui::accesskit::Role;
+        if matches!(p.role(), Role::Menu | Role::Dialog | Role::Tooltip) {
+            return false;
         }
         up = p.parent();
     }
@@ -963,6 +1053,7 @@ const AREA_HOLDERS: [(&str, &[&str]); 8] = [
             "Fast",
             "High",
             "Fog",
+            "Player's light",
             "Fade Geometry",
             "Animations",
             "Grass",
@@ -1600,13 +1691,26 @@ pub(crate) fn close_area_popover(h: &mut Harness<'_, Moonglow>) {
 /// if nothing appears in a second and a half of frames (a tip waits a
 /// moment; on a busy machine the same moment is more frames, so the wait
 /// is long for an absent tip and short for a present one). What appears
-/// inside the Status Bar is not a tip: its hints follow the pointer.
+/// inside the Status Bar, but for its own tips, is not a tip: its hints
+/// follow the pointer.
 pub(crate) fn tip_at(h: &mut Harness<'_, Moonglow>, rect: egui::Rect) -> Option<String> {
     use std::collections::HashMap;
     fn words(h: &Harness<'_, Moonglow>) -> HashMap<String, usize> {
         let mut out = HashMap::new();
+        // (A tip of the bar's own hangs under it: egui 0.37 puts a tip
+        // under the widget it is for.)
+        let in_tip = |n: &egui_kittest::kittest::AccessKitNode<'_>| {
+            let mut at = n.parent();
+            while let Some(p) = at {
+                if p.role() == egui::accesskit::Role::Tooltip {
+                    return true;
+                }
+                at = p.parent();
+            }
+            false
+        };
         let bar: std::collections::HashSet<_> = (h.query_by_label("Status Bar"))
-            .map(|b| b.query_all_by(|_| true).map(|n| n.accesskit_node().id()).collect())
+            .map(|b| b.query_all_by(|n| !in_tip(n)).map(|n| n.accesskit_node().id()).collect())
             .unwrap_or_default();
         for n in h.query_all_by(|n| n.bounding_box().is_some()) {
             if bar.contains(&n.accesskit_node().id()) {
@@ -2029,9 +2133,10 @@ fn area_app_with(
     if let Some(rs) = &rs {
         app.set_render_state(rs.clone());
     }
-    // (Moonglow's own shader, chosen: the area view tests' pictures don't
-    // change as the game's programs are made.)
-    app.settings.game_shaders = Some(false);
+    // (Moonglow's own shader unless the test is run `with_game_shaders`: the
+    // area view tests' pictures don't change as the game's programs are
+    // made.)
+    app.settings.game_shaders = Some(chosen_game_shaders());
     app.open_module(&path);
     app.actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
     Some((app, rs, area))
@@ -2197,6 +2302,13 @@ pub(crate) fn typed_name<'h>(
     h.get(egui_kittest::kittest::by().predicate(field))
 }
 
+/// Held by the tests that start Test Module's stand-in games: the games a
+/// test started are known process-wide (`test_module::game_running`), so
+/// one test's game running would refuse another's test. (Their tests are
+/// Linux's.)
+#[cfg(target_os = "linux")]
+pub(crate) static TEST_GAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A `true` program to stand in for an external editor: the first on
 /// `PATH` (NixOS has no `/bin/true`).
 pub(crate) fn true_program() -> Option<String> {
@@ -2220,12 +2332,15 @@ pub(crate) fn overlapping(h: &Harness<'_, Moonglow>) -> Vec<String> {
         let role = n.role();
         let name = n.label().or_else(|| n.value()).unwrap_or_default();
         // (A gallery's grid is a list of the cells drawn in it, which
-        // egui gives it not as children but beside it.)
+        // egui gives it not as children but beside it. A panel's or a
+        // window's resize handle, egui 0.37's splitter, takes the pointer
+        // across its edge, over what is beside it there.)
         let part = matches!(
             role,
             egui::accesskit::Role::Unknown
                 | egui::accesskit::Role::GenericContainer
                 | egui::accesskit::Role::List
+                | egui::accesskit::Role::Splitter
         );
         // Widgets, not the windows and groups that hold them.
         let leaf = n.children().next().is_none();
@@ -2537,6 +2652,7 @@ fn wheel_until(h: &mut Harness<'_, Moonglow>, at: egui::Pos2, dy: f32, label: &s
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, dy),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -2579,19 +2695,39 @@ pub(crate) fn drag(h: &mut Harness<'_, Moonglow>, from: egui::Pos2, to: egui::Po
     h.run_steps(3);
 }
 
-/// The item `name` of the open right-click menu: a popup is a layer of its
-/// own, with the fewest containers above it (the toolbars, an editor and
-/// the palette name some of the same words); of those as shallow, the last.
+/// Whether the last frame asked for another from a 3D model's view (the
+/// model view's clock: a frame a 25th of a second on). (egui 0.37 keeps
+/// such a frame as asked for in the time, where 0.36 took one asked for
+/// in less than a frame's as asked for now: `Harness::try_run` no longer
+/// tells it.)
+pub(crate) fn model_view_asks_for_frames(h: &Harness<'_, Moonglow>) -> bool {
+    h.ctx.repaint_causes().iter().any(|c| c.file.ends_with("model_view.rs"))
+}
+
+/// Whether `n` is in a menu (a popup's or a submenu's: egui 0.37 hangs
+/// a menu under the widget it opened from, so not by its depth).
+pub(crate) fn in_menu(n: &egui_kittest::Node<'_>) -> bool {
+    std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
+        .any(|p| p.role() == egui::accesskit::Role::Menu)
+}
+
+/// Whether `n` is in a popup: a menu, or a dropdown's or a picker's
+/// (a dialog's role, egui 0.37's).
+pub(crate) fn in_popup(n: &egui_kittest::Node<'_>) -> bool {
+    use egui::accesskit::Role;
+    std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
+        .any(|p| matches!(p.role(), Role::Menu | Role::Dialog))
+}
+
+/// The item `name` of the open right-click menu (the toolbars, an editor
+/// and the palette name some of the same words): of those in a menu, the
+/// last.
 #[track_caller]
 pub(crate) fn popup_item<'t>(
     h: &'t Harness<'_, Moonglow>,
     name: &'t str,
 ) -> egui_kittest::Node<'t> {
-    let depth = |n: &egui_kittest::Node<'_>| {
-        std::iter::successors(n.accesskit_node().parent(), |p| p.parent()).count()
-    };
-    let all: Vec<_> = h.get_all_by_label(name).collect();
-    all.into_iter().rev().min_by_key(depth).unwrap_or_else(|| panic!("no menu item {name}"))
+    h.get_all_by_label(name).rfind(in_menu).unwrap_or_else(|| panic!("no menu item {name}"))
 }
 
 /// Opens the submenu `name` of the right-click menu that is open (the
@@ -2614,14 +2750,16 @@ pub(crate) fn submenu_items(h: &mut Harness<'_, Moonglow>, name: &str, item: &st
 }
 
 /// The items of the open right-click menu whose last item is `last`, top
-/// to bottom: the buttons of the popup `last` is in (the menu, drawn
-/// above the rest, is the last listed).
+/// to bottom: the buttons of the menu `last` is in.
 pub(crate) fn menu_items(h: &Harness<'_, Moonglow>, last: &str) -> Vec<String> {
     use egui_kittest::kittest::AccessKitNode;
-    let item = h.get_all_by_label(last).last().expect("the menu's item");
-    // The popup: the nearest of its containers with a place on the screen.
+    let item = h.get_all_by_label(last).rfind(in_menu).expect("the menu's item");
+    // The popup: the menu it is in, or the nearest of its containers with
+    // a place on the screen. (Not what it hangs under: egui 0.37 puts a
+    // menu under the widget it opened from.)
     let mut menu = item.accesskit_node().parent();
-    while let Some(n) = menu.filter(|n| n.bounding_box().is_none()) {
+    let is_menu = |n: &AccessKitNode<'_>| n.role() == egui::accesskit::Role::Menu;
+    while let Some(n) = menu.filter(|n| n.bounding_box().is_none() && !is_menu(n)) {
         menu = n.parent();
     }
     fn buttons(n: AccessKitNode<'_>, into: &mut Vec<(f64, String)>) {

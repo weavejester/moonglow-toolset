@@ -1080,10 +1080,10 @@ fn views_draw_nothing_over_anything_else() {
     let mut app = game_app(&root, None);
     app.open_module(&path);
     let mut h = harness(app, 1280.0, 800.0);
-    h.run();
+    settle(&mut h);
     let mut found: Vec<String> = Vec::new();
     let mut look = |h: &mut Harness<'_, Moonglow>, what: &str| {
-        h.run();
+        settle(h);
         let width = h.ctx.content_rect().width();
         found.extend(overlapping(h).into_iter().map(|o| format!("{what} at {width}: {o}")));
     };
@@ -1189,22 +1189,22 @@ fn views_draw_nothing_over_anything_else() {
                 if !button(&h, "Next >") {
                     break;
                 }
-                h.run();
+                settle(&mut h);
             }
             h.state_mut().blueprint_wizard = None;
         }
         h.state_mut().creature_wizard = Some(Default::default());
-        h.run();
+        settle(&mut h);
         for step in 0..8 {
             if step == 1 {
                 assert!(button(&h, "Human"));
-                h.run();
+                settle(&mut h);
             }
             look(&mut h, &format!("Creature Wizard, page {step}"));
             if !button(&h, "Next >") {
                 break;
             }
-            h.run();
+            settle(&mut h);
         }
         h.state_mut().creature_wizard = None;
     }
@@ -2119,7 +2119,7 @@ fn views_open_again_as_they_were() {
             .expect("the script's editor")
     };
     let cursor = |h: &Harness<'_, Moonglow>| {
-        let id = egui::Id::new(("script", script));
+        let id = egui::Id::unique(("script", script));
         let state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
         let r = state.cursor.char_range().unwrap();
         (usize::from(r.primary.index), usize::from(r.secondary.index))
@@ -2128,7 +2128,7 @@ fn views_open_again_as_they_were() {
     assert_eq!(cursor(&h), (at, at));
     assert!(scrolled < -1000.0, "scrolled to line 150: {scrolled}");
     // Line 150 bookmarked (F5), and numbered 3 (Ctrl+Shift+3).
-    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script", script))));
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("script", script))));
     h.run();
     h.key_press(egui::Key::F5);
     h.run();
@@ -2179,6 +2179,7 @@ fn a_script_only_scrolled_opens_again_scrolled() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -600.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(30);
@@ -2830,11 +2831,11 @@ fn a_tab_dragged_out_into_its_own_window_is_maximized() {
     let rect = egui::Rect::from_min_size(egui::pos2(beside, 120.0), egui::vec2(340.0, 300.0));
     h.state_mut().dock.detach_tab(path, rect);
     h.run_steps(8);
-    // Each window's own Maximize button: the one at its bar's right end.
+    // Each window's own buttons: those at its bar's right end.
     let button = |h: &Harness<'_, Moonglow>, tab: &Tab, label: &str| {
         let bar = pane(h, tab);
         (h.get_all_by_label(label))
-            .filter(|n| (n.rect().center().x - bar.right()).abs() < 60.0)
+            .filter(|n| (n.rect().center().x - bar.right()).abs() < 90.0)
             .filter(|n| n.rect().center().y >= bar.top())
             .min_by(|a, b| {
                 let d = |n: &egui_kittest::Node<'_>| (n.rect().center().y - bar.top()).abs();
@@ -2869,15 +2870,15 @@ fn a_tab_dragged_out_into_its_own_window_is_maximized() {
         );
     };
     // The one dragged out (in front, as the last window made): its button,
-    // then a double click on its bar, between its tab and the button (the
+    // then a double click on its bar, between its tab and Minimize (the
     // window is narrow).
     maximized_by(&mut h, &module_props);
     let before = pane(&h, &module_props);
-    let at = button(&h, &module_props, "Maximize") - egui::vec2(30.0, 0.0);
+    let at = button(&h, &module_props, "Minimize") - egui::vec2(18.0, 0.0);
     click(&mut h, at, 2);
     let big = pane(&h, &module_props);
     assert!(big.area() > before.area() + 1000.0, "by a double click: {big:?} from {before:?}");
-    let at = button(&h, &module_props, "Restore") - egui::vec2(30.0, 0.0);
+    let at = button(&h, &module_props, "Minimize") - egui::vec2(18.0, 0.0);
     click(&mut h, at, 2);
     assert!((pane(&h, &module_props).size() - before.size()).length() < 3.0, "and back");
     // Area Properties' window, which Moonglow opened (it covers the other
@@ -2940,7 +2941,7 @@ fn escape_in_front(mode: Mode) {
     press(&h, beside, false, egui::Modifiers::NONE);
     h.run_steps(3);
     let top = h.ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)).unwrap();
-    assert_eq!(top.id, egui::Id::new(Some("Variables")), "in front of Properties");
+    assert_eq!(top.id, egui::Id::unique(Some("Variables")), "in front of Properties");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     assert!(h.state().var_edit.is_none(), "Escape closed Variables");
@@ -3055,7 +3056,7 @@ fn the_editors_lower_halves_are_held_to_a_share_of_the_editor() {
     m.set(script, b"void main()\n{\n}\n".to_vec());
     m.save().unwrap();
     let (tab, panel, share) =
-        (Tab::Script(script), egui::Id::new(("window-bottom", Tab::Script(script))), 1.0 / 3.0);
+        (Tab::Script(script), egui::Id::unique(("window-bottom", Tab::Script(script))), 1.0 / 3.0);
     {
         let mut app = app_with(Vec::new());
         app.settings.no_last_area = true;
@@ -3067,7 +3068,11 @@ fn the_editors_lower_halves_are_held_to_a_share_of_the_editor() {
         own_window(&mut h, &tab, egui::pos2(20.0, 20.0), egui::vec2(1100.0, 860.0));
         h.run_steps(4);
         let rect = |h: &Harness<'_, Moonglow>| {
-            egui::containers::panel::PanelState::load(&h.ctx, panel)
+            // (The pane's own id, under its window's `Ui`, as the shell
+            // keeps it.)
+            let panel = h.ctx.data(|d| d.get_temp::<egui::Id>(panel.with("panel")));
+            panel
+                .and_then(|panel| egui::containers::panel::PanelState::load(&h.ctx, panel))
                 .unwrap_or_else(|| panic!("{tab:?}: no lower half"))
                 .outer_rect
         };

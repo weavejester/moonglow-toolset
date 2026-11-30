@@ -35,6 +35,7 @@ pub mod dock_reports;
 pub mod faction_view;
 mod form_pages;
 mod gff_view;
+mod gpu_timer;
 pub mod hak_view;
 mod icons;
 mod images;
@@ -46,6 +47,7 @@ pub mod keys;
 pub mod levelup_view;
 pub mod light_maker;
 pub mod lighting;
+mod list_keys;
 mod manual;
 mod minimap;
 mod minimap_export;
@@ -78,6 +80,7 @@ pub mod nui_render {
         Area, Element, Error, Layout, Look, Options, Picture, Window, layout, render,
     };
 }
+pub mod nwsync_content_view;
 pub mod nwsync_view;
 mod options;
 mod outliner;
@@ -114,6 +117,7 @@ pub mod settings;
 mod shell;
 mod shown_path;
 mod side_doc;
+mod sky_picker;
 pub mod store_wizard;
 pub mod table_view;
 mod tabs;
@@ -121,6 +125,7 @@ pub mod tag_clash;
 pub mod talk_typed;
 pub mod talk_view;
 pub mod terrain_mode;
+mod test_command;
 pub mod test_module;
 mod text;
 pub mod tile_select;
@@ -133,12 +138,38 @@ mod tree;
 pub mod updates;
 pub mod viewers;
 pub use browser::RESOURCE_HEADER;
-pub use outliner::OUTLINER;
+
+/// The id egui keeps the window's panel `salt` by (its `PanelState`,
+/// its edge's handle under `"__resize"`): since egui 0.37 a panel's id is
+/// its salt under the `Ui` it is shown in (the window's root `Ui`, a test
+/// harness's own, or a dock's for a panel inside it), as the shell noted
+/// where it last drew it; under the root `Ui` before. (0.36 kept it by
+/// the salt alone, `Id::unique(salt)`: where an earlier version left a
+/// dock's size.)
+pub fn panel_id(ctx: &egui::Context, salt: &str) -> egui::Id {
+    let noted = ctx.data(|d| d.get_temp::<egui::Id>(panel_key(salt)));
+    noted.unwrap_or_else(|| ctx.viewport_id().root_ui_id().with(salt))
+}
+
+/// Notes that the panel `salt` is shown in `ui` (for [`panel_id`]), and
+/// gives its id.
+pub(crate) fn note_panel(ui: &egui::Ui, salt: &str) -> egui::Id {
+    let id = ui.scope_id().with(salt);
+    ui.ctx().data_mut(|d| d.insert_temp(panel_key(salt), id));
+    id
+}
+
+fn panel_key(salt: &str) -> egui::Id {
+    egui::Id::unique("mg-ui-panel").with(salt)
+}
+pub use outliner::{FOLD_OUTLINER, OUTLINER, UNFOLD_OUTLINER};
 pub use script_panels::{BOOKMARKED_LINES, COMPILER_MESSAGES, FOUND_AS_YOU_TYPE};
 pub use script_reference::{SCRIPT_HELP, SCRIPT_REFERENCE};
 pub use script_view::SCRIPT_HEADER;
 pub use search_results::SEARCH_HITS;
-pub use shell::{LEAST_WINDOW_SIZE, Panel, RIGHT_COLUMN_TWO, RIGHT_DOCK, RIGHT_DOCK_LEAST};
+pub use shell::{
+    LEAST_WINDOW_SIZE, Panel, RIGHT_COLUMN_TWO, RIGHT_DOCK, RIGHT_DOCK_LEAST, SCRIPT_PANE_LEAST,
+};
 pub use tree::TreeAt;
 pub mod var_sets;
 mod welcome;
@@ -414,6 +445,11 @@ pub enum Action {
         plugin: String,
         id: String,
     },
+    /// A creature's feats sorted by name, as Aurora's creature Properties
+    /// window writes them at its OK (`mg_edit::lists::feats_by_name`): its
+    /// document and its path there. Run after what the window asked for
+    /// in the frame its OK was pressed in, as its own step of Undo.
+    SortFeats(ResKey, mg_edit::GffPath),
     /// Makes the fix offered beside this line of the log (a finding of
     /// Verify Module's), as one undoable command.
     ApplyFix(usize),
@@ -487,6 +523,9 @@ pub enum Action {
     /// A tab's own window made to fill the main pane, or put back as it
     /// was.
     ToggleMaximize(Tab),
+    /// A tab's own window minimized to the Status Bar (hidden, a chip
+    /// there for it), or (`false`) shown again where it was, in front.
+    MinimizeWindow(Tab, bool),
     /// Split Editor: the tab in front of the focused editor group to a
     /// group of its own at its right (or, with two groups or more, to the
     /// group beside it), the focus with it.
@@ -972,6 +1011,14 @@ pub struct Moonglow {
     pub attach: Option<module_props::AttachDraft>,
     /// Build › Publish to NWSync.
     pub publish: Option<nwsync_view::Publish>,
+    /// Build › NWSync Content, and the module's NWSync content as it was
+    /// put into the game data.
+    pub nwsync_content: nwsync_content_view::NwSyncContent,
+    /// Test Module on a local server with NWNX, under way
+    /// ([`test_module::LocalRun`]), and what the status bar says of it.
+    pub(crate) local_run: Option<(test_module::LocalRun, String)>,
+    /// The Log said once that NWNX runs on Linux servers only.
+    pub(crate) nwnx_linux_said: bool,
     /// Tilesets open in the tileset editor.
     pub tilesets: Vec<tileset_view::TilesetDoc>,
     pub(crate) next_tileset: u32,
@@ -989,6 +1036,11 @@ pub struct Moonglow {
     /// Why a side editor's document could not be saved, the last time it
     /// was tried: said in its closing question and under its editor.
     pub(crate) side_failed: Option<(Tab, String)>,
+    /// What waits for the module's Save's haks to be written (their jobs,
+    /// one after another), while they are: the plugins told of the save,
+    /// and what the save was for (Test Module, Exit, another module...).
+    /// Each is given whether every hak was saved ([`Moonglow::when_saved`]).
+    pub(crate) saved_waits: Option<Vec<hak_view::AfterSave>>,
     /// The actions of the batch `run_actions` runs that have not run yet.
     pub(crate) batch_rest: Vec<Action>,
     /// The side editor (or the talk table's) under the pointer, as drawn
@@ -1238,6 +1290,8 @@ pub struct Moonglow {
     pub resize_area: Option<area_reshape::ResizeDraft>,
     /// The Rotate Area window, while it is open.
     pub rotate_area: Option<area_reshape::RotateDraft>,
+    /// The Shift Height window, while it is open.
+    pub shift_height: Option<area_reshape::ShiftDraft>,
     /// The Change Tileset window, while it is open.
     pub change_tileset: Option<area_reshape::TilesetDraft>,
     /// What to open after the Area Wizard's area is made: the viewer, its
@@ -1469,6 +1523,11 @@ pub struct Moonglow {
     /// fix: a floating read-only tab's counts, a floating Faction Editor's
     /// hints.
     pub(crate) window_tabs_next: Vec<(Tab, egui::LayerId, bool)>,
+    /// The tab in front of the pane with the dock's focus
+    /// ([`Moonglow::front_tab`], or the active editor), read before the
+    /// dock is taken out to draw the tabs: what a tab's keys are for while
+    /// it draws (a script's Ctrl+F with its text without the keys).
+    pub(crate) keys_tab: Option<Tab>,
     /// What the Status Bar shows ([`shell::shown`]), made once a frame
     /// after the editor area is drawn and shown by the next frame's bar
     /// (drawn before the editor area, whose state it reads); a frame is
@@ -1579,6 +1638,8 @@ pub struct Moonglow {
     /// The project's commands (File › Project): the one asked about, its
     /// output.
     pub(crate) project_commands: project_commands::CommandsState,
+    /// Options › Test Module's command, running ([`test_command`]).
+    pub(crate) test_command: Option<test_command::Running>,
     /// The window's close button was pressed with nothing unsaved: asked
     /// whether to close.
     pub closing: bool,
@@ -1871,6 +1932,9 @@ impl Moonglow {
             suggested_hak: None,
             attach: None,
             publish: None,
+            nwsync_content: Default::default(),
+            local_run: None,
+            nwnx_linux_said: false,
             tilesets: Vec::new(),
             next_tileset: 0,
             tileset_ask: None,
@@ -1878,6 +1942,7 @@ impl Moonglow {
             side_closing: Default::default(),
             side_then: None,
             side_failed: None,
+            saved_waits: None,
             batch_rest: Vec::new(),
             undo_under_pointer: None,
             undo_keys: None,
@@ -2011,6 +2076,7 @@ impl Moonglow {
             creature_wizard: None,
             resize_area: None,
             rotate_area: None,
+            shift_height: None,
             change_tileset: None,
             palette: Default::default(),
             hak_report: None,
@@ -2040,6 +2106,7 @@ impl Moonglow {
             model_under_pointer_next: false,
             options_hovered_next: false,
             window_tabs_next: Vec::new(),
+            keys_tab: None,
             bar_shown: shell::Shown::default(),
             resources_here: None,
             status_for_tests: None,
@@ -2078,6 +2145,7 @@ impl Moonglow {
             module_folder: None,
             claims: Default::default(),
             project_commands: Default::default(),
+            test_command: None,
             closing: false,
             render_info: None,
             graphics_choice: None,
@@ -2256,6 +2324,7 @@ impl Moonglow {
             talk.game = self.game.as_deref().map(GameData::codepage);
         }
         self.trace_frame(ui);
+        self.poll_local_run(&ui.ctx().clone());
         // (Pressed by the window it was for, in the frame it was asked.)
         self.escape_cancel = None;
         // (A docked tab's Escape, seen as the last frame drew the editor
@@ -2353,6 +2422,12 @@ impl Moonglow {
         // them let go, as the switch does.)
         if self.viewport.as_ref().is_some_and(|vp| vp.renderer.game_shaders != shaders) {
             self.thumbnails.forget(self.viewport.as_ref());
+        }
+        // (What the renderer read and made apart since the last frame taken,
+        // whoever draws next: what is still being read is the window's work
+        // under way, `under_way`.)
+        if let Some(vp) = self.viewport.as_mut() {
+            vp.renderer.take_finished();
         }
         // (Options › Area › Largest textures changed: the textures read
         // again at the new size, and the pictures made anew.)
@@ -2638,7 +2713,16 @@ impl Moonglow {
                 .collect();
             self.reveal_fronts();
             self.dragged_tab = None;
+            // (The keys never in a minimized window: where a tab of one was
+            // brought to the front by a way other than opening it (the
+            // tab keys), the window comes back.)
+            if let Some(path) = self.dock.focused_leaf()
+                && self.window_minimized(path.surface)
+            {
+                self.restore_window(path.surface);
+            }
             tabs::prepare(self, ui.ctx());
+            self.keys_tab = self.front_tab().or_else(|| self.active_editor().cloned());
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
             // A window's frame without a margin: egui_dock makes a collapsed
             // window as tall as its tab bar, margin included, which left
@@ -2766,6 +2850,7 @@ impl Moonglow {
         claims::windows(self, ui.ctx());
         plugin_events::window(self, ui.ctx());
         project_commands::window(self, ui.ctx());
+        test_command::tick(self, ui.ctx());
         outside::window(self, ui.ctx());
         script_nav::rename_window(self, ui.ctx());
         prefabs::save_window(self, ui.ctx());
@@ -2778,6 +2863,7 @@ impl Moonglow {
         module_props::attach_window(self, ui.ctx());
         talk_typed::window(self, ui.ctx());
         nwsync_view::window(self, ui.ctx());
+        nwsync_content_view::window(self, ui.ctx());
         levelup_view::window(self, ui.ctx());
         creature_wizard::window(self, ui.ctx());
         plugins::replace_window(self, ui.ctx());
@@ -3302,6 +3388,8 @@ impl Moonglow {
             // (The Outliner is no tab: the dock unfolded, the keys its.)
             shell::Dock::Left if panel == Panel::OUTLINER => {
                 shell::set_dock_open(self, mg_uikit::shell::Side::Left, true);
+                // (Its rows too, where its chevron had folded it.)
+                self.settings.outliner_folded = false;
                 self.outliner.to_first |= self.outliner.cursor.is_none();
             }
             shell::Dock::Left => {
@@ -3648,6 +3736,17 @@ impl Moonglow {
         self.nui_views.get(key).map_or((0, 0), nui_view::kept)
     }
 
+    /// How many times NUI window `key`'s canvas put the variant it edits
+    /// together in its window, and walked a long chart's series (none in a
+    /// frame that changes nothing). For the tests.
+    #[doc(hidden)]
+    pub fn nui_walks(&self, key: &ResKey) -> (usize, usize) {
+        self.nui_views.get(key).map_or((0, 0), |s| {
+            let w = nui_view::walks(s);
+            (w.contexts, w.series)
+        })
+    }
+
     /// Where NUI window `key`'s designer keeps its working copy's words (the
     /// window's, its root's, each variant's): the same from frame to frame
     /// while nothing copies them. For the tests (M4's U18 review).
@@ -3704,7 +3803,8 @@ impl Moonglow {
     /// is opened.
     pub(crate) fn reset_layout(&mut self, ctx: &egui::Context) {
         for id in ["tree", "log", shell::RIGHT_DOCK_ID, shell::MODULE_PANEL_ID] {
-            ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(egui::Id::new(id)));
+            let id = panel_id(ctx, id);
+            ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
         }
         self.settings.hide_tree = false;
         self.settings.hide_log = Settings::new_installation().hide_log;
@@ -3729,12 +3829,20 @@ impl Moonglow {
         self.settings.layers_panel_height = None;
         // (The Areas group's well fitted again.)
         self.settings.areas_height = settings::AreasHeight::Fit;
+        // (The Outliner unfolded again.)
+        self.settings.outliner_folded = false;
+        // (The groups under the areas shown again.)
+        self.settings.areas_alone = false;
         self.settings.parts_panel_height = None;
         self.settings.types_panel_height = None;
         self.settings.factions_panel_height = None;
         // (The sections' shares and the tabs in front, per kind.)
         self.settings.dock_layouts.clear();
         self.settings.window_places.clear();
+        // (Every window minimized shown again.)
+        for surface in self.minimized_surfaces() {
+            self.restore_window(surface);
+        }
     }
 
     /// Whether a tab may close now, letting go of what it held: a side
@@ -3897,8 +4005,9 @@ impl Moonglow {
                 marks.push(None);
             }
             // (The Outliner under its tabs' panel, before the editor
-            // area: left to right, then down.)
-            if Panel::OUTLINER.available(self) {
+            // area: left to right, then down. Folded to its header, by its
+            // chevron or a short dock, passed by: no rows to take them.)
+            if Panel::OUTLINER.available(self) && !self.outliner.folded {
                 panes.push((outliner::keys_of(self), None));
                 marks.push(outliner::contents(self).and_then(outliner::Contents::owner));
             }
@@ -4106,6 +4215,7 @@ impl Moonglow {
     /// it would.
     fn show_tab(&mut self, tab: Tab) {
         if let Some(path) = self.dock.find_tab(&tab) {
+            self.restore_window(path.surface);
             let _ = self.dock.set_active_tab(path);
             self.dock.set_focused_node_and_surface(egui_dock::NodePath {
                 surface: path.surface,
@@ -4300,6 +4410,7 @@ impl Moonglow {
         let buttons = std::mem::take(&mut self.tab_buttons);
         let mut toggle = None;
         let mut pop_in = None;
+        let mut minimize = None;
         let mut grips: Vec<(egui::LayerId, egui::Rect)> = Vec::new();
         for (path, leaf) in self.dock.iter_leaves() {
             let Some(tab) = leaf.tabs.get(leaf.active.0).or(leaf.tabs.first()) else { continue };
@@ -4325,20 +4436,26 @@ impl Moonglow {
             if leaf.collapsed {
                 continue;
             }
+            // Minimize before Maximize, Pop In (a creature's properties)
+            // before Minimize.
+            let min_at = egui::Rect::from_min_size(
+                egui::pos2(at.left() - tabs::WINDOW_BUTTON_GAP - side, at.top()),
+                egui::vec2(side, side),
+            );
             let is_instance = matches!(tab, Tab::Instance { .. } | Tab::Instances { .. });
             let pop_at = is_instance.then(|| {
                 egui::Rect::from_min_size(
-                    egui::pos2(at.left() - 2.0 - side, at.top()),
+                    egui::pos2(min_at.left() - tabs::WINDOW_BUTTON_GAP - side, at.top()),
                     egui::vec2(side, side),
                 )
             });
-            let end_left = pop_at.map_or(at.left(), |r| r.left());
-            // From the last tab to Pop In / Maximize (none where the tabs
-            // fill the bar: Maximize is there all the same).
+            let end_left = pop_at.map_or(min_at.left(), |r| r.left());
+            // From the last tab to Pop In / Minimize (none where the tabs
+            // fill the bar: the buttons are there all the same).
             let left = own.iter().map(|b| b.1.right()).fold(leaf.rect.left(), f32::max) + 2.0;
             let bar = egui::Rect::from_x_y_ranges(left.min(end_left)..=end_left, row);
             let response = bar.is_positive().then(|| {
-                let id = egui::Id::new(("window-bar", path.surface.0, path.node.0));
+                let id = egui::Id::unique(("window-bar", path.surface.0, path.node.0));
                 let builder = egui::UiBuilder::new().layer_id(layer).max_rect(bar);
                 ui.scope_builder(builder, |ui| {
                     // (Not cut to the editor area: a window's bar lies over
@@ -4368,6 +4485,16 @@ impl Moonglow {
                     pop_in = Some(tab.clone());
                 }
             }
+            let min_btn = mg_uikit::IconButton::new(icons::MINIMIZE, "Minimize").icon_only(true);
+            let minimized = ui
+                .scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(min_at), |ui| {
+                    ui.set_clip_rect(min_at.expand(1.0));
+                    ui.put(min_at, min_btn).on_hover_text(tabs::MINIMIZE_TIP).clicked()
+                })
+                .inner;
+            if minimized {
+                minimize = Some(tab.clone());
+            }
             let maximized = self.windows_maximized(&leaf.tabs);
             let label = if maximized { "Restore" } else { "Maximize" };
             let tip = if maximized {
@@ -4394,6 +4521,10 @@ impl Moonglow {
                 mg_uikit::context_menu(response, |ui| {
                     if is_instance && ui.button("Pop In").clicked() {
                         pop_in = Some(tab.clone());
+                        ui.close();
+                    }
+                    if ui.button("Minimize").clicked() {
+                        minimize = Some(tab.clone());
                         ui.close();
                     }
                     if ui.button(label).clicked() {
@@ -4423,6 +4554,71 @@ impl Moonglow {
         }
         if let Some(tab) = toggle {
             self.actions.push(Action::ToggleMaximize(tab));
+        }
+        if let Some(tab) = minimize {
+            self.actions.push(Action::MinimizeWindow(tab, true));
+        }
+    }
+
+    /// The windows minimized to the Status Bar, in the dock's order.
+    pub(crate) fn minimized_surfaces(&self) -> Vec<egui_dock::SurfaceIndex> {
+        (self.dock.iter_surfaces_indexed())
+            .filter_map(|(i, s)| match s {
+                egui_dock::Surface::Window(_, state) if state.hidden() => Some(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the window `surface` is minimized to the Status Bar.
+    pub(crate) fn window_minimized(&self, surface: egui_dock::SurfaceIndex) -> bool {
+        !surface.is_main() && self.minimized_surfaces().contains(&surface)
+    }
+
+    /// The tab in front of each window minimized to the Status Bar (its
+    /// first pane's), in the dock's order: what each chip shows.
+    pub fn minimized_windows(&self) -> Vec<Tab> {
+        self.minimized_window_tabs().into_iter().map(|(front, _)| front).collect()
+    }
+
+    /// Each minimized window's tab in front and all its tabs (its panes' in
+    /// order), in the dock's order: the Status Bar's chips.
+    pub(crate) fn minimized_window_tabs(&self) -> Vec<(Tab, Vec<Tab>)> {
+        (self.minimized_surfaces().into_iter())
+            .filter_map(|s| {
+                let mut leaves = self.dock.iter_leaves().filter(|(p, _)| p.surface == s);
+                let (_, first) = leaves.next()?;
+                let front = first.tabs.get(first.active.0).or(first.tabs.first())?.clone();
+                let mut tabs = first.tabs.clone();
+                tabs.extend(leaves.flat_map(|(_, l)| l.tabs.iter().cloned()));
+                Some((front, tabs))
+            })
+            .collect()
+    }
+
+    /// Minimize: the window `surface` hidden, its chip in the Status Bar;
+    /// the keys, where it had them, to the middle.
+    pub(crate) fn minimize_window(&mut self, surface: egui_dock::SurfaceIndex) {
+        let Some(state) = self.dock.get_window_state_mut(surface) else { return };
+        state.set_hidden(true);
+        if self.dock.focused_leaf().is_some_and(|p| p.surface == surface)
+            && let Some(middle) = self.middle_pane()
+        {
+            self.dock.set_focused_node_and_surface(middle);
+        }
+    }
+
+    /// The window `surface` shown again where it was, in front, with the
+    /// keys (its chip's click, a resource of it opened again).
+    pub(crate) fn restore_window(&mut self, surface: egui_dock::SurfaceIndex) {
+        let Some(state) = self.dock.get_window_state_mut(surface) else { return };
+        if !state.hidden() {
+            return;
+        }
+        state.set_hidden(false);
+        let first = self.dock.iter_leaves().find(|(p, _)| p.surface == surface).map(|(p, _)| p);
+        if let Some(path) = first {
+            self.dock.set_focused_node_and_surface(path);
         }
     }
 
@@ -4932,17 +5128,32 @@ impl Moonglow {
             self.game.as_ref().map_or(0, |g| Arc::strong_count(g) - 1),
             if self.install.is_some() { "known" } else { "none" },
         ));
+        // (The last module's NWSync content forgotten, a Sync of it called
+        // off, whether the layers are made now or once the game data is
+        // free: `layer_open_module` replaces only what was mounted.)
+        self.nwsync_content.module_closed();
         // (Something still reading the game data: the haks are layered
         // once it is free, and the log says so meanwhile.)
         if self.game_free_for(|w| w.layers = true)
             && let (Some(game), Some(gi)) = (exclusive(&mut self.game), &self.install)
         {
-            let (missing, wrong) = m.stack_onto(&mut game.resman, gi);
+            let mg_module::Stacked { missing, wrong, nwsync } = m.stack(&mut game.resman, gi);
             for h in missing {
                 self.log.warn(text::capitalized(&gi.hak_not_found(&h)));
             }
             if let Some(e) = wrong {
                 self.log.error(format!("Could not open the module's haks: {e}"));
+            }
+            // (The NWSync server the project names: its content over the
+            // haks, from what is here; Build › NWSync Content downloads.)
+            if let Some(n) = nwsync {
+                if let Some(line) = n.summary() {
+                    self.log.info(line);
+                }
+                for w in n.warnings() {
+                    self.log.warn(format!("NWSync content: {w}"));
+                }
+                self.nwsync_content.mounted = Some(n);
             }
             game.invalidate();
             text::set_game_codepage(Some(game.codepage()));
@@ -5186,6 +5397,95 @@ impl Moonglow {
         }
     }
 
+    /// What [`Action::SaveThen`] does once the module is saved and its
+    /// haks written (`logged`: the log's length as it began): with the
+    /// module's save failed, its question again, saying why; with nothing
+    /// unsaved, `next`; with only an editor beside it unsaved (a hak whose
+    /// write failed, was canceled, or the module's Save does not write),
+    /// that editor's question, then `next`.
+    fn saved_then(&mut self, next: Action, logged: usize) {
+        let module_unsaved = self.has_unsaved_work() && !self.only_side_unsaved();
+        // (The module's save failed, said in the log: its question
+        // again, saying why, rather than nothing and the Exit
+        // dropped. Not where nothing failed: Save As's dialog
+        // canceled.)
+        let failed = (self.log.entries[logged.min(self.log.entries.len())..].iter())
+            .rev()
+            .find(|(level, _)| *level == Level::Error)
+            .map(|(_, m)| m.clone());
+        if module_unsaved && let Some(why) = failed {
+            self.module_failed = Some(why);
+            self.confirm_discard = Some(next);
+        } else if !self.has_unsaved_work() {
+            self.run_now(next);
+        } else if self.only_side_unsaved() {
+            // (Saved, but for an editor beside it that the module's
+            // Save does not save, a new hak say, or a hak that could not
+            // be written: its question (why, for that one), then what
+            // was asked for.)
+            self.ask_side_docs(next);
+        }
+    }
+
+    /// Runs `then` once the module's Save's haks are written (given
+    /// whether every one was saved): at once where none is being written.
+    pub(crate) fn when_saved(&mut self, then: impl FnOnce(&mut Moonglow, bool) + 'static) {
+        match &mut self.saved_waits {
+            Some(waits) => waits.push(Box::new(then)),
+            None => then(self, true),
+        }
+    }
+
+    /// Whether a hak is being written (the module's Save's, or the hak
+    /// editor's own), said in the log if so: no save starts meanwhile, nor
+    /// what would follow it (which would read the file half-written).
+    fn refuse_save_under_hak(&mut self) -> bool {
+        let writing = self.job.as_ref().filter(|j| j.title == hak_view::SAVE_JOB);
+        let Some(title) = writing
+            .map(|j| j.title.clone())
+            .or_else(|| self.saved_waits.as_ref().map(|_| hak_view::SAVE_JOB.to_string()))
+        else {
+            return false;
+        };
+        self.log
+            .warn(format!("{title} is still running: wait for it to finish, or cancel it, first"));
+        true
+    }
+
+    /// The module's Save's haks (`haks`, each with unsaved changes and saved
+    /// with it), written one after another as jobs, and then what waits for
+    /// them ([`Moonglow::when_saved`]): the plugins told of the save first
+    /// (`module_saved`). Written inside the frame, a hak of gigabytes stood
+    /// the window still.
+    fn save_haks(&mut self, haks: Vec<u32>, module_saved: bool) {
+        if !haks.is_empty() && self.saved_waits.is_none() {
+            self.saved_waits = Some(Vec::new());
+        }
+        if module_saved {
+            self.when_saved(|app, _| app.plugins_module_saved());
+        }
+        self.save_next_hak(haks.into(), true);
+    }
+
+    /// The next of the module's Save's haks written ([`Moonglow::save_haks`]),
+    /// or, with none left, what waited for them, told whether all were
+    /// saved (`all`, so far). One that fails or is canceled does not stop the
+    /// others.
+    fn save_next_hak(&mut self, mut haks: std::collections::VecDeque<u32>, all: bool) {
+        match haks.pop_front() {
+            Some(id) => hak_view::save_and(
+                self,
+                id,
+                Box::new(move |app, saved| app.save_next_hak(haks, all && saved)),
+            ),
+            None => {
+                for then in self.saved_waits.take().unwrap_or_default() {
+                    then(self, all);
+                }
+            }
+        }
+    }
+
     fn new_module(&mut self, name: &str) {
         let Some(game) = &self.game else {
             self.log.error("Creating a module needs the game data");
@@ -5320,6 +5620,7 @@ impl Moonglow {
         self.claims = Default::default();
         self.resize_area = None;
         self.rotate_area = None;
+        self.shift_height = None;
         self.change_tileset = None;
         self.adjust = None;
         self.light_draft = None;
@@ -5433,10 +5734,11 @@ impl Moonglow {
         // (Another module's haks may have other tilesets of these names.)
         self.palette.forget_game_data();
         self.search_kept = Default::default();
+        self.nwsync_content.module_closed();
         if self.game_free_for(|w| w.layers = true)
             && let Some(game) = exclusive(&mut self.game)
         {
-            remove_layers(&mut game.resman, |l| l.priority == priority::MODULE || is_hak_layer(l));
+            remove_layers(&mut game.resman, is_module_layer);
             game.invalidate();
             text::set_game_codepage(Some(game.codepage()));
         }
@@ -5685,6 +5987,11 @@ impl Moonglow {
             }
             Action::NewArea(spec) => self.new_area(&spec),
             Action::SaveThen(next) => {
+                // (Not while a hak is being written: what follows would run
+                // on the file half-written.)
+                if self.refuse_save_under_hak() {
+                    return;
+                }
                 // (Areas not this builder's: asked first.)
                 if claims::hold_save(self, Action::SaveThen(next.clone())) {
                     return;
@@ -5700,26 +6007,9 @@ impl Moonglow {
                 self.module_failed = None;
                 let logged = self.log.entries.len();
                 self.save(None);
-                let module_unsaved = self.has_unsaved_work() && !self.only_side_unsaved();
-                // (The module's save failed, said in the log: its question
-                // again, saying why, rather than nothing and the Exit
-                // dropped. Not where nothing failed: Save As's dialog
-                // canceled.)
-                let failed = (self.log.entries[logged.min(self.log.entries.len())..].iter())
-                    .rev()
-                    .find(|(level, _)| *level == Level::Error)
-                    .map(|(_, m)| m.clone());
-                if module_unsaved && let Some(why) = failed {
-                    self.module_failed = Some(why);
-                    self.confirm_discard = Some(*next);
-                } else if !self.has_unsaved_work() {
-                    self.run_now(*next);
-                } else if self.only_side_unsaved() {
-                    // (Saved, but for an editor beside it that the module's
-                    // Save does not save, a new hak say: its question, then
-                    // what was asked for.)
-                    self.ask_side_docs(*next);
-                }
+                // (Once its haks are written, as jobs: what follows reads
+                // them, and looks at what is unsaved then.)
+                self.when_saved(move |app, _| app.saved_then(*next, logged));
             }
             // (The module's Don't Save: an editor beside it with unsaved
             // changes is asked of by its name first, not dropped with the
@@ -5878,6 +6168,13 @@ impl Moonglow {
                 let mut draft = OptionsDraft::from_settings(&self.settings);
                 // (Looked for once: it reads Steam's library files.)
                 draft.detected = GameInstall::detect();
+                // (Test Module's quick start: the open project's character.)
+                draft.test_project = self.test_project_key();
+                draft.test_character = (draft.test_project.as_ref())
+                    .and_then(|k| self.settings.test_characters.get(k).cloned());
+                if let Some(user) = self.install.as_ref().and_then(|i| i.user_dir.clone()) {
+                    draft.local_characters = test_module::local_characters(&user);
+                }
                 // The plugins' commands take keys like the rest.
                 let commands = self.plugin_commands_cached();
                 plugins::register_keys(&mut draft.keymap, &commands);
@@ -5903,7 +6200,8 @@ impl Moonglow {
             }
             Action::ApplyOptions(draft) => self.apply_options(*draft),
             Action::Save => {
-                if !claims::hold_save(self, Action::Save)
+                if !self.refuse_save_under_hak()
+                    && !claims::hold_save(self, Action::Save)
                     && !plugin_events::hold_save(self, Action::Save)
                     && !bake_view::hold_save(self, Action::Save)
                 {
@@ -5943,7 +6241,9 @@ impl Moonglow {
             }
             Action::SaveAt(loc) => {
                 // (What the plugins say of what it writes, as for Save.)
-                if !plugin_events::hold_save(self, Action::SaveAt(loc.clone())) {
+                if !self.refuse_save_under_hak()
+                    && !plugin_events::hold_save(self, Action::SaveAt(loc.clone()))
+                {
                     self.save(Some(loc));
                 }
             }
@@ -6022,6 +6322,7 @@ impl Moonglow {
             Action::ApplyTyped(cmd) => talk_typed::apply(self, cmd),
             Action::ApplyTypedWith(cmd, answers) => talk_typed::apply_with(self, cmd, answers),
             Action::ApplyMade(cmd, made) => plugin_events::apply_made(self, cmd, &made),
+            Action::SortFeats(key, path) => blueprint::sort_feats(self, key, &path),
             Action::ApplyFix(line) => self.apply_fix(line),
             Action::ApplyFixesOf(check) => self.apply_fixes_of(&check),
             Action::NewNui(name) => nui_view::create(self, &name),
@@ -6063,6 +6364,11 @@ impl Moonglow {
                 }
             }
             Action::ToggleMaximize(tab) => self.toggle_maximize(&tab),
+            Action::MinimizeWindow(tab, minimize) => match self.dock.find_tab(&tab) {
+                Some(path) if minimize => self.minimize_window(path.surface),
+                Some(path) => self.restore_window(path.surface),
+                None => {}
+            },
             Action::SplitEditor => self.split_editor(),
             // (A NUI designer's source group opens beside its design, the
             // design first where it is not open: Reopen Closed Tab, a plugin's
@@ -6168,6 +6474,10 @@ impl Moonglow {
                 // tree into its own pane, beside a tool's with the focus,
                 // left the docks the tool's.)
                 if let Some(path) = self.dock.find_tab(&tab) {
+                    // (A minimized window of it shown again.)
+                    if !path.surface.is_main() {
+                        self.restore_window(path.surface);
+                    }
                     let _ = self.dock.set_active_tab(path);
                     if path.surface.is_main() {
                         let (surface, node) = (path.surface, path.node);
@@ -6309,6 +6619,10 @@ impl Moonglow {
                 self.run_now(Action::Quit);
             }
             Action::Quit => {
+                // (Test Module's local server and the game joined to it
+                // stopped, and waited for: nothing of the test's is left
+                // running.)
+                self.stop_local_run_and_wait();
                 // (What a plugin held for the Protected Area window wrote
                 // into haks is taken back, as its Cancel would.)
                 self.cancel_pending_protected();
@@ -6360,8 +6674,7 @@ impl Moonglow {
             }
             let in_layers = |hak: bool| {
                 game.resman.layers().iter().any(|l| {
-                    let is_hak = l.priority == mg_resman::priority::HAK
-                        || l.priority == mg_resman::priority::HAK_USER;
+                    let is_hak = mg_resman::priority::is_hak(l.priority);
                     let below = l.priority < mg_resman::priority::MODULE;
                     (if hak { is_hak } else { below }) && l.container.contains(key)
                 })
@@ -6473,6 +6786,9 @@ impl Moonglow {
     }
 
     fn save(&mut self, to: Option<ModuleLocation>) {
+        if self.refuse_save_under_hak() {
+            return;
+        }
         // A module never saved is asked a place first: Save As comes back
         // here with it, and a save called off there does nothing.
         if to.is_none() && self.ws.as_ref().is_some_and(|ws| ws.module.location.is_none()) {
@@ -6544,12 +6860,13 @@ impl Moonglow {
             return;
         }
         // (Tables first: one of a hak's is saved into the hak, which is
-        // then written; one of the module's is a step saved below.)
-        self.save_side_docs();
+        // then written; one of the module's is a step saved below. The
+        // haks are written last, as jobs: `save_haks`.)
+        let haks = self.save_side_docs();
         // (The recovery copy of where it is saved from: named by that
         // place, which Save As leaves.)
         let copy_before = self.recovery_archive();
-        let Some(ws) = &mut self.ws else { return };
+        let Some(ws) = &mut self.ws else { return self.save_haks(haks, false) };
         // The custom palettes, as Aurora keeps them: the entries of the
         // blueprints added, changed or deleted since the module was opened
         // or saved are brought up to date, and nothing else is touched
@@ -6586,6 +6903,7 @@ impl Moonglow {
             Some(loc) => ws.save_as(&loc).map_err(|e| e.to_string()),
             None => ws.save().map_err(|e| e.to_string()),
         };
+        let module_saved = result.is_ok();
         match result {
             Ok(()) => {
                 let path = self.module_path().unwrap_or_default();
@@ -6600,7 +6918,6 @@ impl Moonglow {
                 }
                 self.keep_locks();
                 self.write_mod_beside_folder();
-                self.plugins_module_saved();
             }
             Err(e) => {
                 self.log.error(format!("Save failed: {e}"));
@@ -6614,6 +6931,11 @@ impl Moonglow {
         }
         self.take_project_warnings();
         self.refresh_module_layer();
+        // (The haks last, as jobs, the module written: a hak's that fails
+        // or is canceled leaves the module saved. The plugins are told of
+        // the save once they are written, and what the save was for goes
+        // on then: `when_saved`.)
+        self.save_haks(haks, module_saved);
     }
 
     /// The file that keeps the locks of the open project, if it is one.
@@ -7114,6 +7436,13 @@ impl Moonglow {
     /// Whether the game started for the last test is still running, said
     /// in the log if so: no other test starts meanwhile.
     fn game_still_running(&mut self) -> bool {
+        if self.local_run_under_way() {
+            self.log.warn(
+                "Test Module: the local server of the last test is still running: close the game \
+                 (or Build › Stop Test Server), then test again",
+            );
+            return true;
+        }
         let running = test_module::game_running();
         if running {
             self.log.warn(
@@ -7139,7 +7468,22 @@ impl Moonglow {
         }
         if !stale.is_empty() {
             self.save(None);
+            // (The game reads the haks written with it: started once they
+            // are, as jobs, and not where one could not be.)
+            self.when_saved(move |app, saved| match saved {
+                true => app.test_saved_module(choose),
+                false => app.log.error(
+                    "Test Module: the game was not started, as a hak could not be saved (see above)",
+                ),
+            });
+            return;
         }
+        self.test_saved_module(choose);
+    }
+
+    /// Test Module once the module is saved: the game started on it (a
+    /// nasher project packed first).
+    fn test_saved_module(&mut self, choose: bool) {
         if let Some(ws) = &self.ws {
             let left = nui_view::stale_windows(&ws.module);
             if !left.is_empty() {
@@ -7149,6 +7493,19 @@ impl Moonglow {
                     left.join(", ")
                 ));
             }
+        }
+        // (Options › Test Module: a command of the builder's own, on the
+        // module where it is saved, a nasher project's packed.)
+        if self.settings.test_starts == settings::TestStarts::Command {
+            let path = match self.ws.as_ref().is_some_and(|ws| ws.module.project.is_some()) {
+                true => self.pack_target(),
+                false => self.module_path(),
+            };
+            match path {
+                Some(path) => self.test_by_command(&path),
+                None => self.log.error("Test Module: save the module first"),
+            }
+            return;
         }
         let Some(install) = self.install.clone() else {
             self.log.error("Test Module needs the game");
@@ -7185,7 +7542,7 @@ impl Moonglow {
                 return;
             }
             self.log.info(format!("Installed {}", dest.display()));
-            self.launch_test(&client, user, &name, choose);
+            self.test_with_content(&client, user, &name, choose);
             return;
         }
         let Some(path) = self.module_path() else {
@@ -7205,7 +7562,7 @@ impl Moonglow {
         {
             return;
         }
-        self.launch_test(&client, user, &name, choose);
+        self.test_with_content(&client, user, &name, choose);
     }
 
     /// Test From Here: the module as it is now, not saved, written to the
@@ -7242,7 +7599,11 @@ impl Moonglow {
                     at[1],
                     dest.display()
                 ));
-                self.launch_test(&client, &user, test_module::FROM_HERE, choose);
+                if self.settings.test_starts == settings::TestStarts::Command {
+                    self.test_by_command(&dest);
+                } else {
+                    self.test_with_content(&client, &user, test_module::FROM_HERE, choose);
+                }
             }
             Err(e) => self.log.error(format!("Test From Here: {e}")),
         }
@@ -7620,6 +7981,110 @@ impl Moonglow {
         ui.ctx().request_repaint_after(every);
     }
 
+    /// Options › Test Module's command run on the module at `path` (its
+    /// file or folder, named by its stem), and the game joining its server
+    /// where Then start the game is on ([`test_command`]).
+    fn test_by_command(&mut self, path: &std::path::Path) {
+        let line = self.settings.test_command.trim().to_string();
+        if line.is_empty() {
+            self.log.error("Test Module: Options › Test Module has no command to run");
+            return;
+        }
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let join = if self.settings.test_joins {
+            let install = self.install.as_ref();
+            let client = install.and_then(|i| test_module::client_binary(i.root.as_path()));
+            let user = install.and_then(|i| i.user_dir.clone());
+            let (Some(client), Some(user)) = (client, user) else {
+                self.log.error(
+                    "Test Module: no game client, or no user folder (Options › Folders), to \
+                     join the server with",
+                );
+                return;
+            };
+            if !self.other_game_allows(&name) {
+                return;
+            }
+            let address = match self.settings.test_address.trim() {
+                "" => test_module::DEFAULT_ADDRESS.to_string(),
+                typed => typed.to_string(),
+            };
+            Some(test_command::Join {
+                client,
+                user,
+                address,
+                password: self.settings.test_password.clone(),
+                steam: self.settings.test_through_steam(),
+            })
+        } else {
+            None
+        };
+        test_command::start(self, &line, path, &name, join);
+    }
+
+    /// Starts the game for a test ([`Moonglow::launch_test`]). For a
+    /// module whose project names an NWSync server, the game can't read
+    /// that content on a module of its own: the haks the server hands out
+    /// are written from it first (a job: the first time, gigabytes; then
+    /// only a hak a newer manifest changed), and the game is given a user
+    /// directory of Moonglow's that is the player's own but for its hak
+    /// and talk table folders ([`test_module::content_user_dir`]).
+    fn test_with_content(
+        &mut self,
+        client: &std::path::Path,
+        user: &std::path::Path,
+        name: &str,
+        choose: bool,
+    ) {
+        let uses =
+            (self.ws.as_ref()).is_some_and(|ws| ws.module.project_file.nwsync_settings().is_some());
+        let Some(install) = self.install.clone().filter(|_| uses) else {
+            self.launch_test(client, user, name, choose);
+            return;
+        };
+        let Some(dir) =
+            mg_module::build::cache_dir().map(|d| d.join(test_module::CONTENT_USER_DIR))
+        else {
+            self.log.error("Test Module: no cache folder to write the module's NWSync haks into");
+            return;
+        };
+        let (client, real, name) = (client.to_path_buf(), user.to_path_buf(), name.to_string());
+        self.start_job(
+            test_module::WRITE_TITLE,
+            move |ctx| -> Result<(std::path::PathBuf, String), String> {
+                let progress = |p: mg_nwsync::haks::Progress| {
+                    ctx.progress.step((p.bytes >> 20) as usize, (p.of_bytes >> 20) as usize);
+                    ctx.progress.say(format!(
+                        "writing haks: {} of {}, {} of {} MB",
+                        p.haks,
+                        p.of_haks,
+                        p.bytes >> 20,
+                        p.of_bytes >> 20
+                    ));
+                };
+                let stop = || ctx.progress.cancelled();
+                let o = mg_module::nwsync_content::WriteOptions {
+                    progress: &progress,
+                    stop: &stop,
+                    ..Default::default()
+                };
+                let said = test_module::with_content(&ctx.module, &install, &real, &dir, &o)?;
+                Ok((dir, said))
+            },
+            move |app, made| match made {
+                Ok((dir, said)) => {
+                    // (What was written, then each file on disk used over
+                    // the manifest: an entry each.)
+                    for line in said.lines() {
+                        app.log.info(format!("Test Module: {line}"));
+                    }
+                    app.launch_test(&client, &dir, &name, choose);
+                }
+                Err(e) => app.log.error(format!("Test Module: the module's NWSync content: {e}")),
+            },
+        );
+    }
+
     fn launch_test(
         &mut self,
         client: &std::path::Path,
@@ -7627,9 +8092,16 @@ impl Moonglow {
         name: &str,
         choose: bool,
     ) {
+        // (A command of Options › Test Module still running from the last
+        // test: stopped first, as the next test of its own would.)
+        test_command::stop_last(self);
         // (Through Steam where Moonglow reads the Workshop too: the test
         // and the views show the same content.)
         let steam = self.settings.test_through_steam();
+        // (A project that uses NWNX: served by a local server with it.)
+        if self.test_on_local_server(client, user, name, steam) {
+            return;
+        }
         match test_module::command(client, user, name, choose, steam).spawn() {
             Ok(game) => {
                 test_module::let_game_run(game);
@@ -7641,6 +8113,183 @@ impl Moonglow {
                 self.minimize_requested = self.settings.minimize_on_test;
             }
             Err(e) => self.log.error(format!("Test Module: {}: {e}", client.display())),
+        }
+    }
+
+    /// Test Module for a project whose `[nwnx]` uses NWNX, on Linux: the
+    /// module served by a private server with NWNX in a folder of
+    /// Moonglow's ([`test_module::LocalRun`]), and the game joining it at
+    /// the character list once the module is loaded. Whether it was taken
+    /// this way (or stopped by an error, said in the Log); `false`: the
+    /// game tests the module itself, as without NWNX.
+    fn test_on_local_server(
+        &mut self,
+        client: &std::path::Path,
+        user: &std::path::Path,
+        name: &str,
+        steam: bool,
+    ) -> bool {
+        use mg_module::nwnx;
+        let Some(ws) = self.ws.as_ref() else { return false };
+        let project = &ws.module.project_file;
+        if project.nwnx.use_nwnx != Some(true) {
+            return false;
+        }
+        let resolved = nwnx::resolve(
+            project,
+            &nwnx::Options { module: Some(&ws.module), live: true, ..Default::default() },
+        );
+        let root = ws.module.location.as_ref().and_then(|l| {
+            mg_module::project_file::ProjectFile::root_of(l).map(std::path::Path::to_path_buf)
+        });
+        for n in &resolved.notes {
+            let text = format!("Test Module: {}", text::capitalized(&n.text));
+            match n.level {
+                nwnx::Level::Error => self.log.error(text),
+                nwnx::Level::Warning if n.text == nwnx::LINUX_ONLY => {
+                    if !std::mem::replace(&mut self.nwnx_linux_said, true) {
+                        self.log.warn(text);
+                    }
+                }
+                nwnx::Level::Warning => self.log.warn(text),
+                nwnx::Level::Info => self.log.info(text),
+            }
+        }
+        if resolved.failed() {
+            self.log.error("Test Module: the game was not started (NWNX, see above)");
+            return true;
+        }
+        let Some(nwnx) = resolved.nwnx else { return false };
+        let Some(install) = self.install.clone() else { return false };
+        let Some(server) = mg_serve::server_binary(install.root.as_path()) else {
+            self.log.error(format!("Test Module: {}", mg_serve::no_server(install.root.as_path())));
+            return true;
+        };
+        let modules = install.user_folder("modules").unwrap_or_else(|| user.join("modules"));
+        let module = [modules.join(format!("{name}.mod")), modules.join(name)]
+            .into_iter()
+            .find(|p| p.exists())
+            .unwrap_or_else(|| modules.join(format!("{name}.mod")));
+        let Some(dir) = test_module::local::server_dir(name) else {
+            self.log.error("Test Module: no cache folder for the local server");
+            return true;
+        };
+        let prepare = test_module::local::prepare_module(install, module, root, dir.clone());
+        let join = self.quick_start_join();
+        let mut plan = test_module::LocalPlan::new(server, dir, prepare, join);
+        plan.nwnx = Some(nwnx);
+        plan.cdkey = Some(user.join("cdkey.ini")).filter(|p| p.is_file());
+        let game = test_module::join_command(client, user, &plan.address(), &plan.password, steam);
+        self.log.info(format!(
+            "Test Module: {name} on a local server with NWNX ({}), the game joining it",
+            plan.address()
+        ));
+        let run = test_module::LocalRun::start(plan, game);
+        self.local_run = Some((run, "Preparing the local server".into()));
+        true
+    }
+
+    /// The open project's key in `Settings::test_characters`: its folder
+    /// (where its `moonglow.toml` is), else the module's own path.
+    fn test_project_key(&self) -> Option<std::path::PathBuf> {
+        let location = self.ws.as_ref()?.module.location.as_ref()?;
+        Some(
+            mg_module::project_file::ProjectFile::root_of(location)
+                .unwrap_or_else(|| location.path())
+                .to_path_buf(),
+        )
+    }
+
+    /// How the game joins Test Module's local server
+    /// ([`test_module::quick_start_join`]), said in the Log.
+    fn quick_start_join(&mut self) -> test_module::Join {
+        let key = self.test_project_key();
+        let chosen = key.and_then(|k| self.settings.test_characters.get(&k).cloned());
+        let (join, said) =
+            test_module::quick_start_join(self.settings.test_quick_start, chosen.as_deref());
+        match said {
+            Some((Level::Warning, text)) => self.log.warn(text),
+            Some((_, text)) => self.log.info(text),
+            None => {}
+        }
+        join
+    }
+
+    /// Whether Test Module's local server runs (its run not over).
+    pub fn local_run_under_way(&self) -> bool {
+        self.local_run.as_ref().is_some_and(|(run, _)| !run.ended())
+    }
+
+    /// Build › Stop Test Server: Test Module's local server told to stop
+    /// (and the game joined to it); the run says in the Log when it has.
+    /// (Only this safety stop: Test Module's own controls are elsewhere.)
+    pub fn stop_local_run(&mut self) {
+        let Some((run, status)) = self.local_run.as_mut().filter(|(r, _)| !r.ended()) else {
+            return;
+        };
+        run.stop();
+        *status = "Stopping the local server".into();
+        self.log.info("Test Module: stopping the local server");
+    }
+
+    /// As Moonglow closes: the local run stopped and waited for (at most
+    /// [`test_module::local::STOP_WAIT`]), what it said put in the Log.
+    fn stop_local_run_and_wait(&mut self) {
+        let Some((run, _)) = self.local_run.as_mut() else { return };
+        if !run.stop_and_wait(test_module::local::STOP_WAIT) {
+            self.log.warn("Test Module: the local run had not ended as Moonglow closed");
+        }
+        self.poll_local_run(&egui::Context::default());
+    }
+
+    /// What Test Module's local server said since the last frame, in the
+    /// Log, and what the status bar says of it.
+    fn poll_local_run(&mut self, ctx: &egui::Context) {
+        let Some((run, status)) = self.local_run.as_mut() else { return };
+        let mut lines = Vec::new();
+        for p in run.poll() {
+            use test_module::Progress;
+            match p {
+                Progress::Preparing => *status = "Preparing the local server".into(),
+                Progress::Starting { port } => {
+                    *status = format!("Starting the local server (port {port})");
+                }
+                Progress::Loaded { seconds } => {
+                    *status = "The module is loaded".into();
+                    lines.push((Level::Info, format!("module loaded in {seconds:.1} s")));
+                }
+                Progress::Joining => {
+                    *status = "The game is joining the local server".into();
+                    lines.push((Level::Info, "the game is joining".into()));
+                }
+                Progress::Log(line) => {
+                    let (level, text) = if let Some(t) = line.strip_prefix("error: ") {
+                        (Level::Error, t.to_string())
+                    } else if let Some(t) = line.strip_prefix("warning: ") {
+                        (Level::Warning, t.to_string())
+                    } else {
+                        (Level::Info, line)
+                    };
+                    lines.push((level, text));
+                }
+                Progress::Ended { how, failed } => {
+                    lines.push((if failed { Level::Error } else { Level::Info }, how));
+                }
+            }
+        }
+        let ended = run.ended();
+        if ended {
+            self.local_run = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        for (level, line) in lines {
+            let line = format!("Test Module: {line}");
+            match level {
+                Level::Info => self.log.info(line),
+                Level::Warning => self.log.warn(line),
+                Level::Error => self.log.error(line),
+            }
         }
     }
 
@@ -8232,6 +8881,11 @@ impl Moonglow {
         if waits.layers || waits.changed {
             self.game_data_changed();
         }
+        // (The browser's and the views' load order is another: a Sync's
+        // newer manifest, another module's haks.)
+        if waits.layers {
+            self.load_order_changed();
+        }
         self.log.info(format!("The game data is free again: {} updated", waits.said()));
     }
 
@@ -8241,19 +8895,34 @@ impl Moonglow {
     /// must be free.
     fn layer_open_module(&mut self) {
         let Some(game) = exclusive(&mut self.game) else { return };
-        remove_layers(&mut game.resman, |l| l.priority == priority::MODULE || is_hak_layer(l));
+        remove_layers(&mut game.resman, is_module_layer);
+        // (What was mounted replaced, nothing else of the NWSync window:
+        // this is reached after edits and before jobs that read the game,
+        // and a Sync under way goes on. Closing or opening a module
+        // forgets the rest, `NwSyncContent::module_closed`.)
+        self.nwsync_content.mounted = None;
         let mut layered = Vec::new();
         match (&mut self.ws, &self.install) {
             (Some(ws), Some(gi)) => {
                 // (Module Properties' hak list as it is now, unsaved
                 // changes included.)
                 let _ = ws.flush();
-                let (missing, wrong) = ws.module.stack_onto(&mut game.resman, gi);
+                let mg_module::Stacked { missing, wrong, nwsync } =
+                    ws.module.stack(&mut game.resman, gi);
                 for h in missing {
                     self.log.warn(text::capitalized(&gi.hak_not_found(&h)));
                 }
                 if let Some(e) = wrong {
                     self.log.error(format!("Could not open the module's haks: {e}"));
+                }
+                if let Some(n) = nwsync {
+                    if let Some(line) = n.summary() {
+                        self.log.info(line);
+                    }
+                    for w in n.warnings() {
+                        self.log.warn(format!("NWSync content: {w}"));
+                    }
+                    self.nwsync_content.mounted = Some(n);
                 }
                 layered = ws.module.haks().unwrap_or_default();
             }
@@ -8278,6 +8947,12 @@ impl Moonglow {
     #[doc(hidden)]
     pub fn game_changes_waiting(&self) -> bool {
         self.game_waits.any()
+    }
+
+    /// How many times the load order has changed (for the tests).
+    #[doc(hidden)]
+    pub fn load_orders(&self) -> u64 {
+        self.load_order
     }
 
     /// Whether something other than the window reads the game data (a job,
@@ -8357,6 +9032,13 @@ fn kept_by_kind<'a, T>(kept: &'a [(String, T)], tab: &Tab) -> Option<&'a (String
 /// `ResMan::add_haks` labels them).
 fn is_hak_layer(layer: &mg_resman::Layer) -> bool {
     layer.label.starts_with("hak:")
+}
+
+/// A layer the open module put in: its own, its haks', its NWSync content's.
+fn is_module_layer(layer: &mg_resman::Layer) -> bool {
+    layer.priority == priority::MODULE
+        || is_hak_layer(layer)
+        || mg_module::nwsync_content::is_nwsync_layer(layer)
 }
 
 /// Takes the layers `gone` says out of the load order.

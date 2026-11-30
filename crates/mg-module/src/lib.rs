@@ -31,12 +31,16 @@ pub mod instances;
 pub mod journal;
 pub mod lighting;
 pub mod lights;
+pub mod links;
 pub mod locks;
+pub mod merge;
 pub mod minimap;
 pub mod models;
 pub mod nasher;
 pub mod new;
+pub mod nwnx;
 pub mod nwsync;
+pub mod nwsync_content;
 pub mod outside;
 pub mod palette;
 pub mod palette_add;
@@ -54,6 +58,7 @@ pub mod row_uses;
 pub mod script_set;
 pub mod script_wizard;
 pub mod search;
+pub mod server_dir;
 pub mod sounds;
 pub mod stamp;
 pub mod store_setup;
@@ -126,6 +131,13 @@ impl ModuleLocation {
     }
 }
 
+/// A number no module's resource names have had as their
+/// [`Module::names_revision`].
+fn next_names_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A module's resources.
 #[derive(Debug, Clone)]
 pub struct Module {
@@ -134,6 +146,9 @@ pub struct Module {
     pub file_type: [u8; 4],
     pub description: Description,
     resources: IndexMap<ResKey, Arc<[u8]>>,
+    /// A number no other set of resource names has had: another one each
+    /// time a resource is added or removed ([`Module::names_revision`]).
+    names_revision: u64,
     dirty: bool,
     /// The nasher project the module is kept in, when it is.
     pub project: Option<Box<nasher::Project>>,
@@ -173,6 +188,7 @@ impl Module {
             file_type: *b"MOD ",
             description: Description::default(),
             resources: IndexMap::new(),
+            names_revision: next_names_revision(),
             dirty: false,
             project: None,
             folder: None,
@@ -263,6 +279,7 @@ impl Module {
         let (project, resources) = nasher::Project::open(root, target)?;
         let mut m = Module::new();
         m.resources = resources;
+        m.names_revision = next_names_revision();
         m.location =
             Some(ModuleLocation::Project { root: root.into(), target: project.target.clone() });
         m.project = Some(Box::new(project));
@@ -319,6 +336,7 @@ impl Module {
     /// this one's location and project.
     pub fn adopt_resources(&mut self, other: Module) {
         self.resources = other.resources;
+        self.names_revision = next_names_revision();
         self.dirty = true;
     }
 
@@ -353,6 +371,14 @@ impl Module {
         self.resources.contains_key(key)
     }
 
+    /// A number that stands for the resources' names as the module holds
+    /// them: the same until a resource is added or removed (not when one
+    /// is set again), and one no other module or earlier state has had,
+    /// so a cache of what the names decide can tell it is stale.
+    pub fn names_revision(&self) -> u64 {
+        self.names_revision
+    }
+
     /// A resource's bytes as the module holds them: another `Arc` once
     /// the resource is set again, so a cache can tell what changed.
     pub fn shared(&self, key: &ResKey) -> Option<&Arc<[u8]>> {
@@ -361,12 +387,17 @@ impl Module {
 
     /// Adds or replaces a resource (a replaced resource keeps its position).
     pub fn set(&mut self, key: ResKey, data: impl Into<Arc<[u8]>>) {
-        self.resources.insert(key, data.into());
+        if self.resources.insert(key, data.into()).is_none() {
+            self.names_revision = next_names_revision();
+        }
         self.dirty = true;
     }
 
     pub fn remove(&mut self, key: &ResKey) -> Option<Arc<[u8]>> {
         let removed = self.resources.shift_remove(key);
+        if removed.is_some() {
+            self.names_revision = next_names_revision();
+        }
         self.dirty |= removed.is_some();
         removed
     }
@@ -439,16 +470,33 @@ impl Module {
     /// haks (the user's, else the install's), then the module itself.
     /// The haks found nowhere, and what went wrong opening the others, if
     /// anything did: the module is put over what there is either way.
+    /// ([`Module::stack`], which says what became of its NWSync content
+    /// too.)
     pub fn stack_onto(
         &self,
         resman: &mut mg_resman::ResMan,
         install: &mg_resman::GameInstall,
     ) -> (Vec<String>, Option<mg_resman::ResError>) {
+        let s = self.stack(resman, install);
+        (s.missing, s.wrong)
+    }
+
+    /// [`Module::stack_onto`], with the content of the NWSync server the
+    /// project names (`[nwsync] source`) over the haks, as the game has
+    /// it ([`nwsync_content`]): a hak not on disk that it holds is not
+    /// missing.
+    pub fn stack(
+        &self,
+        resman: &mut mg_resman::ResMan,
+        install: &mg_resman::GameInstall,
+    ) -> Stacked {
         let haks = self.haks().unwrap_or_default();
-        let (missing, wrong) = match resman.add_haks(install, &haks) {
+        let (mut missing, wrong) = match resman.add_haks(install, &haks) {
             Ok(missing) => (missing, None),
             Err(e) => (Vec::new(), Some(e)),
         };
+        let nwsync = (self.project_file.nwsync_settings())
+            .map(|s| self.mount_nwsync(resman, install, &s, &mut missing));
         // The walkmesh bake's rows the haks' table lacks yet, drawn as the
         // project's build will add them (`bake::PENDING_LABEL`).
         let rows = self.project_file.baked_rows().ok();
@@ -459,7 +507,7 @@ impl Module {
             mg_resman::LayerClass::Erf,
             self.container(),
         );
-        (missing, wrong)
+        Stacked { missing, wrong, nwsync }
     }
 
     /// A snapshot of the resources as a resman container (cheap: the data
@@ -1224,6 +1272,18 @@ pub fn gff_root(
 pub(crate) fn build_date() -> (u32, u32) {
     let set = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|s| s.parse::<u64>().ok());
     mg_core::time::year_day(set.unwrap_or_else(mg_core::time::unix_now))
+}
+
+/// What [`Module::stack`] put together, and what it lacks.
+#[derive(Debug)]
+pub struct Stacked {
+    /// The haks the module lists that are found nowhere the game looks
+    /// (and that its NWSync content doesn't hold).
+    pub missing: Vec<String>,
+    /// What went wrong opening a hak that is there.
+    pub wrong: Option<mg_resman::ResError>,
+    /// The NWSync content, where the project names a server.
+    pub nwsync: Option<nwsync_content::Mounted>,
 }
 
 #[cfg(test)]

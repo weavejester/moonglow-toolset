@@ -8,6 +8,7 @@
 pub(crate) const ORDERS: &[(&str, &[&str], Option<&str>)] = &[
     ("area_reshape.rs:resize_window#1", &["OK", "Cancel"], None),
     ("area_reshape.rs:rotate_window#1", &["OK", "Cancel"], None),
+    ("area_reshape.rs:shift_window#1", &["OK", "Cancel"], None),
     ("area_reshape.rs:tileset_window#1", &["OK", "Cancel"], None),
     ("area_tools.rs:adjust_window#1", &["OK", "Apply", "Cancel"], None),
     ("area_view.rs:set_window#1", &["OK", "Cancel"], None),
@@ -44,6 +45,7 @@ pub(crate) const ORDERS: &[(&str, &[&str], Option<&str>)] = &[
     ("nui_view/layouts.rs:create#1", &["Create", "Cancel"], None),
     ("nui_view.rs:how_to_open#1", &["Copy", "Close"], None),
     ("nui_view/workflow.rs:create_bind#1", &["Create", "Cancel"], None),
+    ("nwsync_content_view.rs:window#1", &["Sync", "Clean Up Cache…", "Close"], None),
     ("nwsync_view.rs:window#1", &["Publish", "Remove Unused Data", "Upload"], None),
     ("outside.rs:window#1", &["Keep Moonglow's", "Take the Files'", "Later"], None),
     ("palette_categories.rs:window#1", &["OK", "Use the Game's Categories", "Cancel"], None),
@@ -63,6 +65,7 @@ pub(crate) const ORDERS: &[(&str, &[&str], Option<&str>)] = &[
     ("script_view.rs:windows#1", &["Find Next"], None),
     ("script_wizard.rs:window#1", &["< Back", "Next >", "Finish", "Cancel"], Some(WIZARD)),
     ("side_doc.rs:closing_window#1", &["Save", "Don't Save", "Cancel"], None),
+    ("sky_picker.rs:window#1", &["OK", "Cancel"], None),
     ("store_wizard.rs:popup_window#1", &["OK", "Cancel"], None),
     ("store_wizard.rs:window#1", &["< Back", "Next >", "Finish", "Cancel"], Some(WIZARD)),
     ("table_view.rs:column_window#1", &["Add", "Cancel"], None),

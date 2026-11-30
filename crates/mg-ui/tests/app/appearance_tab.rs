@@ -35,14 +35,14 @@ fn text_size(h: &mut Harness<'_, Moonglow>, zoom: f32) {
 }
 
 /// The Appearance Gallery opened on its own (Tools › Appearance Gallery).
-fn open_gallery(h: &mut Harness<'_, Moonglow>) {
+pub(crate) fn open_gallery(h: &mut Harness<'_, Moonglow>) {
     h.state_mut().actions.push(mg_ui::Action::PlaceableGallery);
     settle(h);
     assert!(h.state().dock.find_tab(&Tab::PlaceableGallery).is_some(), "the gallery's tab");
 }
 
 /// The kind shown, as the header's switch would set it.
-fn kind(h: &mut Harness<'_, Moonglow>, kind: mg_ui::appearance_gallery::Kind) {
+pub(crate) fn kind(h: &mut Harness<'_, Moonglow>, kind: mg_ui::appearance_gallery::Kind) {
     let g = h.state_mut().placeable_gallery.get_or_insert_with(Default::default);
     (g.kind, g.filter) = (kind, String::new());
     settle(h);
@@ -119,6 +119,7 @@ fn the_appearance_gallery_comes_to_rest() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -120.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     settle(&mut h);
@@ -239,6 +240,7 @@ fn of_five_thousand_appearances_the_pictures_in_sight_are_asked_for() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -4000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.step();
@@ -435,7 +437,7 @@ fn chest_and_bandit(m: &mut Module, game: &mg_rules::GameData, area: ResRef) {
 
 /// The kit grid named `name` (a list to a screen reader): its rect and
 /// how many cells it has.
-fn grid_of(h: &Harness<'_, Moonglow>, name: &str) -> (egui::Rect, usize) {
+pub(crate) fn grid_of(h: &Harness<'_, Moonglow>, name: &str) -> (egui::Rect, usize) {
     let g = h
         .query_all_by(|n| {
             n.role() == egui::accesskit::Role::List && n.label().as_deref() == Some(name)
@@ -446,7 +448,7 @@ fn grid_of(h: &Harness<'_, Moonglow>, name: &str) -> (egui::Rect, usize) {
 }
 
 /// The cells of grid `name` built, by place (from 1): their rects.
-fn cells_of(h: &Harness<'_, Moonglow>, name: &str) -> Vec<(usize, egui::Rect)> {
+pub(crate) fn cells_of(h: &Harness<'_, Moonglow>, name: &str) -> Vec<(usize, egui::Rect)> {
     let (_, count) = grid_of(h, name);
     let mut cells: Vec<(usize, egui::Rect)> = h
         .query_all_by(|n| {
@@ -962,6 +964,7 @@ fn of_five_thousand_portraits_those_in_sight_are_asked_for() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -4000.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.step();
@@ -1300,6 +1303,7 @@ fn an_armor_s_torso_pictures_show_two_whole_rows() {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -60.0),
                         phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::NONE,
                     });
                     settle(h);
@@ -1325,6 +1329,7 @@ fn an_armor_s_torso_pictures_show_two_whole_rows() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, 4000.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             settle(&mut h);

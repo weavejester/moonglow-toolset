@@ -207,6 +207,26 @@ fn the_command_palette_s_key_and_menu_row_look_among_the_commands() {
     assert!(h.state().quick_open.shown().0.iter().all(|r| !r.ends_with(".nss")));
 }
 
+/// Build's NWSync Content… is found as the menus' other commands are (by
+/// its name, and by its menu's), and runs from the field: its window
+/// opens (saying, for a module whose project names no NWSync server, how
+/// to name one).
+#[test]
+fn nwsync_content_is_found_and_runs() {
+    let (mut h, _) = quick_harness("nwsync-content", 1400.0);
+    command_palette(&mut h, "nwsync content");
+    assert_eq!(quick_open_rows(&h).first().map(String::as_str), Some("NWSync Content…"));
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    quick_open(&mut h, "content build");
+    let rows = quick_open_rows(&h);
+    assert!(rows.iter().any(|r| r == "NWSync Content…"), "{rows:?}");
+    quick_open_row(&h, "NWSync Content…").click();
+    settle(&mut h);
+    assert!(h.state().nwsync_content.open, "its window");
+    h.get_by_label_contains("names no NWSync server");
+}
+
 /// Escape closes it and gives the keys back to the field that had them:
 /// typing goes on there.
 #[test]
@@ -718,7 +738,8 @@ fn assert_kept_in(window: egui::Rect, pop: egui::Rect, at: &str) {
 
 /// What Quick Open's index and a keystroke cost, on the largest load
 /// order here: the game's, with a builder's haks where `MOONGLOW_HAKS`
-/// or `~/Projects/tdod-module/build/hak` has them. Run by hand, in
+/// or `~/Projects/tdod-module/build/hak` has them (where `MG_TDOD` names
+/// that project). Run by hand, in
 /// release: `cargo test -p mg-ui --release --test app quick_open_costs --
 /// --ignored --nocapture`.
 #[test]
@@ -732,9 +753,8 @@ fn quick_open_costs() {
     let mut game = mg_rules::GameData::open(&install).unwrap();
     let mut dirs = mg_testkit::builder_hak_dirs();
     if dirs.is_empty() {
-        let tdod = std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join("Projects/tdod-module/build/hak"));
-        dirs.extend(tdod.filter(|d| d.is_dir()));
+        let haks = mg_testkit::builder_project().map(|p| p.join("build/hak"));
+        dirs.extend(haks.filter(|d| d.is_dir()));
     }
     let mut haks = 0;
     for dir in &dirs {

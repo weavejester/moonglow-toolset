@@ -18,6 +18,15 @@
 //! goes to it as the tree's does. Only the rows in sight are laid out. The
 //! module tree keeps its areas opened out beside it (ruling R2).
 //!
+//! The chevron at its header's end folds it to that one header
+//! (Taro49's report, the owner's ruling of 2026-11-28, option B:
+//! `Settings::outliner_folded`, kept per installation), the panel over it
+//! taking the dock's height, and brings it back at the seam kept; folded,
+//! the module tree follows the view's selection again
+//! (`tree::follow_selection`). A dock too short for its rows folds it the
+//! same way (`shell::left_dock`), the chevron then shown folded and
+//! dimmed.
+//!
 //! The selection in the view is followed: as it changes, the kind of the
 //! one selected last opens and its row is brought into sight. Its kinds are
 //! closed at first but for the selection's (an area can hold hundreds of
@@ -138,6 +147,12 @@ pub(crate) struct Outliner {
     /// kinds): made again only as either changes, not at every frame (a
     /// table can have a hundred columns).
     columns_seen: std::collections::HashMap<u32, ((u64, u64), std::sync::Arc<ColumnsSeen>)>,
+    /// The Outliner drawn folded to its header under the Left Dock's tabs
+    /// this frame (`shell::left_dock`: by its chevron, or by a dock too
+    /// short for its rows), set before the panel over it is drawn: the
+    /// module tree follows the selection while it is
+    /// (`tree::follow_selection`), and F6 passes it by.
+    pub(crate) folded: bool,
 }
 
 /// A table's columns as the Outliner lists them ([`Outliner::columns_seen`]).
@@ -307,9 +322,16 @@ pub(crate) fn take_keys(app: &mut Moonglow, ctx: &egui::Context) {
 }
 
 /// The Outliner, under the Left Dock's tabs: its header (its name, the
-/// area's, Expand All and Collapse All) over its rows, which scroll; a
-/// group of its own, named [`OUTLINER`].
-pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
+/// area's, Expand All and Collapse All, and the chevron that folds it to
+/// the header, `folded` as it is drawn, `short` where the dock's height
+/// alone folds it) over its rows, which scroll; a group of its own, named
+/// [`OUTLINER`]. Whether the chevron was clicked.
+pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, folded: bool, short: bool) -> bool {
+    with_end(ui, HeaderEnd::Fold { folded, short }, |ui| contents_ui(app, ui))
+}
+
+/// What the Outliner lists, drawn in `ui` ([`ui`], [`alone`]).
+fn contents_ui(app: &mut Moonglow, ui: &mut Ui) {
     match contents(app) {
         Some(Contents::Area(_)) => _ = ui.scope(|ui| panel(app, ui)),
         Some(Contents::Bookmarks(key)) => _ = ui.scope(|ui| bookmarks(app, ui, key, false)),
@@ -327,26 +349,83 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
 /// tip) at the end of its header, where the tab bar's would be. Whether
 /// the button was clicked.
 pub(crate) fn alone(app: &mut Moonglow, ui: &mut Ui, fold: &str) -> bool {
-    let id = egui::Id::new(ALONE_FOLD);
-    ui.data_mut(|d| d.insert_temp(id, (fold.to_string(), false)));
-    self::ui(app, ui);
-    ui.data_mut(|d| d.remove_temp::<(String, bool)>(id)).is_some_and(|(_, clicked)| clicked)
+    with_end(ui, HeaderEnd::Dock(fold.to_string()), |ui| contents_ui(app, ui))
 }
 
-/// Where [`alone`] keeps the fold button's tip, and whether it was
-/// clicked, while the Outliner is drawn.
-const ALONE_FOLD: &str = "outliner-alone-fold";
+/// The button at the end of the Outliner's header in the Left Dock: the
+/// dock's fold button where the Outliner is alone in it ([`alone`]), its
+/// own chevron under the dock's tabs ([`ui`]).
+#[derive(Clone)]
+enum HeaderEnd {
+    /// The dock's fold button, with its tip.
+    Dock(String),
+    /// The chevron: the Outliner folded to its header as drawn, and
+    /// whether by the dock's height alone (dimmed then: only a taller dock
+    /// brings the rows back).
+    Fold { folded: bool, short: bool },
+}
 
-/// The Left Dock's fold button, at the end of the Outliner's header where
-/// it is drawn alone in the dock ([`alone`]); not in a window's.
-fn alone_fold(ui: &mut Ui, window: bool) {
-    let id = egui::Id::new(ALONE_FOLD);
-    let Some((tip, _)) = ui.data(|d| d.get_temp::<(String, bool)>(id)).filter(|_| !window) else {
+/// `draw` with `end` at the end of the Outliner's header: whether its
+/// button was clicked.
+fn with_end(ui: &mut Ui, end: HeaderEnd, draw: impl FnOnce(&mut Ui)) -> bool {
+    let id = egui::Id::unique(HEADER_END);
+    ui.data_mut(|d| d.insert_temp(id, (end, false)));
+    draw(ui);
+    let kept = ui.data_mut(|d| {
+        let kept = d.get_temp::<(HeaderEnd, bool)>(id);
+        d.remove::<(HeaderEnd, bool)>(id);
+        kept
+    });
+    kept.is_some_and(|(_, clicked)| clicked)
+}
+
+/// Where [`with_end`] keeps the header's end button, and whether it was
+/// clicked, while the Outliner is drawn.
+const HEADER_END: &str = "outliner-header-end";
+
+/// The chevron's name for a screen reader (and tests), the Outliner shown.
+pub const FOLD_OUTLINER: &str = "Fold the Outliner";
+/// The chevron's name, the Outliner folded.
+pub const UNFOLD_OUTLINER: &str = "Unfold the Outliner";
+
+/// The button at the end of the Outliner's header in the Left Dock
+/// ([`HeaderEnd`]); none in a window's (`window`).
+pub(crate) fn header_end(ui: &mut Ui, window: bool) {
+    let id = egui::Id::unique(HEADER_END);
+    let Some((end, _)) = ui.data(|d| d.get_temp::<(HeaderEnd, bool)>(id)).filter(|_| !window)
+    else {
         return;
     };
-    let side = mg_uikit::shell::Side::Left;
-    if mg_uikit::shell::fold_button_tip(ui, side, crate::shell::LEFT_DOCK, &tip).clicked() {
-        ui.data_mut(|d| d.insert_temp(id, (tip, true)));
+    let clicked = match &end {
+        HeaderEnd::Dock(tip) => {
+            let side = mg_uikit::shell::Side::Left;
+            mg_uikit::shell::fold_button_tip(ui, side, crate::shell::LEFT_DOCK, tip).clicked()
+        }
+        HeaderEnd::Fold { folded, short } => {
+            use mg_uikit::Icon;
+            let (icon, name, tip) = match (*folded, *short) {
+                (false, _) => (Icon::ChevronDown, FOLD_OUTLINER, "Fold the Outliner to its header"),
+                (true, false) => {
+                    (Icon::ChevronRight, UNFOLD_OUTLINER, "Show the Outliner's rows again")
+                }
+                (true, true) => (
+                    Icon::ChevronRight,
+                    UNFOLD_OUTLINER,
+                    "The dock is too short for the Outliner's rows",
+                ),
+            };
+            let button = mg_uikit::IconButton::new(icon, name).icon_only(true);
+            let shown = ui.add_enabled(!*short, button);
+            // (Dimmed where the dock is too short, its tip still said.)
+            let shown = match short {
+                true => shown.on_disabled_hover_text(tip),
+                false => shown.on_hover_text(tip),
+            };
+            shown.clicked()
+        }
+    };
+    if clicked {
+        ui.data_mut(|d| d.insert_temp(id, (end, true)));
     }
 }
 
@@ -405,14 +484,14 @@ struct Filtering {
 /// goes to the first match. The text is kept when another area comes to the
 /// front, and cleared when the module is closed.
 fn filter_field(app: &mut Moonglow, ui: &mut Ui, here: bool) -> Filtering {
-    let id = egui::Id::new("outliner-filter");
+    let id = egui::Id::unique("outliner-filter");
     let mut text = app.buffers.get(&id).cloned().unwrap_or_default();
     // (The same margins as the module tree's Filter.)
     let bar = egui::Margin { left: 8, right: 8, top: 4, bottom: 4 };
     let left = egui::Frame::new()
         .inner_margin(bar)
         .show(ui, |ui| {
-            crate::widgets::SearchField::new(egui::Id::new("outliner-filter-field"), &mut text)
+            crate::widgets::SearchField::new(egui::Id::unique("outliner-filter-field"), &mut text)
                 .icon(mg_uikit::Icon::Filter)
                 .hint("Filter")
                 .name(OUTLINER_FILTER)
@@ -431,7 +510,7 @@ fn filter_field(app: &mut Moonglow, ui: &mut Ui, here: bool) -> Filtering {
     app.buffers.insert(id, text);
     let changed = crate::widgets::text_changed(ui, id, filter.as_str());
     if changed {
-        let changes = egui::Id::new(tree::OUTLINER_FILTER_CHANGES);
+        let changes = egui::Id::unique(tree::OUTLINER_FILTER_CHANGES);
         ui.data_mut(|d| *d.get_temp_mut_or(changes, 0_u64) += 1);
     }
     Filtering { filter, changed, down: left == Some(crate::widgets::FilterLeft::Down) }
@@ -452,7 +531,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         o.fold = None;
         o.to_first = keys_are(&ctx, Keys::Outliner);
         o.cursor = None;
-        ctx.data_mut(|d| d.remove_temp::<(String, f64)>(egui::Id::new("outliner-typed")));
+        ctx.data_mut(|d| d.remove_temp::<(String, f64)>(egui::Id::unique("outliner-typed")));
     }
     // (A row of another area kept anyhow: not the keys'.)
     if app.outliner.cursor.and_then(area_of).is_some_and(|a| a != area) {
@@ -491,14 +570,20 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     };
     let keymap = &app.keymap;
     let header = mg_uikit::shell::PanelHeader::new(OUTLINER).detail(detail).name(OUTLINER_HEADER);
-    let mut fold = header.show(ui, |ui| crate::palette_view::fold_icons(ui, "kind", keymap)).inner;
+    let shown = header.show(ui, |ui| {
+        let fold = crate::palette_view::fold_icons(ui, "kind", keymap);
+        header_end(ui, false);
+        fold
+    });
+    let mut fold = shown.inner;
     fold = fold.or(app.outliner.fold_all.take());
     if here && let Some(asked) = crate::palette_view::fold_keys(ui, &app.keymap) {
         app.outliner.fold_all = Some(asked);
         ctx.request_repaint();
     }
     // (Folded to its header, in a dock too short for its rows and the
-    // panel over it: `shell::left_dock`. Its rows come back with the room.)
+    // panel over it, or by its chevron: `shell::left_dock`. Its rows come
+    // back with the room, or the chevron clicked again.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -543,7 +628,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         )
     });
     if filter.is_empty() {
-        outliner.unfiltered_offset = Some((area, rows.state.offset.y));
+        outliner.unfiltered_offset = Some((area, rows.state.clamped_offset().y));
     }
     let went = rows.inner;
     if went {
@@ -635,7 +720,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         let text = |at: TreeAt| contents.map_or_else(String::new, |c| tree::outliner_text(at, c));
         let seek = |from: Option<TreeAt>, typed: &str| tree::seek_in(&listed, from, typed, &text);
         if let Some(at) =
-            tree::typed_row(ui, egui::Id::new("outliner-typed"), app.outliner.cursor, &seek)
+            tree::typed_row(ui, egui::Id::unique("outliner-typed"), app.outliner.cursor, &seek)
         {
             app.outliner.cursor = Some(at);
             app.outliner.cursor_moved = true;
@@ -756,8 +841,9 @@ fn bookmarks(app: &mut Moonglow, ui: &mut Ui, key: ResKey, window: bool) {
     let header = mg_uikit::shell::PanelHeader::new(OUTLINER)
         .detail(key.resref.to_string())
         .name(OUTLINER_HEADER);
-    header.show(ui, |_| ());
-    // (Folded to its header in a dock too short for its rows.)
+    header.show(ui, |ui| header_end(ui, window));
+    // (Folded to its header in a dock too short for its rows, or by its
+    // chevron.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -916,7 +1002,7 @@ fn bookmarks(app: &mut Moonglow, ui: &mut Ui, key: ResKey, window: bool) {
             .then(|| {
                 crate::tree::typed_row(
                     ui,
-                    egui::Id::new(("outliner-marks-typed", key)),
+                    egui::Id::unique(("outliner-marks-typed", key)),
                     cursor,
                     &seek,
                 )
@@ -1000,14 +1086,15 @@ fn tileset(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
             if ui.add(collapse).on_hover_text("Close every group").clicked() {
                 asked = Some(false);
             }
-            alone_fold(ui, window);
+            header_end(ui, window);
             asked
         })
         .inner;
     if let Some(open) = folded_all {
         app.tilesets[at].outline_open = [open; 6];
     }
-    // (Folded to its header in a dock too short for its rows.)
+    // (Folded to its header in a dock too short for its rows, or by its
+    // chevron.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -1103,14 +1190,14 @@ fn tileset(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
                     // (Its arrow a button of its own: it opens and closes
                     // the group; the row goes to its page.)
                     let arrow = (counts[g] > 0).then(|| {
-                        let id = ui.id().with(("outline-arrow", g));
+                        let id = ui.scope_id().with(("outline-arrow", g));
                         let r = ui.interact(shown.arrow, id, egui::Sense::click());
                         let said = match open[g] {
                             true => format!("Close {name}"),
                             false => format!("Open {name}"),
                         };
                         r.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said)
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &said)
                         });
                         r
                     });
@@ -1231,7 +1318,7 @@ fn tileset(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
         };
         let typed = (!rows.is_empty())
             .then(|| {
-                tree::typed_row(ui, egui::Id::new(("outliner-tileset-typed", id)), cursor, &seek)
+                tree::typed_row(ui, egui::Id::unique(("outliner-tileset-typed", id)), cursor, &seek)
             })
             .flatten();
         if let Some(to) = to.or(typed).filter(|_| !rows.is_empty()) {
@@ -1287,8 +1374,9 @@ fn hak(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
     crate::side_doc::note_pointer(app, ui, &crate::Tab::Hak(id));
     let detail = app.haks[at].title().trim_end_matches(" *").to_string();
     let header = mg_uikit::shell::PanelHeader::new(OUTLINER).detail(detail).name(OUTLINER_HEADER);
-    header.show(ui, |ui| alone_fold(ui, window));
-    // (Folded to its header in a dock too short for its rows.)
+    header.show(ui, |ui| header_end(ui, window));
+    // (Folded to its header in a dock too short for its rows, or by its
+    // chevron.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -1410,7 +1498,9 @@ fn hak(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
             crate::dialog_view::type_ahead(&texts, from, &mg_core::text::fold(typed))
         };
         let typed = (!types.is_empty())
-            .then(|| tree::typed_row(ui, egui::Id::new(("outliner-hak-typed", id)), cursor, &seek))
+            .then(|| {
+                tree::typed_row(ui, egui::Id::unique(("outliner-hak-typed", id)), cursor, &seek)
+            })
             .flatten();
         if let Some(to) = to.or(typed).filter(|_| !types.is_empty()) {
             app.outliner.marks_cursor = Some((owner, to));
@@ -1460,10 +1550,11 @@ fn factions(app: &mut Moonglow, ui: &mut Ui, window: bool) {
     let header =
         mg_uikit::shell::PanelHeader::new(OUTLINER).detail("Factions").name(OUTLINER_HEADER);
     header.show(ui, |ui| {
-        alone_fold(ui, window);
+        header_end(ui, window);
         ui.add(mg_uikit::Badge::count(names.len()));
     });
-    // (Folded to its header in a dock too short for its rows.)
+    // (Folded to its header in a dock too short for its rows, or by its
+    // chevron.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -1471,7 +1562,7 @@ fn factions(app: &mut Moonglow, ui: &mut Ui, window: bool) {
     let cursor = Some((chosen as usize).min(names.len().saturating_sub(1)));
     // (The chosen faction brought into sight where it was chosen elsewhere:
     // the matrix, the Reactions panel, an Add.)
-    let seen_id = egui::Id::new(("outliner-factions-chosen", window));
+    let seen_id = egui::Id::unique(("outliner-factions-chosen", window));
     let elsewhere = ctx.data(|d| d.get_temp::<u32>(seen_id)) != Some(chosen);
     if elsewhere {
         ctx.data_mut(|d| d.insert_temp(seen_id, chosen));
@@ -1555,7 +1646,9 @@ fn factions(app: &mut Moonglow, ui: &mut Ui, window: bool) {
             crate::dialog_view::type_ahead(&texts, from, &mg_core::text::fold(typed))
         };
         let typed = (!names.is_empty())
-            .then(|| tree::typed_row(ui, egui::Id::new("outliner-factions-typed"), cursor, &seek))
+            .then(|| {
+                tree::typed_row(ui, egui::Id::unique("outliner-factions-typed"), cursor, &seek)
+            })
             .flatten();
         if let Some(to) = to.or(typed).filter(|_| !names.is_empty()) {
             app.outliner.marks_cursor = Some((owner, to));
@@ -1630,14 +1723,15 @@ fn columns(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
                         .icon_only(true);
                 ui.add(b).on_hover_text(tip).clicked()
             });
-            alone_fold(ui, window);
+            header_end(ui, window);
             shown.inner
         })
         .inner;
     if show_all {
         app.tables[at].hidden.clear();
     }
-    // (Folded to its header in a dock too short for its rows.)
+    // (Folded to its header in a dock too short for its rows, or by its
+    // chevron.)
     if ui.available_height() < mg_uikit::row_height(ui) {
         return;
     }
@@ -1762,7 +1856,7 @@ fn columns(app: &mut Moonglow, ui: &mut Ui, id: u32, window: bool) {
         };
         let typed = (!names.is_empty())
             .then(|| {
-                tree::typed_row(ui, egui::Id::new(("outliner-columns-typed", id)), cursor, &seek)
+                tree::typed_row(ui, egui::Id::unique(("outliner-columns-typed", id)), cursor, &seek)
             })
             .flatten();
         if let Some(to) = to.or(typed).filter(|_| !names.is_empty()) {
@@ -1805,7 +1899,7 @@ pub(crate) fn strip(app: &mut Moonglow, ui: &mut Ui, owner: Owner) {
         (false, Owner::Hak(_)) => "Show the Outliner: the hak's contents by type",
         (false, Owner::Factions) => "Show the Outliner: the factions",
     };
-    let shown = egui::Panel::left(egui::Id::new(("outliner-strip", owner)))
+    let shown = egui::Panel::left(egui::Id::unique(("outliner-strip", owner)))
         .exact_size(STRIP)
         .resizable(false)
         .frame(egui::Frame::new().fill(t.bar))
@@ -1849,7 +1943,7 @@ pub(crate) fn over(app: &mut Moonglow, ui: &mut Ui, owner: Owner) {
     // (Over the editor: its fill and its edge, and the presses there its.)
     child.interact(
         over,
-        egui::Id::new(("outliner-over-ground", owner)),
+        egui::Id::unique(("outliner-over-ground", owner)),
         egui::Sense::click_and_drag(),
     );
     child.painter().rect_filled(over, 0.0, t.panel);

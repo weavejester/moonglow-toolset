@@ -254,23 +254,7 @@ struct Reveal {
 /// The tree path (child indices) of the first branch of `p` that holds
 /// `resref`.
 fn path_to(p: &Palette, resref: ResRef) -> Option<Vec<usize>> {
-    fn walk(n: &PaletteNode, path: &mut Vec<usize>, resref: ResRef) -> bool {
-        if n.blueprints.iter().any(|b| b.resref == resref) {
-            return true;
-        }
-        for (i, c) in n.children.iter().enumerate() {
-            path.push(i);
-            if walk(c, path, resref) {
-                return true;
-            }
-            path.pop();
-        }
-        false
-    }
-    p.nodes.iter().enumerate().find_map(|(i, n)| {
-        let mut path = vec![i];
-        walk(n, &mut path, resref).then_some(path)
-    })
+    palette_view::path_in(&p.nodes, resref)
 }
 
 /// What the editors read of blueprints every frame, kept: blueprints'
@@ -324,12 +308,12 @@ pub(crate) fn blueprint(
 /// Set by a page that equips items (a creature's inventory) before its
 /// picker is drawn: the rows' menu then offers Equip.
 pub(crate) fn can_equip_id() -> egui::Id {
-    egui::Id::new("item-picker-can-equip")
+    egui::Id::unique("item-picker-can-equip")
 }
 
 /// The item a picker row's Equip was chosen for, for the page to take.
 pub(crate) fn equip_asked_id() -> egui::Id {
-    egui::Id::new("item-picker-equip-asked")
+    egui::Id::unique("item-picker-equip-asked")
 }
 
 /// What a search finds in a palette: the blueprints, and the branches

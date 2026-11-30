@@ -58,6 +58,17 @@ pub(crate) const SOLID_ALPHA: f32 = 0.95;
 pub(crate) const OVERLAY_DEPTH_BIAS: wgpu::DepthBiasState =
     wgpu::DepthBiasState { constant: -8, slope_scale: -1.0, clamp: 0.0 };
 
+/// The depth a mesh solid of its own in an instance drawn see-through (a
+/// blueprint about to be placed, a brush's tiles) lays first, alone, by
+/// Moonglow's shader ([`Draw::depth_first`]): a little away from the eye,
+/// so that its colour drawn after at its own depth, by the game's
+/// programs, is not hidden by it. Their depth is worked out apart from
+/// Moonglow's (OpenGL's clip space taken to wgpu's), and on some back ends
+/// came out a little farther: the ghost's floor was hidden (wgpu's OpenGL
+/// back end on Mesa, Direct3D 12 on WARP at one sample).
+pub(crate) const DEPTH_FIRST_BIAS: wgpu::DepthBiasState =
+    wgpu::DepthBiasState { constant: 8, slope_scale: 1.0, clamp: 0.0 };
+
 /// Moonglow's own shaders, each as wgpu is given it: the frame's uniforms
 /// (`frame.wgsl`, [`FrameUniform`]'s fields, the one `Frame` of the three)
 /// and its own source.
@@ -157,6 +168,9 @@ struct TextureEntry {
     /// The game cuts a mesh by it (`NO_DISCARD` 0): it has alpha, or its
     /// TXI's `alphamean` is below 1 (that decides, where given).
     cut: bool,
+    /// Its alpha mean as the client takes it ([`client_alpha_mean`]):
+    /// tiles' and static placeables' see-through meshes are drawn by it.
+    alpha_mean: f32,
     blending: Blending,
     env: Option<String>,
     decal: bool,
@@ -236,6 +250,11 @@ struct Slots {
     names: [Option<String>; SLOTS],
     /// The MTR they resolve to (lower case), if any.
     mtr: Option<String>,
+    /// Whether that MTR's own TXI (of its name, `name.txi` beside
+    /// `name.mtr`) says `blending punchthrough`: a mesh whose bitmap
+    /// names the MTR is a cut-out by it ([`Renderer::surface`]). Read
+    /// with the slots, once a material, not once a surface.
+    mtr_cut: bool,
     /// MTR parameters (0: none).
     specularity: f32,
     /// How far a custom pair may offset the mesh, meters: the largest of
@@ -320,6 +339,37 @@ fn alpha_in(t: &mg_image::Texture) -> bool {
     }
 }
 
+/// A texture's alpha mean as the client takes it (`CAurTextureBasic`
+/// +0x30, read from its code and confirmed by running it:
+/// `docs/findings.md`, "Static placeables' see-through meshes go by their
+/// textures' alpha means"). A PLT's is 0.5 (`ConstructImage`); a BioWare
+/// DDS's its header's (read with the image, after the TXI, so over a TXI
+/// `alphamean`); else a TXI's `alphamean`; else, of a picture stored
+/// uncompressed, the mean of its texels' alpha (`ImageGetAlphaMean`: an
+/// `f32` sum of each over 255, in order, by their count; 1 without an
+/// alpha channel); of a compressed one, 0.5 with an alpha channel (DXT3,
+/// DXT5), else 1.
+fn client_alpha_mean(t: &mg_image::Texture, txi: &mg_image::txi::Txi, plt: bool) -> f32 {
+    if plt {
+        return 0.5;
+    }
+    if let Some(header) = t.alpha_mean {
+        return header;
+    }
+    if let Some(mean) = txi.alpha_mean() {
+        return mean;
+    }
+    match (t.format, t.mips.first()) {
+        (mg_image::Format::Rgba8, Some(level)) if t.has_alpha => {
+            let texels = level.as_chunks::<4>().0;
+            let sum = texels.iter().fold(0f32, |s, p| s + f32::from(p[3]) / 255.0);
+            if texels.is_empty() { 0.0 } else { sum / texels.len() as f32 }
+        }
+        (mg_image::Format::Bc2 | mg_image::Format::Bc3, _) => 0.5,
+        _ => 1.0,
+    }
+}
+
 /// Whether a fragment shader's source switches the environment map off.
 fn env_switched_off(source: &str) -> bool {
     defines(source, "ENVIRONMENT_MAP", "0")
@@ -360,6 +410,9 @@ struct Surface {
     /// The game cuts it by its texture's alpha (`NO_DISCARD` 0, with the
     /// draw's own reasons: [`crate::game::no_discard`]).
     cut: bool,
+    /// Its texture's alpha mean as the client takes it
+    /// ([`TextureEntry::alpha_mean`]; 1 untextured).
+    alpha_mean: f32,
     /// What chooses the game's stock pair for it.
     traits: crate::game::Traits,
     /// It reflects an environment map, and that is a cube map.
@@ -421,6 +474,14 @@ struct Draw<'a> {
     twosided: bool,
     depth: f32,
     hint: u32,
+    /// A see-through mesh's draw among the others (one of mesh `alpha`
+    /// under 1, drawn in one part, or a see-through mesh's soft part):
+    /// where it comes ([`see_through_order`]); [`UNORDERED`] for any other
+    /// draw.
+    order: u16,
+    /// Its mesh's place in its model: the order of an object's
+    /// see-through meshes among themselves.
+    nth: u16,
     /// Its uniforms' place among the frame's.
     uniform: u32,
     /// Its material's bind group, in [`Renderer::groups`].
@@ -446,9 +507,163 @@ struct Draw<'a> {
     receives: bool,
     /// A see-through draw of the game's that reads the framebuffer's copy
     /// (shiny water with `transparencyhint`, a material's
-    /// `sample_framebuffer`): after the copy, which is made after the
-    /// other see-through meshes' solid parts.
+    /// `sample_framebuffer`), both its parts: after the copy, which is
+    /// made after the other see-through meshes, their soft parts too.
     late: bool,
+    /// Moonglow's own shiny water (the Shaders switch off, or the game's
+    /// water off): solid, but drawn after the see-through meshes' soft
+    /// parts and the shadows, as the client draws its water, so that a soft
+    /// part in front of it hides it and it takes no shadow
+    /// (`soft::reading_soft_depth`, `shadows_on_see_through` in
+    /// `client_render`).
+    after_soft: bool,
+    /// The depth alone of a mesh solid of its own in an instance drawn
+    /// see-through, laid before the rest is drawn, by its own pipeline
+    /// ([`DEPTH_FIRST_BIAS`]).
+    depth_first: bool,
+}
+
+/// [`Draw::order`] of a draw that is not a mesh of `alpha` under 1 drawn
+/// in one part.
+const UNORDERED: u16 = u16::MAX;
+
+/// The order among themselves of the see-through meshes, as the client
+/// draws them in the pictures the rule was made from
+/// (`batch10_soft_kinds_in_a_model` and `batch10_static_against_soft` in
+/// `client_render.rs`, test cards only; no fresh test since, the findings'
+/// "See-through meshes of every kind go in one list"): the meshes of
+/// mesh `alpha` under 1 (drawn in one part) and the soft parts of those of
+/// a see-through texture, in one list. A tile's or a static placeable's
+/// first (`Some`, its texture's alpha mean, 1 where its bitmap names an
+/// MTR: the client takes the bitmap's own texture, which has no picture),
+/// by the mean, the highest first, whichever tile or placeable holds it
+/// and whatever kind of see-through it is; the client draws its static
+/// geometry's meshes by texture (`Scene::AddPartsToDrawBuckets` walks
+/// `meshbuckets` in `AurTextureGetOrdering`'s order, the textures sorted by
+/// alpha mean, the highest first) into the draw buckets before the
+/// dynamic objects' (`batch9_static_alpha_mean` and
+/// `batch9_static_tile_alpha_mean`). Those of one mean keep the depth's
+/// order (the client leaves textures of one mean to `std::sort` over its
+/// whole static texture list, an order Moonglow can't know). Then the
+/// dynamic objects', by where each object stands, the farthest first,
+/// and an object's own meshes in its model's order, those with
+/// `transparencyhint` after the others (and grass's by its own depth).
+fn see_through_order(sorted: bool, static_mean: Option<f32>) -> u16 {
+    match (sorted, static_mean) {
+        (false, _) => UNORDERED,
+        // (Means of 0 to 2 in 15 bits, the highest the smallest.)
+        (true, Some(mean)) => 0x7FFF - (mean.clamp(0.0, 2.0) * 16383.5) as u16,
+        (true, None) => DYNAMIC,
+    }
+}
+
+/// [`Draw::order`] of a dynamic object's see-through draw.
+const DYNAMIC: u16 = 0x8000;
+
+/// How many elements libstdc++'s `std::sort` leaves to its insertion
+/// sort (`_S_threshold`): so many or fewer keep their order.
+const STD_SORT_THRESHOLD: usize = 16;
+
+/// The order libstdc++'s `std::sort` puts elements of `keys` in, the
+/// smallest first (each place's element, by its place before): its
+/// introsort (the pivot the median of the first after the front, the
+/// middle and the last, swapped to the front; the rest partitioned from
+/// both ends inwards, so that elements of one key are moved past each
+/// other), then an insertion sort. 16 or fewer keep the order of those of
+/// one key. The client sorts a dynamic object's meshes with
+/// `transparencyhint` so, by it (`batch10_see_through_confirmed`: of 20 of
+/// one hint, the 2nd drawn after the 3rd and the 19th after the 20th, as
+/// this order has them, the 1st before the 2nd and the 11th before the
+/// 12th). (Past the depth limit, where it would sort by a heap, a stable
+/// sort stands in: a heap is reached only by a pivot that keeps choosing
+/// badly, which keys of a few values don't.)
+fn std_sort_order(keys: &[u32]) -> Vec<usize> {
+    fn introsort(a: &mut [(u32, usize)], depth: u32) {
+        let mut a = a;
+        let mut depth = depth;
+        while a.len() > STD_SORT_THRESHOLD {
+            if depth == 0 {
+                a.sort_by_key(|e| e.0);
+                return;
+            }
+            depth -= 1;
+            let (mid, last) = (a.len() / 2, a.len() - 1);
+            let (x, y, z) = (a[1].0, a[mid].0, a[last].0);
+            let median = if x < y {
+                if y < z {
+                    mid
+                } else if x < z {
+                    last
+                } else {
+                    1
+                }
+            } else if x < z {
+                1
+            } else if y < z {
+                last
+            } else {
+                mid
+            };
+            a.swap(0, median);
+            let pivot = a[0].0;
+            let (mut lo, mut hi) = (1, a.len());
+            let cut = loop {
+                while a[lo].0 < pivot {
+                    lo += 1;
+                }
+                hi -= 1;
+                while pivot < a[hi].0 {
+                    hi -= 1;
+                }
+                if lo >= hi {
+                    break lo;
+                }
+                a.swap(lo, hi);
+                lo += 1;
+            };
+            let (low, high) = std::mem::take(&mut a).split_at_mut(cut);
+            introsort(high, depth);
+            a = low;
+        }
+    }
+    let mut a: Vec<(u32, usize)> = keys.iter().copied().zip(0..).collect();
+    let n = a.len();
+    if n > 1 {
+        introsort(&mut a, 2 * n.ilog2());
+        // (The insertion sort: of one key, none moved.)
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && a[j].0 < a[j - 1].0 {
+                a.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    a.into_iter().map(|e| e.1).collect()
+}
+
+/// Puts each dynamic object's see-through draws with `transparencyhint`
+/// in the client's order among themselves ([`std_sort_order`]) where
+/// it has more than [`STD_SORT_THRESHOLD`] of them: their [`Draw::nth`]
+/// made their places in it. (An object's draws come together; the
+/// framebuffer's readers, drawn after its copy, are left out.)
+fn in_client_hint_order(draws: &mut [Draw<'_>]) {
+    let mut start = 0;
+    while start < draws.len() {
+        let instance = draws[start].instance;
+        let end = start + draws[start..].iter().take_while(|d| d.instance == instance).count();
+        let mut hinted: Vec<usize> = (start..end)
+            .filter(|&k| draws[k].order == DYNAMIC && draws[k].hint > 0 && !draws[k].late)
+            .collect();
+        if hinted.len() > STD_SORT_THRESHOLD {
+            hinted.sort_by_key(|&k| draws[k].nth);
+            let keys: Vec<u32> = hinted.iter().map(|&k| draws[k].hint).collect();
+            for (place, was) in std_sort_order(&keys).into_iter().enumerate() {
+                draws[hinted[was]].nth = place as u16;
+            }
+        }
+        start = end;
+    }
 }
 
 /// A mesh's pipeline of the game's programs, and a see-through one's
@@ -505,7 +720,7 @@ pub struct Renderer {
     /// the first frame with shadows.
     shadow_maps: Option<crate::shadow::ShadowMaps>,
     /// The shadows are the game's own kind, stencil shadow volumes
-    /// ([`crate::volume`]: the area view's Shadows quality High), where
+    /// (`crate::volume`: the area view's Shadows quality High), where
     /// on; off (the default), a shadow map stands in for them (Fast:
     /// cheaper, its edges a texel of the map wide).
     pub shadow_volumes: bool,
@@ -518,6 +733,18 @@ pub struct Renderer {
     /// with High made them for 20 ms. Off (pictures drawn once, tests),
     /// a frame makes them. Off by default.
     pub volumes_apart: bool,
+    /// At High ([`Renderer::shadow_volumes`]), the creatures casting the
+    /// lights' shadows (those of [`crate::Instance::casts_light_shadows`]
+    /// not [`crate::Instance::light_shadow_capped`]) are capped as the
+    /// placeables and doors are: only the [`crate::MAX_CAPPED_LIGHT_SHADOWS`]
+    /// nearest each casting light cast its shadow, a budget of their own
+    /// beside the placeables' (a creature never takes a placeable's place,
+    /// nor one walking up switches a crate's shadow off). A cost cut for a
+    /// game client's crowds (the owner's ruling of 2026-11-29, Moonglow
+    /// Client's alone), not the game's rule: the client casts every
+    /// creature in a casting light's reach (`batch10_casting_lights`,
+    /// `creature_ring`). Off by default: the toolset casts every one.
+    pub cap_creature_light_shadows: bool,
     /// Nothing is made apart while it is on ([`Renderer::hold_volumes`]).
     volumes_held: Arc<std::sync::atomic::AtomicBool>,
     /// Shiny water is drawn by the game's programs this frame: they are
@@ -543,7 +770,9 @@ pub struct Renderer {
     frame_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
     /// By pass, whether the mesh is skinned and whether it is two-sided.
-    pipelines: HashMap<(Pass, bool, bool), wgpu::RenderPipeline>,
+    /// Moonglow's own pipelines by pass, skinned, two-sided and
+    /// [`Draw::depth_first`].
+    pipelines: HashMap<(Pass, bool, bool, bool), wgpu::RenderPipeline>,
     /// Prebuilt particle pipeline keys indexed by `[PunchThrough, Normal, Lighten]`.
     particle_keys: [crate::game::PipelineKey; 3],
     /// The frame's uniforms as the particles' and the lines' pipelines bind
@@ -561,6 +790,16 @@ pub struct Renderer {
     line_copy_pipeline: wgpu::RenderPipeline,
     /// The frame's copies of its line shapes, shape after shape.
     line_copy_buffer: wgpu::Buffer,
+    /// The fills' triangles ([`crate::Scene::fills`]) and the frame's
+    /// colors, one for each fill.
+    fill_pipeline: wgpu::RenderPipeline,
+    fill_color_buffer: wgpu::Buffer,
+    /// The boxes' edges and lines ([`crate::Scene::boxes`]): the unit
+    /// cube's edges as quads (made once), and the frame's copies.
+    box_edge_pipeline: wgpu::RenderPipeline,
+    box_line_pipeline: wgpu::RenderPipeline,
+    box_cube: wgpu::Buffer,
+    box_buffer: wgpu::Buffer,
     /// What each view keeps from one of its frames to the next.
     views: crate::views::Views<ViewState>,
     /// Animated and dangly meshes' vertices, rewritten every frame.
@@ -573,31 +812,30 @@ pub struct Renderer {
     /// number names there.
     draw_buffer: wgpu::Buffer,
     order_buffer: wgpu::Buffer,
-    frame_group: Option<wgpu::BindGroup>,
-    /// The shadows' mask the frame group binds (0: white) and the view
-    /// it is kept for.
-    frame_mask: (u64, Option<u64>),
+    /// The frame group's buffers' generation (the lights', bones', draws'
+    /// and their order's): one more each time one of them is made again,
+    /// larger, and every view's frame group ([`ViewState::frame_group`])
+    /// is made again on its buffers.
+    frame_buffers: u64,
     batcher: Batcher,
     white: Arc<GpuTexture>,
     white_cube: Arc<GpuTexture>,
-    textures: HashMap<String, Option<Arc<TextureEntry>>>,
-    /// Total GPU bytes held across loaded entries in [`Renderer::textures`].
-    textures_bytes: u64,
-    /// The PLTs' palettes, kept while the textures are.
-    palettes: Arc<crate::Palettes>,
+    /// What is kept of the source the frame draws from (its textures and
+    /// what is worked out of them), and of the others ([`Cache`]).
+    cache: Cache,
+    /// The source [`Renderer::cache`] is of ([`Assets::source`]: 0, the
+    /// source of all that give none).
+    source: u64,
+    /// The other sources' caches, by their sources.
+    caches: HashMap<u64, Cache>,
     /// When the materials and textures were last drawn, and how much of
     /// what isn't drawn lately is kept ([`kept`]).
     kept: kept::Kept,
-    slots: HashMap<SlotKey, Arc<Slots>>,
-    /// The materials' bind groups, and each material's place among them.
-    materials: HashMap<MaterialKey, u32>,
+    /// The materials' bind groups (each source's, at places of their own:
+    /// [`Cache::materials`]).
     groups: Vec<Option<wgpu::BindGroup>>,
     /// Evicted slots in `groups` and `material_keys` ready for reuse.
     free_materials: Vec<u32>,
-    /// Each model's meshes' surfaces, as its instances dress it (two-generation
-    /// cache: misses promote out of `surfaces_prev` before clearing).
-    surfaces: HashMap<SurfaceKey, Arc<[Surface]>>,
-    surfaces_prev: HashMap<SurfaceKey, Arc<[Surface]>>,
     /// Environment maps' names, numbered from 1 (0: none).
     names: HashMap<String, u32>,
     /// Instances' texture renames, numbered from 1 (0: none), by a sum of
@@ -607,11 +845,6 @@ pub struct Renderer {
     renames_made: u32,
     /// Instances' material values, numbered from 1 (0: none).
     value_sets: values::ValueSets,
-    /// Slots with an instance's material values in their MTR's parameters,
-    /// by the slots' place and the values' number: kept, as the game's
-    /// programs keep a material's values by where its parameters are
-    /// ([`crate::game::GameShaders`]'s templates).
-    valued: HashMap<(usize, u32), Arc<Slots>>,
     samplers: HashMap<(bool, bool), wgpu::Sampler>,
     env_sampler: wgpu::Sampler,
     /// A frame's uniforms, bones, replaced vertices, particles, lights,
@@ -631,11 +864,9 @@ pub struct Renderer {
     light_set: Vec<u32>,
     line_vertices: Vec<LineVertex>,
     line_copies: Vec<LineCopyRaw>,
+    box_copies: Vec<BoxRaw>,
     particle_draws: Vec<(ParticleBlend, u32, std::ops::Range<u32>, Option<usize>)>,
     particle_softness: Vec<f32>,
-    /// The particles' materials, by their texture's name: a batch's is
-    /// found by that alone (kept while the materials are).
-    particle_materials: HashMap<Option<String>, u32>,
     /// How many draws the last frame made: Moonglow's, the game's solid
     /// ones and its others.
     made: (usize, usize, usize),
@@ -647,8 +878,69 @@ pub struct Renderer {
     /// are read ([`Drawn::textures_pending`]). Off (pictures drawn once,
     /// tests), they are read as they are met. Off by default.
     pub textures_apart: bool,
+    /// Where `Some((queries, i))`, the next frame drawn writes timestamps
+    /// `i` and `i + 1` of `queries` as its work begins and ends on the GPU,
+    /// in its own submission (`wgpu::Features::TIMESTAMP_QUERY`): how long
+    /// the GPU takes over it, its encoding on the processor left out.
+    pub frame_stamps: Option<(wgpu::QuerySet, u32)>,
     /// What the last frame drew.
     pub drawn: Drawn,
+}
+
+/// What the renderer keeps of one source of textures ([`Assets::source`]:
+/// the area's load order, a hak's whose model the model viewer draws):
+/// its textures and what is worked out of them by name, which another
+/// source may give otherwise under the same names. The frame's source's
+/// is [`Renderer::cache`], swapped in as a frame draws from another (a
+/// hak's model beside an area view: twice a frame, nothing read again);
+/// a source's is let go of with the source ([`Cache::watch`]), and its
+/// textures not drawn lately as the others' are ([`kept`]).
+#[derive(Default)]
+struct Cache {
+    textures: HashMap<String, Option<Arc<TextureEntry>>>,
+    /// Total GPU bytes held across loaded entries in [`Cache::textures`].
+    textures_bytes: u64,
+    /// The PLTs' palettes, kept while the textures are.
+    palettes: Arc<crate::Palettes>,
+    slots: HashMap<SlotKey, Arc<Slots>>,
+    /// The materials, by their places among the renderer's groups
+    /// ([`Renderer::groups`]).
+    materials: HashMap<MaterialKey, u32>,
+    /// Each model's meshes' surfaces, as its instances dress it (two-generation
+    /// cache: misses promote out of `surfaces_prev` before clearing).
+    surfaces: HashMap<SurfaceKey, Arc<[Surface]>>,
+    surfaces_prev: HashMap<SurfaceKey, Arc<[Surface]>>,
+    /// Slots with an instance's material values in their MTR's parameters,
+    /// by the slots' place and the values' number: kept, as the game's
+    /// programs keep a material's values by where its parameters are
+    /// ([`crate::game::GameShaders`]'s templates).
+    valued: HashMap<(usize, u32), Arc<Slots>>,
+    /// The particles' materials, by their texture's name: a batch's is
+    /// found by that alone (kept while the materials are).
+    particle_materials: HashMap<Option<String>, u32>,
+    /// Whether the source is still held (`None`: the source of all that
+    /// give none, never let go of).
+    watch: Option<std::sync::Weak<u64>>,
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (f.debug_struct("Cache"))
+            .field("textures", &self.textures.len())
+            .field("textures_bytes", &self.textures_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cache {
+    /// Inserts or replaces a texture, keeping `textures_bytes` exact.
+    fn insert_texture(&mut self, name: String, entry: Option<Arc<TextureEntry>>) {
+        let added = entry.as_ref().map_or(0, |e| e.bytes);
+        if let Some(Some(prev)) = self.textures.insert(name, entry) {
+            self.textures_bytes = self.textures_bytes.saturating_sub(prev.bytes);
+        }
+        self.textures_bytes += added;
+    }
 }
 
 /// What a view keeps from one of its frames to the next
@@ -660,6 +952,10 @@ struct ViewState {
     /// The line shapes' lines, by where their `Arc` points: those of the
     /// view's last frame's shapes.
     shapes: HashMap<usize, ShapeBuffer>,
+    /// The outlines' lines as the boxes' draws read them, likewise.
+    outlines: HashMap<usize, ShapeBuffer>,
+    /// The fills' triangles, likewise.
+    fills: HashMap<usize, FillBuffer>,
     /// The sun's shadow map and what it holds, from the view's first
     /// frame with the sun's shadows as a map.
     sun: Option<crate::shadow::SunMap>,
@@ -667,6 +963,14 @@ struct ViewState {
     stencil: Option<crate::volume::StencilTarget>,
     /// The shadows' mask, while the view's frames lay shadows.
     mask: Option<crate::shadow::Mask>,
+    /// The frame's bind group (its uniforms, lights, bones, draws, their
+    /// order and the view's shadows' mask), with the buffers' generation
+    /// it was made on ([`Renderer::frame_buffers`]) and the mask's number
+    /// (0: white): kept for the view, as its mask is. (One for the
+    /// renderer, made again whenever another view's frame had come
+    /// between, cost a large area's frame drawn beside a model view a
+    /// fiftieth of a millisecond.)
+    frame_group: Option<(u64, u64, wgpu::BindGroup)>,
     /// The soft particles' bind group on the view's framebuffer copies
     /// (their number): one for the renderer, two views with soft particles
     /// in a frame made it again each.
@@ -678,7 +982,7 @@ struct ViewState {
     /// Cached bind groups on immutable [`Targets`] (`render_targets` only).
     copy_group: Option<wgpu::BindGroup>,
     sun_darken_group: Option<(u64, wgpu::BindGroup)>,
-    lights_darken_group: Option<wgpu::BindGroup>,
+    lights_darken_group: Option<(u64, wgpu::BindGroup)>,
     vol_copy_group: Option<wgpu::BindGroup>,
     vol_darken_groups: [Option<wgpu::BindGroup>; 2],
 }
@@ -687,6 +991,7 @@ impl ViewState {
     /// Lets go of the bind groups on the targets of the view the state was
     /// last drawn for.
     fn forget_groups(&mut self) {
+        self.frame_group = None;
         self.copy_group = None;
         self.sun_darken_group = None;
         self.lights_darken_group = None;
@@ -707,6 +1012,8 @@ pub struct ViewKept {
     pub stencil_target: Option<(u32, u32)>,
     /// How many line shapes' lines.
     pub line_shapes: usize,
+    /// How many fills' triangles.
+    pub fills: usize,
 }
 
 /// What a frame drew ([`Renderer::drawn`]).
@@ -726,8 +1033,16 @@ pub struct Drawn {
     /// it (Moonglow's own, or a program pair's of the game's).
     pub pipelines: usize,
     /// How many times a draw's mesh lay in another of the meshes' chunks
-    /// than the draw's before it, its buffers bound anew (`pool.rs`).
+    /// than the draw's before it, its vertices bound anew (`pool.rs`; its
+    /// indices lie in chunks of their own, bound anew far less often).
     pub chunks: usize,
+    /// Of [`Drawn::chunks`], those of the game's solid draws (sorted by
+    /// pipeline and material, then their meshes' first draws: their
+    /// meshes' places in the pool decide it).
+    pub solid_chunks: usize,
+    /// How many times a draw's indices lay in another of the index chunks
+    /// than the draw's before it, the index buffer bound anew.
+    pub index_chunks: usize,
     /// The meshes drawn with the game's own shaders
     /// ([`Renderer::game_shaders`]), each a draw of its own (two for a
     /// see-through one).
@@ -757,9 +1072,27 @@ pub struct Drawn {
     /// The sun's shadow map was drawn in this frame: not where the view's
     /// map held the frame's casters as they are already.
     pub sun_map_drawn: bool,
+    /// The lights' maps drawn in this frame: not those whose tiles held
+    /// their creatures as they are already.
+    pub light_maps_drawn: usize,
+    /// The frame's bind group was made in this frame: not where the
+    /// view's own was kept from its frame before (another view's frames
+    /// between them leave it be), on the same buffers and mask.
+    pub frame_group_made: bool,
     /// The meshes whose lights were chosen anew: not as an earlier frame
     /// chose them for the same ball.
     pub lights_chosen: usize,
+    /// The boxes drawn ([`crate::Scene::boxes`]), and the draws they took:
+    /// one for their edges (where any has one) and one for their lines.
+    pub boxes: usize,
+    pub box_draws: usize,
+    /// The outlines drawn ([`crate::Scene::outlines`]), a draw each.
+    pub outlines: usize,
+    /// The fills drawn ([`crate::Scene::fills`]), a draw each, and how
+    /// many had their triangles sent in this frame (not those kept from
+    /// the view's frame before).
+    pub fills: usize,
+    pub fills_sent: usize,
 }
 
 /// A line's end ([`crate::Line`]), in world space.
@@ -787,12 +1120,158 @@ impl LineCopyRaw {
     };
 }
 
+/// A [`crate::BoxCopy`] as its draws read it (`line.wgsl`'s `BoxIn`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BoxRaw {
+    transform: [[f32; 4]; 4],
+    line_color: [f32; 4],
+    edge_color: [f32; 4],
+    /// The line's width and the edge's, pixels (0: none).
+    widths: [f32; 2],
+}
+
+impl BoxRaw {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BoxRaw>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
+            6 => Float32x4, 7 => Float32x4, 8 => Float32x2,
+        ],
+    };
+
+    fn of(b: &crate::BoxCopy) -> BoxRaw {
+        let edge = b.edge.unwrap_or(crate::BoxStroke { width: 0.0, color: [0.0; 4] });
+        BoxRaw {
+            transform: cols(b.transform),
+            line_color: b.line.color,
+            edge_color: edge.color,
+            widths: [b.line.width, edge.width],
+        }
+    }
+}
+
+/// The unit cube's edges as its corners' pairs (`box_corners`' order:
+/// bit 0 x, bit 1 y, bit 2 z).
+const CUBE_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (1, 3),
+    (3, 2),
+    (2, 0),
+    (4, 5),
+    (5, 7),
+    (7, 6),
+    (6, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+
+/// The outlines' lines on the GPU, each as a box's edges are
+/// ([`box_cube_vertices`]): those of outlines not drawn in the view's last
+/// frame made (and those no longer drawn let go). Each drawn's key in
+/// `buffers`, in the outlines' order.
+fn outline_buffers(
+    gpu: &Gpu,
+    outlines: &[crate::Outline],
+    buffers: &mut HashMap<usize, ShapeBuffer>,
+) -> Vec<usize> {
+    use wgpu::util::DeviceExt;
+    let mut drawn = Vec::new();
+    for outline in outlines.iter().filter(|o| !o.lines.is_empty()) {
+        let key = Arc::as_ptr(&outline.lines) as *const () as usize;
+        buffers.entry(key).or_insert_with(|| {
+            let corners = line_quads(&outline.lines);
+            ShapeBuffer {
+                _lines: outline.lines.clone(),
+                buffer: gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("outline"),
+                    contents: bytemuck::cast_slice(&corners),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                ends: corners.len() as u32,
+            }
+        });
+        drawn.push(key);
+    }
+    buffers.retain(|key, _| drawn.contains(key));
+    drawn
+}
+
+/// Lines, each a quad of two triangles, as [`box_cube_vertices`] makes
+/// the unit cube's edges.
+fn line_quads(lines: &[[glam::Vec3; 2]]) -> Vec<[[f32; 4]; 2]> {
+    let mut out = Vec::with_capacity(lines.len() * 6);
+    for [a, b] in lines {
+        for (end, side) in
+            [(0.0, -1.0), (1.0, -1.0), (1.0, 1.0), (0.0, -1.0), (1.0, 1.0), (0.0, 1.0)]
+        {
+            out.push([[a.x, a.y, a.z, end], [b.x, b.y, b.z, side]]);
+        }
+    }
+    out
+}
+
+/// The unit cube's edges, each a quad of two triangles: for each corner
+/// of a quad, the edge's two ends with which end the corner is at and its
+/// side (`line.wgsl`'s `BoxIn`'s `a` and `b`).
+fn box_cube_vertices() -> Vec<[[f32; 4]; 2]> {
+    let corner = |i: usize| [(i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32];
+    let mut out = Vec::with_capacity(CUBE_EDGES.len() * 6);
+    for (a, b) in CUBE_EDGES {
+        let (a, b) = (corner(a), corner(b));
+        for (end, side) in
+            [(0.0, -1.0), (1.0, -1.0), (1.0, 1.0), (0.0, -1.0), (1.0, 1.0), (0.0, 1.0)]
+        {
+            out.push([[a[0], a[1], a[2], end], [b[0], b[1], b[2], side]]);
+        }
+    }
+    out
+}
+
+/// The unit cube's edges' quads' corners, as the boxes' draws read them.
+const BOX_CUBE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 32,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+};
+
+/// How many corners the unit cube's edges' quads have.
+const BOX_CUBE_CORNERS: u32 = 12 * 6;
+
 /// A shape's line ends, as its copies' draws read them.
 const SHAPE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 12,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &wgpu::vertex_attr_array![0 => Float32x3],
 };
+
+/// A [`crate::Fill`]'s color as its draw reads it (one instance).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FillColorRaw {
+    color: [f32; 4],
+}
+
+impl FillColorRaw {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<FillColorRaw>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![1 => Float32x4],
+    };
+}
+
+/// A [`crate::Fill`]'s triangles on the GPU, kept while it is drawn: the
+/// triangles (held, so that what they are known by stays theirs), their
+/// buffer and how many corners it has.
+#[derive(Debug)]
+struct FillBuffer {
+    _triangles: Arc<[[glam::Vec3; 3]]>,
+    buffer: wgpu::Buffer,
+    corners: u32,
+}
 
 /// A [`crate::LineShape`]'s lines on the GPU, kept while it is drawn:
 /// the shape's lines (held, so that what they are known by stays theirs),
@@ -851,6 +1330,7 @@ fn load_texture(
                 gpu,
                 alpha: false,
                 cut: false,
+                alpha_mean: 1.0,
                 blending: txi.blending(),
                 env: None,
                 decal: false,
@@ -891,6 +1371,9 @@ fn texture_entry(
     role: Role,
     lost: Option<Arc<TextureEntry>>,
 ) -> Option<TextureEntry> {
+    // (Its alpha mean, from the picture as read.)
+    let plt = crate::assets::split_colors(name).1.is_some();
+    let alpha_mean = client_alpha_mean(&t.texture, &t.txi, plt);
     // What the rippling procedure makes of the picture where it doesn't
     // ripple it: of a DDS, a flat gray (the client loses its picture);
     // with `distort 0`, the channels scaled and moved.
@@ -906,7 +1389,6 @@ fn texture_entry(
     // procedure takes it: a compressed texture is a DDS to it.)
     // (A name in colors is a PLT's colored copy: only a PLT is asked for
     // so, `Assets::takes_colors`.)
-    let plt = crate::assets::split_colors(name).1.is_some();
     let compressed = (role.compressed(t.txi.blending(), plt) && !t.txi.arturo())
         .then(|| crate::texture::compressed(gpu, &t.texture, t.txi.mipmap()))
         .flatten();
@@ -923,6 +1405,7 @@ fn texture_entry(
         cube: false,
         alpha,
         cut,
+        alpha_mean,
         gpu,
         blending: t.txi.blending(),
         // (Water reflects its `bumpyshinytexture`, as the game's shiny
@@ -1054,6 +1537,8 @@ struct Waiting;
 /// they read, uploaded.
 struct TextureReader {
     assets: Arc<dyn Assets + Send + Sync>,
+    /// Its source ([`Assets::source`]), whose textures alone it reads.
+    source: u64,
     ask: std::sync::mpsc::Sender<(String, Role)>,
     read: std::sync::mpsc::Receiver<(String, u64, Option<Arc<TextureEntry>>)>,
     /// The names asked for and not yet read.
@@ -1067,6 +1552,23 @@ struct TextureReader {
     /// The PLTs' palettes the threads keep, made anew as the textures
     /// are forgotten.
     palettes: Arc<std::sync::Mutex<Arc<crate::Palettes>>>,
+    /// Its threads, stopped and waited for as it is let go of: each holds
+    /// the GPU, and one that dropped the last of it as the process exited
+    /// crashed it in the driver (a test's process, the test passed).
+    threads: Vec<std::thread::JoinHandle<()>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TextureReader {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // (Its threads end as the names stop coming, those asked for and
+        // not read yet passed by.)
+        drop(std::mem::replace(&mut self.ask, std::sync::mpsc::channel().0));
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for TextureReader {
@@ -1092,11 +1594,13 @@ impl TextureReader {
         let asked = Arc::new(std::sync::Mutex::new(asked));
         let eras = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let palettes: Arc<std::sync::Mutex<Arc<crate::Palettes>>> = Arc::default();
-        let mut started = 0;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
         for n in 0..reader_threads() {
             let (gpu, assets, asked, give) =
                 (gpu.clone(), assets.clone(), asked.clone(), give.clone());
             let (waker, eras, palettes) = (waker.clone(), eras.clone(), palettes.clone());
+            let stopped = stop.clone();
             let spawned = std::thread::Builder::new().name(format!("moonglow textures {n}")).spawn(
                 move || {
                     loop {
@@ -1107,6 +1611,9 @@ impl TextureReader {
                             Err(_) => return,
                         };
                         let Ok((name, role)) = name else { return };
+                        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         // (Made never to come back, in a test.)
                         if crate::guard::textures_stalled() {
                             continue;
@@ -1129,14 +1636,16 @@ impl TextureReader {
                     }
                 },
             );
-            if spawned.is_err() {
-                break;
+            match spawned {
+                Ok(thread) => threads.push(thread),
+                Err(_) => break,
             }
-            started += 1;
         }
         // (No thread to read on: textures are read as they are met.)
-        (started > 0).then(|| TextureReader {
+        let source = assets.source().map_or(0, mg_resman::Identity::id);
+        (!threads.is_empty()).then(|| TextureReader {
             assets,
+            source,
             ask,
             read,
             asked: Default::default(),
@@ -1144,6 +1653,8 @@ impl TextureReader {
             era: 0,
             eras,
             palettes,
+            threads,
+            stop,
         })
     }
 
@@ -1199,6 +1710,33 @@ fn blended_by(alpha: f32, opacity: f32, blending: Blending) -> bool {
 }
 
 impl Renderer {
+    /// A renderer for a view drawn again and again, as the area view is
+    /// drawn in the window ([`Renderer::new`] with
+    /// [`Renderer::set_for_view`]`(true)`): the game's programs made
+    /// while the frames go on, textures read and stencil volumes made apart
+    /// from them. Textures are read apart only once given a source to read
+    /// them from ([`Renderer::read_textures_apart`]; the waker,
+    /// [`Renderer::set_game_waker`], draws the view again as they come). A
+    /// picture drawn once (a thumbnail, a test) takes [`Renderer::new`],
+    /// which waits for them.
+    pub fn for_view(gpu: &Gpu, color_format: wgpu::TextureFormat, sample_count: u32) -> Renderer {
+        let mut r = Renderer::new(gpu, color_format, sample_count);
+        r.set_for_view(true);
+        r
+    }
+
+    /// Sets what a view drawn again and again sets: the game's programs made
+    /// in the background ([`Renderer::game_background`]); with `apart`
+    /// (the frames kept going, as a window's are), textures read
+    /// ([`Renderer::textures_apart`]) and stencil volumes made
+    /// ([`Renderer::volumes_apart`]) apart too, and without it (a test
+    /// drawing each frame to its end) in the frame.
+    pub fn set_for_view(&mut self, apart: bool) {
+        self.game_background = true;
+        self.textures_apart = apart;
+        self.volumes_apart = apart;
+    }
+
     /// A renderer drawing into `color_format` targets with `sample_count`
     /// samples (1 = no MSAA), as the device gives them ([`Gpu::samples`]:
     /// one on OpenGL).
@@ -1326,10 +1864,16 @@ impl Renderer {
         let mut pipelines = HashMap::new();
         let passes =
             [Pass::Sky, Pass::SkyFade, Pass::Opaque, Pass::Blend, Pass::Fringe, Pass::Additive];
-        for (pass, skinned, twosided) in passes
+        for (pass, skinned, twosided, depth_first) in passes
             .into_iter()
             .flat_map(|p| [(p, false), (p, true)])
             .flat_map(|(p, s)| [(p, s, false), (p, s, true)])
+            .flat_map(|(p, s, t)| {
+                // (Only a see-through instance's solid meshes lay their
+                // depth first, in the Blend pass.)
+                let first = (p == Pass::Blend).then_some((p, s, t, true));
+                std::iter::once((p, s, t, false)).chain(first)
+            })
         {
             let sky = matches!(pass, Pass::Sky | Pass::SkyFade);
             let blend = match pass {
@@ -1368,12 +1912,16 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(
-                        !sky && !matches!(pass, Pass::Additive | Pass::Fringe),
-                    ),
+                    // (A see-through mesh's soft part lays its depth too, as
+                    // the client's does: what is drawn after it behind it,
+                    // shiny water, particles, the same mesh's farther
+                    // faces, is hidden: `soft::reading_soft_depth`.)
+                    depth_write_enabled: Some(!sky && pass != Pass::Additive),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
-                    bias: if matches!(pass, Pass::Additive | Pass::Fringe) {
+                    bias: if depth_first {
+                        DEPTH_FIRST_BIAS
+                    } else if matches!(pass, Pass::Additive | Pass::Fringe) {
                         OVERLAY_DEPTH_BIAS
                     } else {
                         Default::default()
@@ -1402,7 +1950,7 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             });
-            pipelines.insert((pass, skinned, twosided), pipeline);
+            pipelines.insert((pass, skinned, twosided, depth_first), pipeline);
         }
         // Particles.
         let particle_frame_layout =
@@ -1522,7 +2070,7 @@ impl Renderer {
         // the fragment's: the grid's fading with the fog, the copies'
         // (Sound Ranges) not.
         let line_pipeline_of =
-            |label, entry, fragment, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+            |label, entry, fragment, topology, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&line_layout),
@@ -1532,10 +2080,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                         buffers,
                     },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::LineList,
-                        ..Default::default()
-                    },
+                    primitive: wgpu::PrimitiveState { topology, ..Default::default() },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: DEPTH_FORMAT,
                         depth_write_enabled: Some(false),
@@ -1561,14 +2106,75 @@ impl Renderer {
                     cache: None,
                 })
             };
-        let line_pipeline =
-            line_pipeline_of("lines", "vs_main", "fs_main", &[Some(LineVertex::LAYOUT)]);
+        let line_pipeline = line_pipeline_of(
+            "lines",
+            "vs_main",
+            "fs_main",
+            wgpu::PrimitiveTopology::LineList,
+            &[Some(LineVertex::LAYOUT)],
+        );
         let line_copy_pipeline = line_pipeline_of(
             "line copies",
             "vs_copy",
             "fs_plain",
+            wgpu::PrimitiveTopology::LineList,
             &[Some(SHAPE_LAYOUT), Some(LineCopyRaw::LAYOUT)],
         );
+        // The fills: triangles, the lines' vertex entry point (a corner and
+        // a color) and plain fragment, blended and tested as they are.
+        let fill_pipeline = line_pipeline_of(
+            "fills",
+            "vs_main",
+            "fs_plain",
+            wgpu::PrimitiveTopology::TriangleList,
+            &[Some(SHAPE_LAYOUT), Some(FillColorRaw::LAYOUT)],
+        );
+        // The boxes: the lines' shader and blending, over everything (no
+        // depth test), each edge a quad of two triangles; their edges and
+        // their lines by two vertex entry points.
+        let box_pipeline_of = |label, entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(BOX_CUBE_LAYOUT), Some(BoxRaw::LAYOUT)],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &line_shader,
+                    entry_point: Some("fs_box"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let box_edge_pipeline = box_pipeline_of("box edges", "vs_box_edge");
+        let box_line_pipeline = box_pipeline_of("box lines", "vs_box_line");
+        let box_cube = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("box cube"),
+                contents: bytemuck::cast_slice(&box_cube_vertices()),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
         let buffer = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1627,6 +2233,7 @@ impl Renderer {
             shadow_volumes: false,
             volumes: None,
             volumes_apart: false,
+            cap_creature_light_shadows: false,
             volumes_held: Default::default(),
             water_now: false,
             game: crate::game::GameShaders::new(gpu),
@@ -1649,6 +2256,12 @@ impl Renderer {
             line_buffer: buffer("lines", 1 << 16, wgpu::BufferUsages::VERTEX),
             line_copy_pipeline,
             line_copy_buffer: buffer("line copies", 1 << 12, wgpu::BufferUsages::VERTEX),
+            fill_pipeline,
+            fill_color_buffer: buffer("fill colors", 1 << 8, wgpu::BufferUsages::VERTEX),
+            box_edge_pipeline,
+            box_line_pipeline,
+            box_cube,
+            box_buffer: buffer("boxes", 1 << 12, wgpu::BufferUsages::VERTEX),
             views: Default::default(),
             dynamic_buffer: buffer("dynamic vertices", 1 << 16, wgpu::BufferUsages::VERTEX),
             frame_buffer,
@@ -1656,8 +2269,7 @@ impl Renderer {
             bone_buffer: buffer("bones", 64 * 64, wgpu::BufferUsages::STORAGE),
             draw_buffer: buffer("draws", draw_size * 64, wgpu::BufferUsages::STORAGE),
             order_buffer: buffer("draw order", 4 * 64, wgpu::BufferUsages::STORAGE),
-            frame_group: None,
-            frame_mask: (0, None),
+            frame_buffers: 0,
             batcher: Batcher::default(),
             white: Arc::new(GpuTexture::solid(gpu, "white", [255; 4])),
             white_cube: Arc::new(GpuTexture::upload_cube(gpu, "white cube", &{
@@ -1665,21 +2277,16 @@ impl Renderer {
                     mg_image::Rgba { width: 1, height: 1, data: vec![255; 4] }.into_texture(false);
                 std::array::from_fn(|_| face.clone())
             })),
-            textures: HashMap::new(),
-            textures_bytes: 0,
-            palettes: Arc::default(),
+            cache: Cache::default(),
+            source: 0,
+            caches: HashMap::new(),
             kept: Default::default(),
-            slots: HashMap::new(),
-            materials: HashMap::new(),
             groups: Vec::new(),
             free_materials: Vec::new(),
-            surfaces: HashMap::new(),
-            surfaces_prev: HashMap::new(),
             names: HashMap::new(),
             renames: HashMap::new(),
             renames_made: 0,
             value_sets: Default::default(),
-            valued: HashMap::new(),
             samplers: HashMap::new(),
             env_sampler,
             uniforms: Vec::new(),
@@ -1696,53 +2303,102 @@ impl Renderer {
             light_set: Vec::new(),
             line_vertices: Vec::new(),
             line_copies: Vec::new(),
+            box_copies: Vec::new(),
             particle_draws: Vec::new(),
             particle_softness: Vec::new(),
-            particle_materials: HashMap::new(),
             made: (0, 0, 0),
             reader: None,
             textures_apart: false,
+            frame_stamps: None,
             drawn: Drawn::default(),
         }
     }
 
-    /// Forgets loaded textures (after the resources change).
+    /// Forgets loaded textures (after the resources change): every
+    /// source's.
     pub fn clear_textures(&mut self) {
         if let Some(r) = &mut self.reader {
             r.forget();
         }
-        self.textures.clear();
-        self.textures_bytes = 0;
-        self.palettes = Arc::default();
-        self.slots.clear();
+        // (The source drawn from stays the one drawn from.)
+        self.cache = Cache { watch: self.cache.watch.take(), ..Cache::default() };
+        self.caches.clear();
         // (What the surfaces are kept by, numbered anew with them: the
         // instances' value sets, texture renames and environment maps'
         // names were numbered for good, across modules.)
-        self.valued.clear();
         self.value_sets.clear();
         self.renames.clear();
         self.renames_made = 0;
         self.names.clear();
-        self.materials.clear();
-        self.particle_materials.clear();
         self.kept.materials.clear();
         self.groups.clear();
         self.material_keys.clear();
         self.free_materials.clear();
-        self.surfaces.clear();
-        self.surfaces_prev.clear();
         self.game.clear();
         self.game_pipelines.clear();
         self.game_keys_pending.clear();
     }
 
-    /// Inserts or replaces a texture cache entry, keeping `textures_bytes` exact.
-    fn insert_texture(&mut self, name: String, entry: Option<Arc<TextureEntry>>) {
-        let added = entry.as_ref().map_or(0, |e| e.bytes);
-        if let Some(Some(prev)) = self.textures.insert(name, entry) {
-            self.textures_bytes = self.textures_bytes.saturating_sub(prev.bytes);
+    /// Draws from `source` from now on ([`Assets::source`]): its cache
+    /// taken out of the others (made, the first time), the one drawn from
+    /// before put among them. The same source as before: nothing done.
+    fn use_source(&mut self, source: Option<&mg_resman::Identity>) {
+        let id = source.map_or(0, mg_resman::Identity::id);
+        if id == self.source {
+            return;
         }
-        self.textures_bytes += added;
+        let cache = (self.caches.remove(&id))
+            .unwrap_or_else(|| Cache { watch: source.map(|s| s.watch()), ..Cache::default() });
+        let before = std::mem::replace(&mut self.cache, cache);
+        self.caches.insert(self.source, before);
+        self.source = id;
+    }
+
+    /// Lets go of the caches of the sources let go of ([`Cache::watch`]),
+    /// with the materials, bind groups and pipelines' places that were
+    /// theirs: says how many.
+    fn let_go_of_gone_sources(&mut self) -> usize {
+        let gone: Vec<u64> = (self.caches.iter())
+            .filter(|(_, c)| c.watch.as_ref().is_some_and(|w| w.strong_count() == 0))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &gone {
+            if let Some(c) = self.caches.remove(id) {
+                self.forget_cache(c);
+            }
+            self.game.forget_source(*id);
+        }
+        gone.len()
+    }
+
+    /// Lets go of what `cache` held beyond itself: its materials' places
+    /// among the groups, and the game's pipelines kept by its slots (by
+    /// where they were: another's made there later must not find them).
+    fn forget_cache(&mut self, cache: Cache) {
+        let mats: std::collections::HashSet<u32> = cache.materials.values().copied().collect();
+        self.free_groups(&mats);
+        let places: std::collections::HashSet<usize> = (cache.slots.values())
+            .chain(cache.valued.values())
+            .map(|s| Arc::as_ptr(s) as usize)
+            .collect();
+        self.game_pipelines.retain(|at, _| !places.contains(&at.0));
+        self.game_keys_pending.retain(|at, _| !places.contains(&at.0));
+    }
+
+    /// Frees the materials at `gone` among the groups (for others to be
+    /// made there), and what the game's programs kept of them. What names
+    /// them in a cache is the caller's to forget.
+    fn free_groups(&mut self, gone: &std::collections::HashSet<u32>) {
+        for &slot in gone {
+            let idx = slot as usize;
+            self.material_keys[idx] = None;
+            self.groups[idx] = None;
+            self.free_materials.push(slot);
+            if let Some(at) = self.kept.materials.get_mut(idx) {
+                *at = 0;
+            }
+        }
+        self.game.forget_materials_in(gone);
     }
 
     /// Whether a mesh is one the game's shaders draw (with them on): one
@@ -1912,7 +2568,7 @@ impl Renderer {
     fn slots(&mut self, assets: &dyn Assets, mat: &crate::model::Material) -> Arc<Slots> {
         let key: SlotKey =
             (mat.texture.clone(), mat.maps.clone(), mat.mtr.clone(), mat.normal_mapped);
-        if let Some(s) = self.slots.get(&key) {
+        if let Some(s) = self.cache.slots.get(&key) {
             return s.clone();
         }
         let (mtr_name, mtr) = [mat.mtr.as_deref(), mat.texture.as_deref()]
@@ -1920,7 +2576,9 @@ impl Renderer {
             .flatten()
             .find_map(|n| assets.material(n).map(|m| (n.to_ascii_lowercase(), m)))
             .unzip();
-        let mut out = Slots { mtr: mtr_name, ..Slots::default() };
+        let mtr_cut = mtr_name.as_deref().and_then(|m| assets.txi(m));
+        let mtr_cut = mtr_cut.is_some_and(|t| t.blending() == Blending::Punchthrough);
+        let mut out = Slots { mtr: mtr_name, mtr_cut, ..Slots::default() };
         out.names[0] = mat.texture.clone();
         for (i, m) in mat.maps.iter().enumerate() {
             out.names[i + 1] = m.clone();
@@ -2002,14 +2660,14 @@ impl Renderer {
             }
         }
         let out = Arc::new(out);
-        self.slots.insert(key, out.clone());
+        self.cache.slots.insert(key, out.clone());
         out
     }
 
     /// The bind group for a material key (its place in
     /// [`Renderer::groups`]), made on first use.
     fn material_group(&mut self, gpu: &Gpu, assets: &dyn Assets, key: &MaterialKey) -> u32 {
-        if let Some(group) = self.materials.get(key) {
+        if let Some(group) = self.cache.materials.get(key) {
             return *group;
         }
         let textures: Vec<Option<Arc<TextureEntry>>> = key
@@ -2065,7 +2723,7 @@ impl Renderer {
             self.material_keys.push(Some(key.clone()));
             at
         };
-        self.materials.insert(key.clone(), at);
+        self.cache.materials.insert(key.clone(), at);
         at
     }
 
@@ -2116,7 +2774,7 @@ impl Renderer {
         let Some(values) = self.value_sets.get(id).cloned() else { return slots };
         let Some(mtr) = slots.mtr.as_deref() else { return slots };
         let key = (Arc::as_ptr(&slots) as usize, id);
-        if let Some(s) = self.valued.get(&key) {
+        if let Some(s) = self.cache.valued.get(&key) {
             return s.clone();
         }
         let declares = |n: &str| slots.params.iter().any(|(p, _)| p.eq_ignore_ascii_case(n));
@@ -2140,7 +2798,7 @@ impl Renderer {
             }
             Arc::new(s)
         };
-        self.valued.insert(key, out.clone());
+        self.cache.valued.insert(key, out.clone());
         out
     }
 
@@ -2164,14 +2822,14 @@ impl Renderer {
             plt: inst.plt_colors,
             values: inst.material_values.as_ref().map_or(0, |v| self.values_id(v)),
         };
-        if let Some(surfaces) = self.surfaces.get(&key) {
+        if let Some(surfaces) = self.cache.surfaces.get(&key) {
             return Some(surfaces.clone());
         }
-        if let Some(surfaces) = self.surfaces_prev.remove(&key) {
-            if self.surfaces.len() >= SURFACES_KEPT {
-                self.surfaces_prev = std::mem::take(&mut self.surfaces);
+        if let Some(surfaces) = self.cache.surfaces_prev.remove(&key) {
+            if self.cache.surfaces.len() >= SURFACES_KEPT {
+                self.cache.surfaces_prev = std::mem::take(&mut self.cache.surfaces);
             }
-            self.surfaces.insert(key, surfaces.clone());
+            self.cache.surfaces.insert(key, surfaces.clone());
             return Some(surfaces);
         }
         // (A texture still being read: none of the model's, for now. Every
@@ -2188,10 +2846,10 @@ impl Renderer {
             })
             .collect();
         let surfaces: Arc<[Surface]> = made.into_iter().collect::<Option<_>>()?;
-        if self.surfaces.len() >= SURFACES_KEPT {
-            self.surfaces_prev = std::mem::take(&mut self.surfaces);
+        if self.cache.surfaces.len() >= SURFACES_KEPT {
+            self.cache.surfaces_prev = std::mem::take(&mut self.cache.surfaces);
         }
-        self.surfaces.insert(key, surfaces.clone());
+        self.cache.surfaces.insert(key, surfaces.clone());
         Some(surfaces)
     }
 
@@ -2259,6 +2917,29 @@ impl Renderer {
         let (blending, env, decal, clamp, has_alpha, cut) = match &tex {
             Some(t) => (t.blending, t.env.clone(), t.decal, t.clamp, t.alpha, t.cut),
             None => (Blending::Default, None, false, (false, false), false, false),
+        };
+        // A cut-out by the TXI of the name the mesh binds: where its bitmap
+        // names an MTR, the MTR's TXI (`name.txi` beside `name.mtr`), not
+        // its texture's, whose `blending punchthrough` the client leaves
+        // blended by its alpha (`soft::reading_punch_cut` in
+        // `client_render`, 2026-11-27). (An MTR by `materialname` keeps
+        // its texture's TXI: read only with the bitmap that texture. A
+        // bitmap renamed by its instance to an MTR's name, unread, too.)
+        let bitmap_mtr = slots.mtr.as_deref().filter(|m| {
+            mat.mtr.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(m))
+                && slots.names[0].as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
+                && names[0].as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
+        });
+        let bitmap_names_mtr = bitmap_mtr.is_some();
+        let blending = match bitmap_mtr {
+            Some(_) if tex.is_some() && blending != Blending::Additive => {
+                if slots.mtr_cut {
+                    Blending::Punchthrough
+                } else {
+                    Blending::Default
+                }
+            }
+            _ => blending,
         };
         // The environment map a mesh reflects: its texture's (TXI
         // `envmaptexture`), else its object's (placeables.2da
@@ -2330,6 +3011,14 @@ impl Renderer {
             ripple: tex.as_ref().and_then(|t| t.ripple),
             water: tex.as_ref().is_some_and(|t| t.water),
             has_alpha,
+            // (Where its bitmap names an MTR, the client's static buckets
+            // take the bitmap's own texture, which has no picture: 1,
+            // `batch10_static_against_soft`.)
+            alpha_mean: if bitmap_names_mtr {
+                1.0
+            } else {
+                tex.as_ref().map_or(1.0, |t| t.alpha_mean)
+            },
             reflects,
             // (An environment-mapped texture's alpha is its reflectivity.)
             cut: cut && !env_mapped,
@@ -2360,7 +3049,7 @@ impl Renderer {
             }
             t.clone()
         };
-        if let Some(t) = self.textures.get(name) {
+        if let Some(t) = self.cache.textures.get(name) {
             return stamped(t);
         }
         if let Some(base) = name.strip_suffix(LOST_SUFFIX) {
@@ -2368,12 +3057,12 @@ impl Renderer {
         }
         // (A texture that breaks what reads it is none, as on the threads
         // that read them apart.)
-        let palettes = self.palettes.clone();
+        let palettes = self.cache.palettes.clone();
         let entry = crate::guard::guarded(name, || {
             load_texture(gpu, assets, name, &palettes, role).map(Arc::new)
         });
         let entry = stamped(&entry.flatten());
-        self.insert_texture(name.to_string(), entry.clone());
+        self.cache.insert_texture(name.to_string(), entry.clone());
         entry
     }
 
@@ -2388,14 +3077,15 @@ impl Renderer {
         role: Role,
     ) -> Result<Option<Arc<TextureEntry>>, Waiting> {
         let now = self.kept.now;
-        if let Some(t) = self.textures.get(name) {
+        if let Some(t) = self.cache.textures.get(name) {
             if let Some(e) = t {
                 e.used.store(now, std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(t.clone());
         }
         match &mut self.reader {
-            Some(r) if self.textures_apart => {
+            // (Only the reader's own source's: another's are read here.)
+            Some(r) if self.textures_apart && r.source == self.source => {
                 if r.asked.insert(name.to_string()) {
                     let _ = r.ask.send((name.to_string(), role));
                 }
@@ -2473,6 +3163,26 @@ impl Renderer {
         self.reader.as_ref().map_or(0, |r| r.asked.len())
     }
 
+    /// Takes what was read and made apart since the last frame (the
+    /// textures, the game's pipelines) now, not at the next frame drawn:
+    /// [`Renderer::progress`] then counts it, for a picture that waits for
+    /// it to be drawn again only once it has moved on. And says how much
+    /// is still being read and made (none: what a picture waits for was
+    /// let go of, as at a change of the textures or the programs, and it
+    /// is drawn again to ask anew).
+    pub fn take_finished(&mut self) -> usize {
+        self.game.poll();
+        self.take_textures();
+        self.reader.as_ref().map_or(0, |r| r.asked.len()) + self.game.busy()
+    }
+
+    /// How much is being read and made apart (the textures asked for, the
+    /// game's pipelines), as [`Renderer::take_finished`] last saw it and
+    /// with what was asked since: what a window's work under way counts.
+    pub fn still_finishing(&self) -> usize {
+        self.reader.as_ref().map_or(0, |r| r.asked.len()) + self.game.busy()
+    }
+
     /// Takes the textures read apart since the last frame.
     fn take_textures(&mut self) {
         let Some(r) = &mut self.reader else { return };
@@ -2488,8 +3198,18 @@ impl Renderer {
             }
             taken.push((name, entry));
         }
-        for (name, entry) in taken {
-            self.insert_texture(name, entry);
+        // (Into its source's cache, drawn from now or not; none where
+        // that was let go of.)
+        let source = r.source;
+        let cache = if source == self.source {
+            Some(&mut self.cache)
+        } else {
+            self.caches.get_mut(&source)
+        };
+        if let Some(cache) = cache {
+            for (name, entry) in taken {
+                cache.insert_texture(name, entry);
+            }
         }
     }
 
@@ -2612,6 +3332,7 @@ impl Renderer {
         }
         // (What isn't drawn lately let go of, where it is too much.)
         self.begin_kept();
+        self.use_source(assets.source());
         self.let_go_of_stale_textures();
         if let Some(v) = &mut self.volumes {
             v.meshes.begin(self.kept.now);
@@ -2629,7 +3350,8 @@ impl Renderer {
         // out beside the meshes' draws, below.)
         // (Planned for a map, or for the stencil volumes.)
         let for_volumes = self.shadow_volumes;
-        let light_plan = crate::shadow::light_plan(scene, camera, for_volumes);
+        let light_plan =
+            crate::shadow::light_plan(scene, camera, for_volumes, self.cap_creature_light_shadows);
         // (Whether there may be shadows: what they fall on is drawn first
         // where there are, and among the rest where there aren't.)
         let may_shadow = scene.shadows.is_some_and(|s| s.opacity > 0.0) || light_plan.is_some();
@@ -2646,7 +3368,7 @@ impl Renderer {
             fog_color: scene.fog.map_or([0.0; 4], |f| f.color.extend(1.0).to_array()),
             light_params: {
                 let (max_inv, falloff) = attenuation_params();
-                [max_inv, falloff, 0.0, size.1 as f32]
+                [max_inv, falloff, size.0 as f32, size.1 as f32]
             },
             time: [scene.time, 0.0, 0.0, 0.0],
         };
@@ -2700,8 +3422,7 @@ impl Renderer {
                 color: l.color.extend(if l.ambient_only { -r2 } else { r2 }).to_array(),
             }
         }));
-        let mut frame_dirty = self.frame_group.is_none();
-        frame_dirty |= upload(
+        let mut frame_dirty = upload(
             gpu,
             &mut self.light_buffer,
             "lights",
@@ -2889,8 +3610,16 @@ impl Renderer {
                     // that one moving a little, an idle creature's, takes its
                     // lights as chosen frame after frame while it stays in
                     // it; its posed box's own ball changes every frame. They
-                    // are chosen for its own ball, as a still mesh's are.)
-                    let light_ball = if mesh.skin.is_some() || moved.is_some() {
+                    // are chosen for its own ball, as a still mesh's are. A
+                    // mesh its node carries about, alike once it has moved: an
+                    // object's (a part hung from a node of a body moves by its
+                    // instance's place, not by a pose), not a tile's or grass.)
+                    let light_ball = if mesh.skin.is_some()
+                        || moved.is_some()
+                        || (!inst.tile
+                            && !inst.grass
+                            && reach_cache.moving(place, (centre, radius)))
+                    {
                         coarse_ball(centre, radius)
                     } else {
                         (centre, radius)
@@ -2901,11 +3630,11 @@ impl Renderer {
                     let flag = |b: bool| if b { 1.0 } else { 0.0 };
                     // See-through of its own, whatever the instance's opacity.
                     // (A cut-out is solid where it is not cut: its rim is not
-                    // blended, as the client draws it.)
-                    let see_through = (surface.has_alpha
-                        && !surface.reflects
-                        && surface.blending != Blending::Punchthrough)
-                        || mat.transparency_hint > 0
+                    // blended, as the client draws it, `transparencyhint 1`
+                    // or not: `soft::reading_punch_cut` in `client_render`.)
+                    let cut_out = surface.blending == Blending::Punchthrough;
+                    let see_through = (surface.has_alpha && !surface.reflects && !cut_out)
+                        || (mat.transparency_hint > 0 && !cut_out)
                         || slots.effect.is_some_and(|e| e.blend);
                     let pass = if fade_color.is_some() {
                         Pass::SkyFade
@@ -2934,8 +3663,18 @@ impl Renderer {
                         && inst.opacity >= 1.0
                         && alpha < 1.0
                         && surface.blending != Blending::Punchthrough;
+                    // (A tile's or a static placeable's by its texture's
+                    // alpha mean, before the dynamic ones': both are in the
+                    // client's static buckets, `batch9_static_alpha_mean`
+                    // and `batch9_static_tile_alpha_mean`. A dynamic
+                    // object's by where it stands, grass by its own depth.)
+                    let static_mean = ((inst.receives_shadows || inst.tile) && !inst.grass)
+                        .then_some(surface.alpha_mean);
+                    let by_object =
+                        ordered || (pass == Pass::Blend && static_mean.is_none() && !inst.grass);
                     let sort_depth =
-                        if ordered { instance_depth } else { -view.transform_point3(centre).z };
+                        if by_object { instance_depth } else { -view.transform_point3(centre).z };
+                    let order = see_through_order(pass == Pass::Blend, static_mean);
                     // A mesh solid of its own in an instance drawn see-through
                     // (a tile or a blueprint about to be placed): its depth is
                     // laid first, so that the instance's nearer surfaces hide
@@ -2947,7 +3686,7 @@ impl Renderer {
                     if matches!(pass, Pass::Blend | Pass::Additive) {
                         bounds = bounds.map(|b| screen_box(on_screen, &b));
                     }
-                    let ghost_solid = pass == Pass::Blend
+                    let mut ghost_solid = pass == Pass::Blend
                         && inst.opacity < 1.0
                         && alpha / inst.opacity >= 1.0
                         && !see_through;
@@ -3096,6 +3835,11 @@ impl Renderer {
                             let reads_fb =
                                 copies.is_some() && (draw.pipeline.wants_fb || slots.late);
                             draw.late = reads_fb && game_pass == crate::game::GamePass::Opaque;
+                            // (Not one drawn after the copy, shiny water: its
+                            // depth laid before the rest would hide what lies
+                            // under it, a fountain's floor, from the copy
+                            // it reads, and the ground showed through.)
+                            ghost_solid &= !reads_fb;
                             draw.receives = receives
                                 && !draw.late
                                 && game_pass == crate::game::GamePass::Opaque;
@@ -3114,6 +3858,12 @@ impl Renderer {
                                         twosided: slots.twosided,
                                         depth: sort_depth,
                                         hint: mat.transparency_hint,
+                                        order: if pass == Pass::Blend && !ordered {
+                                            UNORDERED
+                                        } else {
+                                            order
+                                        },
+                                        nth: j as u16,
                                         uniform: 0,
                                         material: surface.material,
                                         mesh,
@@ -3123,7 +3873,14 @@ impl Renderer {
                                         bounds,
                                         instance: instance as u32,
                                         receives: false,
-                                        late: false,
+                                        // (A see-through mesh drawn in one
+                                        // part that reads the copy, shiny
+                                        // water of `alpha` under 1, the
+                                        // Shrine of Umberlee's: after it,
+                                        // or it read a copy not yet made.)
+                                        late: reads_fb && pass == Pass::Blend,
+                                        after_soft: false,
+                                        depth_first: false,
                                     });
                                 }
                                 Some(q) => {
@@ -3140,6 +3897,8 @@ impl Renderer {
                                         twosided: slots.twosided,
                                         depth: sort_depth,
                                         hint: mat.transparency_hint,
+                                        order: UNORDERED,
+                                        nth: j as u16,
                                         uniform: 0,
                                         material: surface.material,
                                         mesh,
@@ -3150,10 +3909,13 @@ impl Renderer {
                                         instance: instance as u32,
                                         receives: soft_receives && !reads_fb,
                                         late: reads_fb,
+                                        after_soft: false,
+                                        depth_first: false,
                                     };
                                     draws.push(draw);
                                     draws.push(Draw {
                                         pass: Pass::Fringe,
+                                        order,
                                         game: Some(at + 1),
                                         game_batch: batches.1,
                                         receives: false,
@@ -3259,11 +4021,15 @@ impl Renderer {
                         ],
                         light_index,
                     };
+                    // (Moonglow's own shiny water: after the soft parts.)
+                    let own_water = pass == Pass::Opaque && surface.water;
                     let draw = Draw {
                         pass,
                         twosided: slots.twosided,
                         depth: sort_depth,
                         hint: mat.transparency_hint,
+                        order: if pass == Pass::Blend && !ordered { UNORDERED } else { order },
+                        nth: j as u16,
                         uniform: uniforms.len() as u32,
                         material: surface.material,
                         mesh,
@@ -3272,8 +4038,10 @@ impl Renderer {
                         game_batch: None,
                         bounds,
                         instance: instance as u32,
-                        receives: receives && pass == Pass::Opaque || soft_receives,
+                        receives: (receives && pass == Pass::Opaque && !own_water) || soft_receives,
                         late: false,
+                        after_soft: own_water,
+                        depth_first: false,
                     };
                     // A see-through mesh is drawn in two parts: what is solid
                     // of it, then the rest.
@@ -3285,11 +4053,12 @@ impl Renderer {
                         // (Its depth alone, before any of the rest is drawn.)
                         if ghost_solid {
                             uniforms.push(part(4.0));
-                            draws.push(Draw { depth: f32::INFINITY, ..draw });
+                            draws.push(Draw { depth: f32::INFINITY, depth_first: true, ..draw });
                         }
                         // (The rest the game's programs draw, above: its two
-                        // parts, the second a little towards the eye, so that
-                        // this depth laid by another shader doesn't hide it.)
+                        // parts, the second a little towards the eye, and this
+                        // depth laid a little away from it, so that laid by
+                        // another shader it doesn't hide them.)
                         if game_drawn {
                             continue;
                         }
@@ -3308,6 +4077,7 @@ impl Renderer {
                             .push(DrawUniform { water: [far, fast, water, shaded], ..part(2.0) });
                         draws.push(Draw {
                             pass: Pass::Fringe,
+                            order,
                             uniform: draw.uniform + 1,
                             receives: false,
                             ..draw
@@ -3345,25 +4115,34 @@ impl Renderer {
             lights_chosen: reach_cache.made,
             ..Drawn::default()
         };
-        // Opaque (in the order they came), then blended back to front by
-        // hint then depth, then additive. (Sorted by a number made of each,
+        // Opaque (in the order they came), then blended back to front
+        // (the see-through meshes as `see_through_order` has them), then
+        // additive. (Sorted by a number made of each,
         // and its place for the order they came in: sorting the draws
         // themselves by comparing them was a tenth of a large area's frame.)
         let mut keys = std::mem::take(&mut self.sort_keys);
         keys.clear();
+        in_client_hint_order(&mut draws);
         keys.extend(draws.iter().enumerate().map(|(i, d)| {
-            // (The see-through draws that read the framebuffer's copy: after
-            // it, and so after the other see-through meshes' solid parts.)
+            // (The see-through draws that read the framebuffer's copy, both
+            // their parts: after it, and so after the other see-through
+            // meshes, their soft parts too, which hide the water behind
+            // them as the client's do.)
             let rank: u64 = match d.pass {
                 Pass::Sky => 0,
                 Pass::SkyFade => 1,
+                // (Moonglow's own water: after the soft parts, `after_soft`
+                // below.)
+                Pass::Opaque if d.after_soft => 4,
                 Pass::Opaque => 2,
-                Pass::Blend if d.late => 4,
+                Pass::Blend if d.late => 5,
+                Pass::Fringe if d.late => 6,
                 Pass::Blend => 3,
-                Pass::Fringe => 5,
-                Pass::Additive => 6,
+                Pass::Fringe => 4,
+                Pass::Additive => 7,
             };
-            let key = if matches!(d.pass, Pass::Sky | Pass::SkyFade | Pass::Opaque) {
+            let key = if matches!(d.pass, Pass::Sky | Pass::SkyFade | Pass::Opaque) && !d.after_soft
+            {
                 // (What the shadows fall on first.)
                 rank << 61 | u64::from(!d.receives) << 60
             } else if d.receives {
@@ -3374,6 +4153,28 @@ impl Renderer {
                 let ascending = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
                 let hint = u64::from(d.hint.min((1 << 27) - 1));
                 2 << 61 | 1 << 59 | hint << 32 | u64::from(!ascending)
+            } else if !d.late && d.order != UNORDERED {
+                // (A see-through mesh's draw among the others, the soft
+                // parts' rank: a static one's by its mean, then the
+                // farthest first; a dynamic one's by where its object
+                // stands, the farthest first, then the hint, then its
+                // place in its model: `see_through_order`.)
+                let bits = d.depth.to_bits();
+                let ascending = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
+                let far_first = u64::from(!ascending);
+                if d.order < DYNAMIC {
+                    4 << 61 | u64::from(d.order) << 32 | far_first
+                } else {
+                    let hint = u64::from(d.hint.min(255));
+                    4 << 61 | 1 << 60 | far_first << 24 | hint << 16 | u64::from(d.nth)
+                }
+            } else if d.after_soft {
+                // (Moonglow's own water: after every soft part of the
+                // rank, a dynamic one's too, whose keys keep under bit 56,
+                // then the farthest first.)
+                let bits = d.depth.to_bits();
+                let ascending = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
+                4 << 61 | 1 << 60 | 1 << 59 | u64::from(!ascending)
             } else {
                 // (The depth's bits in `total_cmp`'s order, the farthest
                 // first.)
@@ -3441,7 +4242,14 @@ impl Renderer {
                     Some(None) => {
                         (usize::MAX - d.game.unwrap_or(0) as usize, u32::MAX, u32::MAX, None)
                     }
-                    None => (std::ptr::from_ref(d.mesh) as usize, d.material, 0, d.dynamic),
+                    // (A depth laid first, by a pipeline of its own: not with
+                    // the mesh's colour.)
+                    None => (
+                        std::ptr::from_ref(d.mesh) as usize,
+                        d.material,
+                        if d.depth_first { u32::MAX } else { 0 },
+                        d.dynamic,
+                    ),
                 };
                 let batch = if !instancing || matches!(game_key, Some(None)) {
                     batcher.place(key, None, None, None)
@@ -3455,7 +4263,10 @@ impl Renderer {
                     // (The pipeline: the game's, past Moonglow's four.)
                     let pipeline = match game_key {
                         Some(Some((pipeline, _))) => pipeline + 4,
-                        _ => u32::from(d.mesh.skin.is_some()) * 2 + u32::from(d.twosided),
+                        _ => {
+                            let own = u32::from(d.mesh.skin.is_some()) * 2 + u32::from(d.twosided);
+                            if d.depth_first { u32::MAX - own } else { own }
+                        }
                     };
                     // (And, for Moonglow's own pipelines, the chunk its
                     // mesh lies in: a dense area's see-through meshes of
@@ -3464,7 +4275,8 @@ impl Renderer {
                     // at most of its draws. The game's are left by
                     // material: their pipelines and groups cost more to
                     // set again than a chunk's buffers.)
-                    let chunk = if pipeline < 4 { d.mesh.chunk() as u32 } else { 0 };
+                    let own = !(4..=u32::MAX - 4).contains(&pipeline);
+                    let chunk = if own { d.mesh.chunk() as u32 } else { 0 };
                     let state = (pipeline, key.1, chunk);
                     batcher.place(key, Some(state), d.bounds, None)
                 };
@@ -3562,13 +4374,17 @@ impl Renderer {
             of: all_copies.map(|c| c.id),
         }));
         let mask_id = mask.map_or(0, |m| m.id);
-        frame_dirty |= self.frame_mask != (mask_id, all_copies.map(|c| c.id));
 
         // Bind groups.
+        // (The view's frame group, made again where a buffer it binds was,
+        // or its mask.)
         if frame_dirty {
-            self.frame_mask = (mask_id, all_copies.map(|c| c.id));
+            self.frame_buffers += 1;
+        }
+        let made_on = (self.frame_buffers, mask_id);
+        if kept_view.frame_group.as_ref().is_none_or(|(g, m, _)| (*g, *m) != made_on) {
             let mask_view = mask.map_or(&self.white.view, |m| &m.view);
-            self.frame_group = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("frame"),
                 layout: &self.frame_layout,
                 entries: &[
@@ -3597,8 +4413,11 @@ impl Renderer {
                         resource: wgpu::BindingResource::TextureView(mask_view),
                     },
                 ],
-            }));
+            });
+            kept_view.frame_group = Some((made_on.0, made_on.1, group));
+            self.drawn.frame_group_made = true;
         }
+        let frame_group = kept_view.frame_group.as_ref().map(|(.., g)| g.clone());
 
         // Particles: punch-through, then blended by render order, then
         // additive; their textures bind like meshes'.
@@ -3633,7 +4452,7 @@ impl Renderer {
         let mut particle_softness = std::mem::take(&mut self.particle_softness);
         particle_softness.clear();
         for b in &batches {
-            let group = match self.particle_materials.get(&b.texture) {
+            let group = match self.cache.particle_materials.get(&b.texture) {
                 Some(group) => *group,
                 None => {
                     // (Its picture read as a particle's first, so that
@@ -3645,7 +4464,7 @@ impl Renderer {
                     names[0] = b.texture.clone();
                     let key: MaterialKey = (names, "chrome1".into(), (false, false));
                     let group = self.material_group(gpu, assets, &key);
-                    self.particle_materials.insert(b.texture.clone(), group);
+                    self.cache.particle_materials.insert(b.texture.clone(), group);
                     group
                 }
             };
@@ -3768,6 +4587,35 @@ impl Renderer {
         // The line shapes: the lines of those not drawn last frame sent,
         // and every copy; each shape's copies drawn by one draw.
         let shapes = self.line_shapes(gpu, &scene.line_shapes, &mut kept_view.shapes);
+        // The fills: the triangles of those not drawn last frame sent, and
+        // a color each.
+        let fills = self.fill_draws(gpu, &scene.fills, &mut kept_view.fills);
+        // The boxes' copies (none sent where there are none), and whether
+        // any has an edge to draw under the lines.
+        let mut box_copies = std::mem::take(&mut self.box_copies);
+        box_copies.clear();
+        box_copies.extend(scene.boxes.iter().map(BoxRaw::of));
+        let box_edges = box_copies.iter().any(|b| b.widths[1] > 0.0);
+        // The outlines: one copy each after the boxes', of their lines
+        // kept on the GPU.
+        let outlines = outline_buffers(gpu, &scene.outlines, &mut kept_view.outlines);
+        box_copies.extend(scene.outlines.iter().filter(|o| !o.lines.is_empty()).map(|o| {
+            BoxRaw::of(&crate::BoxCopy {
+                transform: glam::Mat4::IDENTITY,
+                line: o.line,
+                edge: None,
+            })
+        }));
+        if !box_copies.is_empty() {
+            upload(
+                gpu,
+                &mut self.box_buffer,
+                "boxes",
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                &box_copies,
+                0,
+            );
+        }
         // The game's shaders' blocks and bind groups (the solid draws sorted
         // above).
         // (Those after the framebuffer's copy, last.)
@@ -3851,6 +4699,10 @@ impl Renderer {
         }
         let bg = scene.background;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stamps = self.frame_stamps.take();
+        if let Some((queries, i)) = &stamps {
+            stamp(&mut encoder, queries, *i);
+        }
         // The shadow maps, before the scene (none for the volumes).
         let volumes = self.shadow_volumes;
         // (A view drawn without the volumes lets go of their target: as
@@ -3865,11 +4717,11 @@ impl Renderer {
                 self.drawn.sun_map_drawn = maps.cast(gpu, &mut encoder, plan, &mut kept_view.sun);
             }
             if let Some(plan) = &light_plan {
-                maps.cast_lights(gpu, &mut encoder, plan);
+                self.drawn.light_maps_drawn = maps.cast_lights(gpu, &mut encoder, plan);
             }
         }
         {
-            let frame_group = self.frame_group.as_ref().expect("frame group built above");
+            let frame_group = frame_group.as_ref().expect("frame group built above");
             // (Cut for the framebuffer's copy: the multisampled picture is
             // resolved at the end of the second pass alone.)
             let first_resolve = if copying.is_some() { None } else { resolve };
@@ -3902,6 +4754,7 @@ impl Renderer {
                     if !received_drawn {
                         let (dynamic, particles) = (&self.dynamic_buffer, &self.particle_buffer);
                         let received = &game_draws[..received];
+                        let before = game_bound.mesh.chunks;
                         self.drawn.batches += self.game.draw(
                             &mut pass,
                             received,
@@ -3909,6 +4762,7 @@ impl Renderer {
                             particles,
                             &mut game_bound,
                         );
+                        self.drawn.solid_chunks += game_bound.mesh.chunks - before;
                         received_drawn = true;
                     }
                 }};
@@ -4003,20 +4857,23 @@ impl Renderer {
                 }
                 // (What is solid of the scene ends at the first draw neither
                 // solid nor under the shadows.)
-                let past_solid =
-                    !(matches!(d.pass, Pass::Sky | Pass::SkyFade | Pass::Opaque) || d.receives);
+                let solid_draw = matches!(d.pass, Pass::Sky | Pass::SkyFade)
+                    || (d.pass == Pass::Opaque && !d.after_soft);
+                let past_solid = !(solid_draw || d.receives);
                 if !game_drawn && past_solid {
                     let (dynamic, particles) = (&self.dynamic_buffer, &self.particle_buffer);
                     let solid = &game_draws[received..early];
+                    let before = game_bound.mesh.chunks;
                     self.drawn.batches +=
                         self.game.draw(&mut pass, solid, dynamic, particles, &mut game_bound);
+                    self.drawn.solid_chunks += game_bound.mesh.chunks - before;
                     game_drawn = true;
                     own_lost = true;
                 }
-                // (The framebuffer's copy after the see-through meshes'
-                // solid parts, as the client's water reads it: before what
-                // reads it, the soft parts and what is added.)
-                let past_copy = d.late || matches!(d.pass, Pass::Fringe | Pass::Additive);
+                // (The framebuffer's copy after the see-through meshes, as
+                // the client's water reads it: before what reads it and
+                // what is added.)
+                let past_copy = d.late || d.pass == Pass::Additive;
                 if !copied && past_copy {
                     drop(pass);
                     pass = Self::copy_framebuffer(
@@ -4052,7 +4909,7 @@ impl Renderer {
                     game_bound.lost();
                     own_lost = false;
                 }
-                let key = (d.pass, d.mesh.skin.is_some(), d.twosided);
+                let key = (d.pass, d.mesh.skin.is_some(), d.twosided, d.depth_first);
                 if pipeline != Some(key) {
                     pass.set_pipeline(&self.pipelines[&key]);
                     pipeline = Some(key);
@@ -4084,8 +4941,10 @@ impl Renderer {
             if !game_drawn {
                 let (dynamic, particles) = (&self.dynamic_buffer, &self.particle_buffer);
                 let solid = &game_draws[received..early];
+                let before = game_bound.mesh.chunks;
                 self.drawn.batches +=
                     self.game.draw(&mut pass, solid, dynamic, particles, &mut game_bound);
+                self.drawn.solid_chunks += game_bound.mesh.chunks - before;
             }
             if !copied {
                 drop(pass);
@@ -4138,6 +4997,20 @@ impl Renderer {
                 pass.draw(range.clone(), 0..1);
             }
             self.drawn.chunks = game_bound.mesh.chunks;
+            self.drawn.index_chunks = game_bound.mesh.index_chunks;
+            // The fills, under the lines: over the ground and the meshes
+            // and particles drawn so far, hidden behind what is nearer.
+            if !fills.is_empty() {
+                pass.set_pipeline(&self.fill_pipeline);
+                pass.set_bind_group(0, &self.particle_frame, &[]);
+                pass.set_vertex_buffer(1, self.fill_color_buffer.slice(..));
+                for (n, key) in fills.iter().enumerate() {
+                    let fill = &kept_view.fills[key];
+                    pass.set_vertex_buffer(0, fill.buffer.slice(..));
+                    pass.draw(0..fill.corners, n as u32..n as u32 + 1);
+                }
+                self.drawn.fills = fills.len();
+            }
             if !line_vertices.is_empty() {
                 pass.set_pipeline(&self.line_pipeline);
                 pass.set_bind_group(0, &self.particle_frame, &[]);
@@ -4154,6 +5027,38 @@ impl Renderer {
                     pass.draw(0..shape.ends, copies.clone());
                 }
             }
+            // The boxes, over everything: every edge, then every line.
+            if !scene.boxes.is_empty() {
+                let copies = 0..scene.boxes.len() as u32;
+                pass.set_bind_group(0, &self.particle_frame, &[]);
+                pass.set_vertex_buffer(0, self.box_cube.slice(..));
+                pass.set_vertex_buffer(1, self.box_buffer.slice(..));
+                if box_edges {
+                    pass.set_pipeline(&self.box_edge_pipeline);
+                    pass.draw(0..BOX_CUBE_CORNERS, copies.clone());
+                    self.drawn.box_draws += 1;
+                }
+                pass.set_pipeline(&self.box_line_pipeline);
+                pass.draw(0..BOX_CUBE_CORNERS, copies);
+                self.drawn.box_draws += 1;
+                self.drawn.boxes = scene.boxes.len();
+            }
+            // And the outlines, as the boxes' lines.
+            if !outlines.is_empty() {
+                pass.set_pipeline(&self.box_line_pipeline);
+                pass.set_bind_group(0, &self.particle_frame, &[]);
+                pass.set_vertex_buffer(1, self.box_buffer.slice(..));
+                for (n, key) in outlines.iter().enumerate() {
+                    let shape = &kept_view.outlines[key];
+                    let copy = (scene.boxes.len() + n) as u32;
+                    pass.set_vertex_buffer(0, shape.buffer.slice(..));
+                    pass.draw(0..shape.ends, copy..copy + 1);
+                }
+                self.drawn.outlines = outlines.len();
+            }
+        }
+        if let Some((queries, i)) = &stamps {
+            stamp(&mut encoder, queries, i + 1);
         }
         gpu.queue.submit([encoder.finish()]);
         drop(draws);
@@ -4163,6 +5068,7 @@ impl Renderer {
         self.particle_draws = particle_draws;
         self.particle_softness = particle_softness;
         self.line_vertices = line_vertices;
+        self.box_copies = box_copies;
         kept_view.reach = reach_cache;
         self.views.put(view_key, kept_view);
     }
@@ -4183,13 +5089,10 @@ impl Renderer {
     }
 
     /// Lets go of the bind groups on the framebuffer copies numbered `id`.
+    /// (The view's frame group, which binds its mask, goes with what is
+    /// kept for the view.)
     fn forget_copies(&mut self, id: u64) {
         self.game.forget_framebuffer(id);
-        // (The frame group binds the view's mask: made again.)
-        if self.frame_mask.1 == Some(id) {
-            self.frame_group = None;
-            self.frame_mask = (0, None);
-        }
     }
 
     /// How many views have something kept for them, for tests.
@@ -4210,9 +5113,54 @@ impl Renderer {
         (copies || state.is_some()).then(|| ViewKept {
             copies,
             sun_map: state.is_some_and(|s| s.sun.is_some()),
-            stencil_target: state.and_then(|s| s.stencil.as_ref()).map(|(_, size, _)| *size),
+            stencil_target: state.and_then(|s| s.stencil.as_ref()).map(|(_, size, ..)| *size),
             line_shapes: state.map_or(0, |s| s.shapes.len()),
+            fills: state.map_or(0, |s| s.fills.len()),
         })
+    }
+
+    /// The frame's fills put on the GPU: the triangles of each not drawn
+    /// in the frame before sent (and those of fills no longer drawn let
+    /// go), and every color, fill after fill. Each fill's key in `buffers`
+    /// (the view's), in the fills' order.
+    fn fill_draws(
+        &mut self,
+        gpu: &Gpu,
+        fills: &[crate::Fill],
+        buffers: &mut HashMap<usize, FillBuffer>,
+    ) -> Vec<usize> {
+        use wgpu::util::DeviceExt;
+        let mut colors = Vec::new();
+        let mut drawn = Vec::new();
+        for fill in fills.iter().filter(|f| !f.triangles.is_empty()) {
+            let key = Arc::as_ptr(&fill.triangles) as *const () as usize;
+            buffers.entry(key).or_insert_with(|| {
+                self.drawn.fills_sent += 1;
+                let corners: Vec<[f32; 3]> =
+                    fill.triangles.iter().flatten().map(|p| p.to_array()).collect();
+                FillBuffer {
+                    _triangles: fill.triangles.clone(),
+                    buffer: gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fill"),
+                        contents: bytemuck::cast_slice(&corners),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    corners: corners.len() as u32,
+                }
+            });
+            colors.push(FillColorRaw { color: fill.color });
+            drawn.push(key);
+        }
+        buffers.retain(|key, _| drawn.contains(key));
+        upload(
+            gpu,
+            &mut self.fill_color_buffer,
+            "fill colors",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            &colors,
+            0,
+        );
+        drawn
     }
 
     /// The frame's line shapes put on the GPU: the lines of each not drawn
@@ -4327,9 +5275,13 @@ pub(crate) struct BoundMesh {
     /// at every pipeline (the same buffer for all, and a dense area's
     /// see-through draws change pipeline thousands of times a frame).
     zeros: u32,
-    /// How many times a draw bound another chunk's indices than the
-    /// draw's before it ([`Drawn::chunks`]).
+    /// The chunk of the mesh drawn last in the pass.
+    chunk: Option<u64>,
+    /// How many times a draw's mesh lay in another chunk than the draw's
+    /// before it ([`Drawn::chunks`]).
     pub(crate) chunks: usize,
+    /// How many times the index buffer was bound ([`Drawn::index_chunks`]).
+    pub(crate) index_chunks: usize,
 }
 
 impl BoundMesh {
@@ -4343,7 +5295,11 @@ impl BoundMesh {
     /// A new render pass began: nothing is bound in it. (The count goes
     /// on.)
     pub(crate) fn new_pass(&mut self) {
-        *self = BoundMesh { chunks: self.chunks, ..BoundMesh::default() };
+        *self = BoundMesh {
+            chunks: self.chunks,
+            index_chunks: self.index_chunks,
+            ..BoundMesh::default()
+        };
     }
 
     /// Something else than a mesh's vertices was bound at the first slot
@@ -4384,6 +5340,10 @@ impl BoundMesh {
         skin_slot: Option<u32>,
     ) -> i32 {
         let chunk = mesh.chunk();
+        if self.chunk != Some(chunk) {
+            self.chunk = Some(chunk);
+            self.chunks += 1;
+        }
         if self.vertices != Some((chunk, dynamic)) {
             match dynamic {
                 Some((from, to)) => pass.set_vertex_buffer(0, replaced.slice(from..to)),
@@ -4391,10 +5351,10 @@ impl BoundMesh {
             }
             self.vertices = Some((chunk, dynamic));
         }
-        if self.indices != Some(chunk) {
+        if self.indices != Some(mesh.index_chunk()) {
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            self.indices = Some(chunk);
-            self.chunks += 1;
+            self.indices = Some(mesh.index_chunk());
+            self.index_chunks += 1;
         }
         // (Replaced vertices begin at the first; a skinned mesh's bones
         // and weights are then bound from its own.)
@@ -4651,7 +5611,10 @@ impl Targets {
 }
 
 /// Where the skybox (and the game's horizon fade over it) is drawn for
-/// `camera`: around its eye, at ground level, as the client draws it
+/// `camera`: around its eye, at the level of the ground (the scene's sky
+/// instance carries that ground's height, the ground where the camera
+/// looks: the client's sky goes up and down with the player's, read in
+/// `sky_fog_look`), as the client draws it
 /// (`grass_and_sky_look`, `sky_under_the_game_s_farthest_camera_look`),
 /// so its horizon fade covers what the camera sees of the horizon. The
 /// game's camera stands at most [`shadow::GAME_CAMERA_REACH`] from what it
@@ -4675,14 +5638,98 @@ pub(crate) fn sky_place(camera: &Camera) -> Mat4 {
     Mat4::from_translation(camera.eye.with_z(raised))
 }
 
+/// Timestamp `index` of `queries`, written as an empty pass begins (which
+/// takes `TIMESTAMP_QUERY` alone, not timestamps within an encoder).
+fn stamp(encoder: &mut wgpu::CommandEncoder, queries: &wgpu::QuerySet, index: u32) {
+    let _ = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("frame time"),
+        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+            query_set: queries,
+            beginning_of_pass_write_index: Some(index),
+            end_of_pass_write_index: None,
+        }),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LOST_RIPPLE_GRAY, procedure_picture, ripple_of};
     use glam::{Mat4, Vec3};
 
-    /// The sky is around the camera at ground level for every camera the
-    /// game can have (at most `GAME_CAMERA_REACH` from its target, over a
-    /// raised tile too, at any pitch), as the client draws it, and raised
+    /// libstdc++'s `std::sort`'s order: of one key, 16 or fewer kept in
+    /// their order, more moved by its partitions (as a simulation of its
+    /// code gives them, and the client's 20 hint meshes were drawn); of
+    /// several, by the key, those of one moved so too.
+    #[test]
+    fn equal_keys_go_in_std_sort_s_order() {
+        let order = |n: usize| super::std_sort_order(&vec![1; n]);
+        assert_eq!(order(2), [0, 1]);
+        assert_eq!(order(16), (0..16).collect::<Vec<_>>());
+        assert_eq!(order(17), [8, 16, 15, 14, 13, 12, 11, 10, 9, 0, 7, 6, 5, 4, 3, 2, 1]);
+        let twenty = [10, 19, 18, 17, 16, 15, 14, 13, 12, 11, 0, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(order(20), twenty);
+        let forty: Vec<usize> = [30]
+            .into_iter()
+            .chain(21..30)
+            .chain([20])
+            .chain(31..40)
+            .chain([10])
+            .chain(1..10)
+            .chain([0])
+            .chain(11..20)
+            .collect();
+        assert_eq!(order(40), forty);
+        // (Of three keys, as the simulation of its code gives them.)
+        let keys: Vec<u32> = (0..30).map(|i| (i * 7) % 3 + 1).collect();
+        let mixed = [
+            0, 3, 27, 6, 24, 9, 21, 12, 18, 15, 1, 28, 25, 22, 19, 16, 13, 10, 7, 4, 14, 17, 11,
+            20, 8, 23, 5, 26, 2, 29,
+        ];
+        assert_eq!(super::std_sort_order(&keys), mixed);
+        let mut every = order(1000);
+        every.sort_unstable();
+        assert_eq!(every, (0..1000).collect::<Vec<_>>());
+    }
+
+    /// A texture's alpha mean as the client's, from each source it reads:
+    /// a PLT's 0.5; a BioWare DDS's header over its TXI; a TXI's
+    /// `alphamean`; an uncompressed picture's texels (1 without alpha); a
+    /// compressed one's 0.5 with alpha, else 1. And the order it gives:
+    /// the highest first, before every draw that isn't a static mesh's.
+    #[test]
+    fn a_texture_s_alpha_mean_is_the_client_s() {
+        use super::{client_alpha_mean, see_through_order};
+        use mg_image::{Format, Rgba, txi::Txi};
+        let none = Txi::default();
+        let txi = Txi::parse(b"alphamean 0.25");
+        let picture = |a: &[u8]| {
+            let data = a.iter().flat_map(|&a| [9, 9, 9, a]).collect();
+            Rgba { width: a.len() as u32, height: 1, data }.into_texture(true)
+        };
+        let mean = client_alpha_mean(&picture(&[255, 200, 100, 0]), &none, false);
+        let sum = [255u8, 200, 100, 0].iter().fold(0f32, |s, &a| s + f32::from(a) / 255.0);
+        assert_eq!(mean, sum / 4.0);
+        assert_eq!(client_alpha_mean(&picture(&[255, 0]), &txi, false), 0.25);
+        assert_eq!(client_alpha_mean(&picture(&[255, 0]), &none, true), 0.5);
+        let mut opaque = picture(&[255, 255]);
+        opaque.has_alpha = false;
+        assert_eq!(client_alpha_mean(&opaque, &none, false), 1.0);
+        let compressed = |format| mg_image::Texture { format, ..picture(&[255]) };
+        assert_eq!(client_alpha_mean(&compressed(Format::Bc3), &none, false), 0.5);
+        assert_eq!(client_alpha_mean(&compressed(Format::Bc1), &none, false), 1.0);
+        let bioware = mg_image::Texture { alpha_mean: Some(0.7), ..compressed(Format::Bc3) };
+        assert_eq!(client_alpha_mean(&bioware, &txi, false), 0.7);
+        let order: Vec<u16> = [Some(1.0), Some(0.961), Some(0.9), Some(0.3), None]
+            .map(|mean| see_through_order(true, mean))
+            .to_vec();
+        assert!(order.is_sorted_by(|a, b| a < b), "{order:?}");
+        assert_eq!(see_through_order(false, Some(1.0)), super::UNORDERED);
+    }
+
+    /// The sky is around the camera at the ground's level (0 here: the
+    /// scene's sky instance raises it to the ground where the camera
+    /// looks) for every camera the game can have (at most
+    /// `GAME_CAMERA_REACH` from its target, at any pitch), and raised
     /// with a view's camera farther off to stand as high under it as
     /// under the game's at its farthest at the same pitch: an area seen
     /// whole from 151 m showed the horizon fade's fog-colored band at the
@@ -4696,7 +5743,8 @@ mod tests {
         };
         let at = |c: &crate::Camera| super::sky_place(c).transform_point3(Vec3::ZERO);
         // The game's cameras: where the sky stood before M3 T15 (around
-        // the eye, at z 0), over a level-2 tile (tiles step 5 m) too.
+        // the eye, at z 0), whatever the target's height (that of the
+        // ground under it is the sky instance's own).
         for target in [Vec3::new(30.0, 40.0, 0.0), Vec3::new(30.0, 40.0, 10.0)] {
             for (distance, pitch) in [(REACH, 30.0), (REACH, 89.0), (12.0, 45.0), (1.0, 10.0)] {
                 let c = camera(target, distance, pitch);

@@ -573,7 +573,7 @@ pub(crate) fn properties_of(app: &mut Moonglow, view: &mut AreaView, cells: &[(u
 }
 
 /// The tile menu's steps, on the tiles in `cells`: as the tiles
-/// palette's tools of those names.
+/// palette's tools of those names; and Shift Height, opened on them.
 pub(crate) fn tile_items(
     app: &mut Moonglow,
     view: &mut AreaView,
@@ -603,7 +603,16 @@ pub(crate) fn tile_items(
             ui.close();
         }
     }
+    if ui.button(SHIFT_ITEM).on_hover_text(SHIFT_TIP).clicked() {
+        crate::area_reshape::open_shift(app, view.area, cells.to_vec());
+        ui.close();
+    }
 }
+
+/// The tile menu's item that opens Shift Height on its tiles, and its tip.
+pub(crate) const SHIFT_ITEM: &str = "Shift Height…";
+const SHIFT_TIP: &str =
+    "Raise or lower these tiles, or all of the area's, with what stands on them";
 
 /// The tile items of the area's own menu (a right click on the ground
 /// with no object there, out of tile mode): the steps and Tile
@@ -968,7 +977,7 @@ pub(crate) fn light_colors(app: &Moonglow) -> Vec<Color32> {
 
 fn cached_light_colors(app: &Moonglow, ui: &egui::Ui) -> std::sync::Arc<[Color32]> {
     let key = (app.game.is_some(), app.load_order);
-    let id = egui::Id::new("tile-light-colors-cache");
+    let id = egui::Id::unique("tile-light-colors-cache");
     if let Some((was, cached)) =
         ui.data(|d| d.get_temp::<((bool, u64), std::sync::Arc<[Color32]>)>(id))
         && was == key
@@ -982,7 +991,7 @@ fn cached_light_colors(app: &Moonglow, ui: &egui::Ui) -> std::sync::Arc<[Color32
 
 fn cached_replacetexture(app: &Moonglow, ui: &egui::Ui) -> std::sync::Arc<[mg_rules::Choice]> {
     let key = (app.game.is_some(), app.load_order);
-    let id = egui::Id::new("tile-replacetexture-cache");
+    let id = egui::Id::unique("tile-replacetexture-cache");
     if let Some((was, cached)) =
         ui.data(|d| d.get_temp::<((bool, u64), std::sync::Arc<[mg_rules::Choice]>)>(id))
         && was == key
@@ -1031,7 +1040,7 @@ fn swatch(ui: &mut egui::Ui, color: Color32, enabled: bool, selected: bool) -> e
 
 /// A swatch's name, for the screen reader (and the tests).
 fn named(r: &egui::Response, name: &str, enabled: bool) {
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
 }
 
 /// The model of Tile Properties' first tile as it was last read, and its
@@ -1248,7 +1257,7 @@ pub(crate) fn panel(app: &mut Moonglow, ui: &mut egui::Ui, editor: Option<&crate
                     size_slider(app, ui, side);
                 });
                 let room = ui.available_width() - 30.0;
-                let id = egui::Id::new(("tile-all-search", props.area));
+                let id = egui::Id::unique(("tile-all-search", props.area));
                 crate::widgets::SearchField::new(id, &mut props.find)
                     .hint(ALL_TILES_SEARCH)
                     .clear_tip("Show every tile")
@@ -1287,7 +1296,7 @@ pub(crate) fn panel(app: &mut Moonglow, ui: &mut egui::Ui, editor: Option<&crate
                 });
                 // (The kit's small cells, as many across as the panel is
                 // wide, 6 apart.)
-                let id = egui::Id::new(("tile-variants", props.area));
+                let id = egui::Id::unique(("tile-variants", props.area));
                 if let Some(p) = variant_pictures(app, ui, id, variants, props.variant, side) {
                     picked = Some(p);
                 }
@@ -1479,7 +1488,7 @@ fn replacement_row(app: &Moonglow, ui: &mut egui::Ui, props: &mut TileProps) {
         let row = mg_area::replacement_row(Some(i64::from(props.replace)), rows.len());
         let r = ui.add_enabled_ui(enabled, |ui| {
             let mut list = crate::widgets::row_choice(
-                egui::Id::new("tile_replace"),
+                egui::Id::unique("tile_replace"),
                 &rows,
                 row.map(|r| r as i64),
             )
@@ -1534,7 +1543,7 @@ fn cached_all_tiles(
     let tileset =
         app.area_views.get(&props.area).and_then(|v| v.terrain.as_ref().map(|t| t.tileset));
     let key = (tileset, app.load_order, props.find.clone(), props.turn, props.every.len());
-    let id = egui::Id::new("tile-all-tiles-cache");
+    let id = egui::Id::unique("tile-all-tiles-cache");
     if let Some((was, cached)) = ui.data(|d| {
         d.get_temp::<(
             (Option<ResRef>, u64, String, u8, usize),
@@ -1577,7 +1586,7 @@ fn all_tiles_pictures(
         .auto_shrink([false, false])
         .max_height(shown)
         .show(ui, |ui| {
-            let id = egui::Id::new(("tile-all-pictures", props.area));
+            let id = egui::Id::unique(("tile-all-pictures", props.area));
             variant_pictures(app, ui, id, list, props.variant, side)
         })
         .inner
@@ -1943,54 +1952,60 @@ pub(crate) fn refused_overlay(ui: &egui::Ui, view: &mut AreaView) {
 }
 
 /// The selected tiles and the box being dragged, over the view.
+/// The color of the selected tiles' outlines.
+const SELECTED_TILE: Color32 = Color32::from_rgb(70, 130, 255);
+
+/// The selected tiles' outlines (Select Tiles), in the area: on the ground
+/// the pointer picks (some tilesets build theirs above the tiles'
+/// heights), each laid along it once. Drawn into the area's picture
+/// ([`outline`]), where the camera's turning moves them; kept while the
+/// area and the tiles selected stay as they were. `None` with none
+/// selected, or Select Tiles off.
+pub(crate) fn selection_lines(view: &AreaView) -> Option<crate::area_view::TileLines> {
+    if !view.tile_mode || view.tile_selection.is_empty() {
+        return None;
+    }
+    let model = view.model.as_ref()?;
+    let key = crate::area_view::TileLinesKey {
+        generation: view.overlay_generation,
+        revision: view.revision,
+        tiles: view.tile_selection.clone(),
+    };
+    if let Some((was, lines)) = view.tile_lines_kept.borrow().as_ref()
+        && *was == key
+    {
+        return Some(lines.clone());
+    }
+    let mut lines = Vec::with_capacity(view.tile_selection.len() * 4);
+    for &(x, y) in &view.tile_selection {
+        let Some(t) = model.tiles.get((y * model.width + x) as usize) else { continue };
+        let outline = view.tile_outline_kept(x as f32, y as f32, t.position.z);
+        for k in 0..outline.len() {
+            lines.push([outline[k], outline[(k + 1) % outline.len()]]);
+        }
+    }
+    let lines = crate::area_view::TileLines(lines.into());
+    *view.tile_lines_kept.borrow_mut() = Some((key, lines.clone()));
+    view.tile_lines_made.set(view.tile_lines_made.get() + 1);
+    Some(lines)
+}
+
+/// The selected tiles' outlines as the picture draws them: `width` pixels
+/// wide, over everything.
+pub(crate) fn outline(lines: &crate::area_view::TileLines, width: f32) -> mg_render::Outline {
+    let c = SELECTED_TILE;
+    let color = [c.r(), c.g(), c.b(), c.a()].map(|v| f32::from(v) / 255.0);
+    mg_render::Outline { lines: lines.0.clone(), line: mg_render::BoxStroke { width, color } }
+}
+
 pub(crate) fn overlay(ui: &egui::Ui, view: &AreaView, clip: Option<&TileClip>) {
-    if !view.tile_mode {
+    if !view.tile_mode || view.model.is_none() {
         return;
     }
-    let Some(model) = view.model.as_ref() else { return };
     let painter = ui.painter_at(view.rect);
-    let blue = Color32::from_rgb(70, 130, 255);
-    // On the ground the pointer picks (some tilesets build theirs above the
-    // tiles' heights), smoothed, and past `BOXES_MESHED` lines as one mesh
-    // (`outlines`).
-    // (Kept while the camera, the view, the area and the tiles selected
-    // stay as they were.)
-    let at = crate::area_view::OverlayKey::of(view);
-    let kept = at.and_then(|at| {
-        let kept = view.tile_lines_kept.borrow();
-        let (was, shapes) = kept.as_ref()?;
-        let same =
-            (was.at, was.revision) == (at, view.revision) && was.tiles == view.tile_selection;
-        same.then(|| shapes.clone())
-    });
-    let shapes = kept.unwrap_or_else(|| {
-        let stroke = egui::Stroke::new(2.0, blue);
-        let mut lines = Vec::with_capacity(view.tile_selection.len() * 4);
-        for &(x, y) in &view.tile_selection {
-            let Some(t) = model.tiles.get((y * model.width + x) as usize) else { continue };
-            let Some(screen) = view.square_along_ground(x as f32, y as f32, t.position.z) else {
-                continue;
-            };
-            if crate::area_view::beside(&screen, view.rect) {
-                continue;
-            }
-            for k in 0..screen.len() {
-                lines.push(([screen[k], screen[(k + 1) % screen.len()]], stroke));
-            }
-        }
-        let shapes = crate::area_view::outlines(&lines);
-        if let Some(at) = at {
-            let key = crate::area_view::TileLinesKey {
-                at,
-                revision: view.revision,
-                tiles: view.tile_selection.clone(),
-            };
-            *view.tile_lines_kept.borrow_mut() = Some((key, shapes.clone()));
-        }
-        view.tile_lines_made.set(view.tile_lines_made.get() + 1);
-        shapes
-    });
-    painter.extend(shapes.iter().cloned());
+    let blue = SELECTED_TILE;
+    // (The tiles selected: their outlines drawn in the picture,
+    // `selection_lines`.)
     // The pasted block, under the pointer (over the view, not over a
     // window in front of it).
     if view.tile_pasting

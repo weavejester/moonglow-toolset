@@ -820,6 +820,7 @@ fn a_module_gets_palette_categories_of_its_own() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -120.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(30);
@@ -829,6 +830,7 @@ fn a_module_gets_palette_categories_of_its_own() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 400.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(30);
@@ -893,6 +895,7 @@ fn a_module_gets_palette_categories_of_its_own() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 200.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers,
     });
     h.run_steps(20);
@@ -1125,6 +1128,21 @@ fn add_to_palette_create_waypoint_and_set() {
     h.run_steps(3);
     assert!(h.state().ws.as_ref().unwrap().module.contains(&key), "Undo brings it back");
     assert_eq!(git(&mut h).list("Placeable List").unwrap()[0], chest, "and names it");
+    // Options › General › Open a new blueprint's Properties changes
+    // nothing here: its Properties open either way, as Aurora's do.
+    h.state_mut().settings.open_new_blueprints = true;
+    right_click(&mut h, Vec3::new(12.0, 30.0, 0.3));
+    open_submenu(&mut h, "Reuse");
+    h.get_by_label("Add to Palette").click();
+    h.run_steps(3);
+    let again = git(&mut h).list("Placeable List").unwrap()[0].resref("TemplateResRef").unwrap();
+    let again = ResKey::new(again, ResType::UTP);
+    assert_ne!(again, key, "a second blueprint");
+    let open = crate::new_blueprint_properties::opened(&h);
+    assert_eq!(open, [again], "its editor opens too, once");
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    h.state_mut().settings.open_new_blueprints = false;
 
     // Create Waypoint on the bandit, where the menu was opened.
     close_windows(&mut h);
@@ -2025,7 +2043,9 @@ fn the_palette_shown_last_is_remembered() {
             let r = n.rect();
             r.top() > at.bottom() && r.top() < at.bottom() + 40.0 && r.left() > at.left()
         };
-        h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::Button))
+        // (Its rows: a category's folds, a disclosure triangle in egui 0.37.)
+        use egui::accesskit::Role;
+        h.query_all_by(|n| matches!(n.role(), Role::Button | Role::DisclosureTriangle))
             .any(|n| under(&n))
     };
     assert!(!open_now(&h), "{header} closed at first");
@@ -2369,8 +2389,15 @@ fn a_gallery_s_pictures_are_made_anew_when_the_shaders_switch() {
 /// large textures took a frame of 7 to 9 ms so).
 #[test]
 fn a_gallery_s_pictures_are_read_apart_and_look_the_same() {
+    for shaders in [false, true] {
+        with_game_shaders(shaders, a_gallery_s_pictures_are_read_apart_and_look_the_same_in);
+    }
+}
+
+fn a_gallery_s_pictures_are_read_apart_and_look_the_same_in() {
     let gallery = |apart: bool| {
         let (mut h, _area) = area_harness(if apart { "gallery-apart" } else { "gallery-here" })?;
+        game_shaders_ready(&mut h);
         {
             let app = h.state_mut();
             app.background_jobs = apart;
@@ -2927,11 +2954,13 @@ fn palette_labels(
     h: &Harness<'_, Moonglow>,
     search: egui::Rect,
 ) -> std::collections::BTreeSet<String> {
+    // (On the screen: the categories far out of sight are not built.)
+    let bottom = h.ctx.content_rect().bottom();
     h.query_all_by_label_contains("")
         .filter(|n| n.accesskit_node().bounding_box().is_some())
         .filter(|n| {
             let r = n.rect();
-            r.top() > search.bottom() && r.left() >= search.left() - 30.0
+            r.top() > search.bottom() && r.left() >= search.left() - 30.0 && r.top() < bottom
         })
         .filter_map(|n| n.accesskit_node().label())
         .collect()
@@ -2963,7 +2992,7 @@ fn a_search_cleared_leaves_the_categories_as_they_were() {
     h.get_by_label(&header).click();
     settle(&mut h);
     let before = palette_labels(&h, hint);
-    assert!(before.len() > first.len(), "{header} opened: {before:?}");
+    assert!(before.iter().any(|l| !first.contains(l)), "{header} opened: {before:?}");
     h.state_mut().palette.filter = "chest".into();
     settle(&mut h);
     let found = palette_labels(&h, hint);
@@ -2980,6 +3009,93 @@ fn a_search_cleared_leaves_the_categories_as_they_were() {
     h.state_mut().palette.filter.clear();
     settle(&mut h);
     assert_eq!(palette_labels(&h, hint), listed, "in the List too");
+}
+
+/// A search that finds blueprints in every category, scrolled through in
+/// the List and the Gallery: the categories out of sight take the room
+/// they took when last drawn (not built), so every category in sight moves
+/// by the wheel's distance, none jumping as one comes into sight, and the
+/// last is reached.
+#[test]
+fn a_search_s_categories_out_of_sight_keep_their_room() {
+    let Some((mut h, _area)) = area_harness("palette-search-rooms") else { return };
+    for gallery in [false, true] {
+        {
+            let p = &mut h.state_mut().palette;
+            p.kind = mg_module::palette::BlueprintKind::Placeable;
+            (p.tiles, p.custom) = (false, false);
+            p.filter.clear();
+        }
+        h.state_mut().settings.palette_gallery = gallery;
+        settle(&mut h);
+        let hint = search_rect(&h, "Search name, tag, resref");
+        h.state_mut().palette.filter = "e".into();
+        settle(&mut h);
+        let bottom = h.ctx.content_rect().bottom();
+        let headers = |h: &Harness<'_, Moonglow>| -> Vec<(String, f32)> {
+            let mut v: Vec<(String, f32)> = h
+                .query_all_by_label_contains(" (")
+                .filter(|n| n.accesskit_node().bounding_box().is_some())
+                .filter(|n| {
+                    n.accesskit_node().role() == egui::accesskit::Role::Button
+                        || n.accesskit_node().label().is_some_and(|l| l.ends_with(')'))
+                })
+                .filter_map(|n| {
+                    let (label, r) = (n.accesskit_node().label()?, n.rect());
+                    let shown = r.top() > hint.bottom() && r.bottom() < bottom - 4.0;
+                    (shown && r.left() >= hint.left() - 30.0 && label.ends_with(')'))
+                        .then_some((label, r.top()))
+                })
+                .collect();
+            v.sort_by(|a, b| a.1.total_cmp(&b.1));
+            v
+        };
+        let at = egui::pos2(hint.center().x, hint.bottom() + 120.0);
+        // (A step of the wheel: the Gallery's categories are many pictures
+        // tall.)
+        let step = if gallery { 300.0 } else { 200.0 };
+        let (mut was, mut seen) = (headers(&h), std::collections::BTreeSet::new());
+        assert!(!was.is_empty(), "categories found");
+        let (mut moved, mut wheel, mut ended) = (0, None, false);
+        for _ in 0..200 {
+            h.hover_at(at);
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -step),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            settle(&mut h);
+            let now = headers(&h);
+            // (Each in sight before and after moved by as much, the wheel's
+            // step, or less at the end: all by the same.)
+            let steps: Vec<f32> = (now.iter())
+                .filter_map(|(l, y)| was.iter().find(|(m, _)| m == l).map(|(_, w)| w - y))
+                .collect();
+            if let Some(&first) = steps.first() {
+                assert!(
+                    steps.iter().all(|s| (s - first).abs() < 0.5),
+                    "gallery {gallery}: {steps:?} {was:?} {now:?}"
+                );
+                // (As far as the wheel's first move, every one, until the
+                // end, where it moves less once and then not at all.)
+                let wheel = *wheel.get_or_insert(first);
+                match ended {
+                    false if first < wheel - 0.5 => ended = true,
+                    false => assert!((first - wheel).abs() < 0.5, "moved {first} of {wheel}"),
+                    true => assert!(first.abs() < 0.5, "moved {first} past the end"),
+                }
+                moved += (first > 0.5) as usize;
+            }
+            seen.extend(now.iter().map(|(l, _)| l.clone()));
+            was = now;
+        }
+        // (In the Gallery a category's pictures may fill the view: fewer
+        // steps have two headers to compare.)
+        assert!(moved > 1, "gallery {gallery}: scrolled {moved} times");
+        assert!(seen.len() > 4, "gallery {gallery}: categories seen {seen:?}");
+    }
 }
 
 /// The tiles palette's search opens the headings with a match, in the
@@ -3188,4 +3304,60 @@ fn the_palette_groups_blueprints_by_the_project_s_groupings() {
     settle(&mut h);
     assert_eq!(h.query_all_by_label("Edit").count(), menus + 1, "its menu has Edit");
     h.query_all_by_label("Edit Copy…").next().expect("and Edit Copy");
+}
+
+/// Raise/Lower is offered where the tileset's palette lists it, whatever
+/// its SET says, as Aurora offers it: dag01's palette lists it though the
+/// SET says `HasHeightTransition=0`, tdm01's doesn't, and a builder's
+/// palette for tdm01 that lists it (El Grillo's report: his tdm01 and
+/// trf01 have raised tiles and the flag at 0) has it offered and chosen.
+/// (Aurora under Wine, 2026-11-28: dag01's Terrain is Black, Eraser,
+/// Floor, Raise/Lower; tdm01's has no Raise/Lower.) `MG_SHOT` keeps a
+/// picture of each.
+#[test]
+fn raise_lower_is_offered_where_the_tileset_s_palette_lists_it() {
+    let Some(root) = mg_testkit::nwn_root() else { return };
+    let game = mg_rules::GameData::open(&mg_resman::GameInstall::new(&root, None, "en")).unwrap();
+    // The builder's palette: the game's tdm01 palette with Raise/Lower put
+    // into its Terrain, in a user folder's override.
+    let dir = mg_testkit::scratch_dir("ui-raise-lower-palette");
+    let over = dir.join("user/override");
+    std::fs::create_dir_all(&over).unwrap();
+    let data = game.resman.get_named("tdm01palstd", mg_core::ResType::ITP).unwrap();
+    let mut itp = mg_gff::Gff::read(&data).unwrap();
+    for branch in itp.root.list_mut("MAIN").unwrap() {
+        if branch.integer("ID") == Some(2) {
+            let mut leaf = mg_gff::Struct::new(0);
+            leaf.set("STRREF", mg_gff::Value::Dword(63292));
+            leaf.set("RESREF", mg_gff::Value::ResRef(b"raiselower".to_vec()));
+            branch.list_mut("LIST").unwrap().push(leaf);
+        }
+    }
+    std::fs::write(over.join("tdm01palstd.itp"), itp.to_bytes().unwrap()).unwrap();
+    let shots = shot_dir("ui-raise-lower-shots");
+    let cases =
+        [("dag01", None, true), ("tdm01", None, false), ("tdm01", Some(dir.join("user")), true)];
+    for (i, (tileset, user, offered)) in cases.into_iter().enumerate() {
+        let name = format!("raise-lower-{tileset}-{i}");
+        let Some((mut h, _)) = area_ui_harness_with(&name, tileset, None, 4, user, &|_, _, _| {})
+        else {
+            return;
+        };
+        h.state_mut().palette.tiles = true;
+        h.state_mut().palette.filter.clear();
+        h.state_mut().settings.palette_gallery = false;
+        show_palette(h.state_mut());
+        settle(&mut h);
+        if let Some(dir) = &shots {
+            h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        let shown = palette_labels(&h, search_rect(&h, "Search name, model"));
+        assert_eq!(shown.contains("Raise/Lower"), offered, "{tileset} ({i}): {shown:?}");
+        if offered {
+            palette_row(&h, "Raise/Lower").click();
+            settle(&mut h);
+            let brush = h.state().palette.tile_brush.as_ref().map(|b| b.label.clone());
+            assert_eq!(brush.as_deref(), Some("Raise/Lower"), "{tileset} ({i})");
+        }
+    }
 }

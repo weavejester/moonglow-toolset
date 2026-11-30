@@ -3,7 +3,7 @@ type: Manual Page
 title: Options
 description: The Options tab page by page (folders and the NWSync upload command, area, general with Open editors (as tabs or as floating windows), the graphics backend, script editor with its tips over names, conversation editor, sounds, verify, language, keyboard, updates with installing them automatically and pre-releases) and where the settings are kept.
 tags: [manual, options]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-26T01:48:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-30T00:50:19Z }
 ---
 
 # Options
@@ -11,7 +11,7 @@ generated: { by: claude-code/claude-opus-5-5, at: 2026-11-26T01:48:00Z }
 **Tools › Options** opens Options, with Aurora's pages (and Moonglow's
 own Updates). It opens as a tab, or as a window of its own with **As
 Floating Windows** (General, Editors), and docks and tabs as the other
-editors do. Its ten pages are listed at the left, each with its icon;
+editors do. Its eleven pages are listed at the left, each with its icon;
 **OK** and **Cancel** sit at the right end of its header. Where a page
 groups its options under headings (Sounds, Verify, Keyboard and Updates
 have none), this chapter does too: Aurora's own first in each, in its
@@ -158,6 +158,10 @@ again from its file.
   and stencil buffer of the view's size (about 160 MB at 3440×1440 with
   four samples a pixel). Skins (a robe's or a dragon's wings' skinned
   meshes) cast none with High, as the wiki says of the game, where Fast casts them.
+  A light's shadows with High are cast by every creature in its reach
+  but only by the six placeables and doors nearest it, which keeps
+  three lamps among a hundred of them each to about 1 ms (the game
+  casts all).
   A model's High shadow is made beside the frames the first time it
   casts, so an area opens without waiting for its shadows: they show a
   few frames later (about 30 ms for the largest stock area).
@@ -191,14 +195,21 @@ again from its file.
   integrated GPU of a Ryzen 9 9950X, Tyrants of the Moonsea's largest
   area turning took 80 ms a picture at Full, 45 at 75% and 20 at 50%,
   and the view's targets a quarter of the memory at 50%.
-- **Anti-aliasing**: for a slow GPU, or one with little memory.
-  **4×** (the default) smooths the edges of the 3D views (the area
-  views, the model viewer and the previews) with four samples a pixel;
-  **2×** with two, and **Off** not at all. Only what the GPU can draw is
-  offered (OpenGL draws Off only). On Tyrants of the Moonsea's area092
+- **Anti-aliasing**: how smooth the edges of the 3D views (the area
+  views, the model viewer and the previews) are. **4×** (the default)
+  smooths them with four samples a pixel; **8×** and **16×** with eight
+  and sixteen, smoother still at more of the GPU's time and memory;
+  **2×** with two, and **Off** not at all, for a slow GPU or one with
+  little memory. Only what the GPU can draw is offered (OpenGL draws Off
+  only; some GPUs stop at 8×, AMD's Radeon RX 9070 XT on Linux among them). A setting the GPU can't draw, saved on
+  another machine, draws the most it can under it: 16× on a GPU that
+  takes up to 8 draws 8×. On Tyrants of the Moonsea's area092
   at 3440×1400, Off took 192 MB less a view than 4× and a tenth less
   time a picture on the integrated GPU of a Ryzen 9 9950X (27 ms
-  against 30); 2× sits between them.
+  against 30); 2× sits between them. On a Radeon RX 9070 XT, with the
+  water test area at 3440×1400, 8× held 110 MB more than 4× (397 MB
+  allocated against 287, Off 178) and took about a millisecond more of
+  the GPU a frame (5.4 ms against 4.3 seen close).
 - **Keep animating behind other windows** (off by default): the area
   views and the model viewer go on playing their animations while
   another program's window has the focus, for watching an area on one
@@ -258,6 +269,15 @@ header opens the same list. Moonglow's own (see
   Tabs and windows). A model's view and Tile Properties open in a window
   of their own in both. With the keyboard on the switch, Left and Right (or Home
   and End) choose; Tab goes on past it.
+
+**Open a new blueprint's Properties**: off by default (its tip: "Check the wizards' Launch Properties box to begin with.").
+On, every wizard's **Launch Properties Dialog** box (the Creature Wizard's
+**Launch Creature Properties**) starts checked, so the blueprint you
+finish opens in its Properties; uncheck the box and it does not, that
+time. Off, the boxes start unchecked, but the Sound Wizard's and that of a
+wizard the Appearance Gallery's double click opens (checked either way). Edit Copy
+and Add to Palette open the new blueprint on or off; an import and a
+plugin's command open none. See [Blueprints](05-blueprints.md#wizards).
 
 Under **Floating windows**, the three settings of editors' windows (a
 window is one in As Tabs too, for a kind you moved to a window):
@@ -692,6 +712,35 @@ models of a module with many haks makes Verify much quicker. The log's summary l
 after a Verify names what it left out, not checked, so a module isn't
 taken to be clean for what wasn't looked at. `mg verify --skip` does
 the same from a terminal.
+
+## Test Module
+
+What **Build › Test Module** and **Test From Here** start
+([Build, verify and test](09-build-and-test.md#a-command-of-your-own)):
+
+- **The game, on the module** (the default): the game on the module with
+  your first character, as Aurora's F9 does; a project that uses NWNX is
+  served by a [local server with NWNX](09-build-and-test.md#test-module-with-nwnx)
+  that the game joins.
+- **A command of my own**: the **Command** you type, run by the system's
+  shell in the module's folder once the module is saved, with
+  `{module_path}` and `{module_name}` filled in, its output in the log.
+  **Then start the game, joining the server** waits up to two minutes for
+  a server to answer at **Server address** (`127.0.0.1:5121` when empty)
+  and starts the game connected to it, with the **Player password** if
+  the server has one.
+
+With the game, **Quick Start** is for a project that uses NWNX, whose
+module a local server tests
+([Test Module with NWNX](09-build-and-test.md#test-module-with-nwnx)):
+**Join with a chosen character** has the game join with the open
+project's **Character**, the one chosen for it last, one of your local
+vault's (by name) or **Choose a File…**. It is alone on the character
+list, and you confirm it once there: no argument of the game's skips
+that.
+
+**Minimize Toolset on test module** stays on General's Testing, where
+Aurora has it.
 
 ## Language
 

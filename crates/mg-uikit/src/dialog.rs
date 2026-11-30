@@ -272,13 +272,11 @@ impl StepList {
         painter.galley(at, heading, t.text_3);
         let named = ui.interact(
             Rect::from_min_size(pos2(rect.left(), y), vec2(STEP_LIST_WIDTH, STEP_HEADING_LINE)),
-            ui.id().with(("mg-step-heading", &self.heading)),
+            ui.scope_id().with(("mg-step-heading", &self.heading)),
             egui::Sense::hover(),
         );
         let heading_words = self.heading.clone();
-        named.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &heading_words)
-        });
+        named.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &heading_words));
         y += STEP_HEADING_LINE + STEP_HEADING_UNDER;
         let mut rows = Vec::with_capacity(self.steps.len());
         for (i, (name, state)) in self.steps.iter().enumerate() {
@@ -309,16 +307,11 @@ impl StepList {
                 egui::text::TextWrapping::truncate_at_width((row.right() - 6.0 - left).max(0.0));
             let galley = painter.layout_job(job);
             painter.galley(pos2(left, row.center().y - galley.size().y / 2.0), galley, words);
-            let r = ui.interact(row, ui.id().with(("mg-step", i)), egui::Sense::hover());
+            let r = ui.interact(row, ui.scope_id().with(("mg-step", i)), egui::Sense::hover());
             let (enabled, current) = (*state != StepState::Off, *state == StepState::Current);
             let named = format!("Step {}: {name}", i + 1);
             r.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::SelectableLabel,
-                    enabled,
-                    current,
-                    &named,
-                )
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, current, &named)
             });
             rows.push(row);
             y += metrics::ROW_HEIGHT;
@@ -357,8 +350,8 @@ pub fn page_bar(ui: &mut Ui, icon: Option<Icon>, title: &str) -> Response {
     );
     let galley = painter.layout_job(job);
     painter.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, t.text);
-    let r = ui.interact(rect, ui.id().with(("mg-page-bar", title)), egui::Sense::hover());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, title));
+    let r = ui.interact(rect, ui.scope_id().with(("mg-page-bar", title)), egui::Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
     r
 }
 
@@ -399,6 +392,8 @@ type AddLeft<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 #[must_use = "show it with Footer::show"]
 pub struct Footer<'a> {
     note: Option<String>,
+    /// The note in `error` ([`Footer::error_note`]).
+    note_error: bool,
     left: Option<(f32, AddLeft<'a>)>,
     buttons: Vec<KitButton>,
 }
@@ -432,13 +427,21 @@ pub struct FooterShown {
 impl<'a> Footer<'a> {
     /// A footer with nothing in it yet.
     pub fn new() -> Self {
-        Footer { note: None, left: None, buttons: Vec::new() }
+        Footer { note: None, note_error: false, left: None, buttons: Vec::new() }
     }
 
     /// With `note` at its left in `text-2`: a count ("555 portraits"), a
     /// state.
     pub fn note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    /// With `note` at its left in `error`: what a search found none of
+    /// ("No results found").
+    pub fn error_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self.note_error = true;
         self
     }
 
@@ -492,7 +495,8 @@ impl<'a> Footer<'a> {
         if let Some(words) = self.note {
             let wide = (end - left - control).max(0.0);
             let body = FontId::proportional(metrics::BODY_SIZE);
-            let mut job = egui::text::LayoutJob::simple_singleline(words.clone(), body, t.text_2);
+            let color = if self.note_error { t.error } else { t.text_2 };
+            let mut job = egui::text::LayoutJob::simple_singleline(words.clone(), body, color);
             job.wrap = egui::text::TextWrapping::truncate_at_width(wide);
             let galley = ui.painter().layout_job(job);
             let size = galley.size();
@@ -534,16 +538,19 @@ mod tests {
     fn an_empty_state_stands_in_the_middle_of_its_room() {
         let places = |width: f32| {
             let mut out: Vec<(Rect, Vec<Rect>)> = Vec::new();
-            let mut h = Harness::builder().with_size(vec2(width, 600.0)).build_ui(|ui| {
-                crate::apply(ui.ctx(), crate::Theme::Dark);
-                let room = ui.available_rect_before_wrap();
-                let shown = EmptyState::new(Icon::Area, "No area open")
-                    .why("Double-click an area in the Module panel to open it.")
-                    .button(KitButton::new(None, "Area Wizard…"))
-                    .button(KitButton::new(None, "Go to Start"))
-                    .show(ui);
-                out.push((room, shown.iter().map(|r| r.rect).collect()));
-            });
+            let mut h = Harness::builder()
+                .with_context_setup(crate::FieldLabels::install)
+                .with_size(vec2(width, 600.0))
+                .build_ui(|ui| {
+                    crate::apply(ui.ctx(), crate::Theme::Dark);
+                    let room = ui.available_rect_before_wrap();
+                    let shown = EmptyState::new(Icon::Area, "No area open")
+                        .why("Double-click an area in the Module panel to open it.")
+                        .button(KitButton::new(None, "Area Wizard…"))
+                        .button(KitButton::new(None, "Go to Start"))
+                        .show(ui);
+                    out.push((room, shown.iter().map(|r| r.rect).collect()));
+                });
             h.run_steps(3);
             let _ = h.get_by_label("No area open");
             let _ = h.get_by_label("Double-click an area in the Module panel to open it.");
@@ -571,18 +578,21 @@ mod tests {
     /// the buttons' rects, the note's.
     fn footer_at(width: f32, note: &str, words: &[&str]) -> (Rect, Vec<Rect>, Option<Rect>) {
         let mut out = Vec::new();
-        let mut h = Harness::builder().with_size(vec2(width, 200.0)).build_ui(|ui| {
-            crate::apply(ui.ctx(), crate::Theme::Dark);
-            ui.add_space(20.0);
-            let mut footer = Footer::new().note(note);
-            for (i, w) in words.iter().enumerate() {
-                let look =
-                    if i == 0 { crate::ButtonLook::Primary } else { crate::ButtonLook::Raised };
-                footer = footer.button(KitButton::new(None, *w).look(look));
-            }
-            let shown = footer.show(ui);
-            out.push((shown.rect, shown.buttons.iter().map(|r| r.rect).collect(), shown.note));
-        });
+        let mut h = Harness::builder()
+            .with_context_setup(crate::FieldLabels::install)
+            .with_size(vec2(width, 200.0))
+            .build_ui(|ui| {
+                crate::apply(ui.ctx(), crate::Theme::Dark);
+                ui.add_space(20.0);
+                let mut footer = Footer::new().note(note);
+                for (i, w) in words.iter().enumerate() {
+                    let look =
+                        if i == 0 { crate::ButtonLook::Primary } else { crate::ButtonLook::Raised };
+                    footer = footer.button(KitButton::new(None, *w).look(look));
+                }
+                let shown = footer.show(ui);
+                out.push((shown.rect, shown.buttons.iter().map(|r| r.rect).collect(), shown.note));
+            });
         h.run_steps(3);
         for w in words {
             let _ = h.get_by_label(w);
@@ -657,14 +667,17 @@ mod tests {
         let mut seen = Vec::new();
         for states in states {
             let out = std::cell::RefCell::new(None);
-            let mut h = Harness::builder().with_size(vec2(600.0, 400.0)).build_ui(|ui| {
-                crate::apply(ui.ctx(), crate::Theme::Dark);
-                let mut list = StepList::new("Step 1 of 4");
-                for (name, state) in ["One", "Two", "Three", "Four"].iter().zip(states) {
-                    list = list.step(*name, state);
-                }
-                *out.borrow_mut() = Some(list.show(ui));
-            });
+            let mut h = Harness::builder()
+                .with_context_setup(crate::FieldLabels::install)
+                .with_size(vec2(600.0, 400.0))
+                .build_ui(|ui| {
+                    crate::apply(ui.ctx(), crate::Theme::Dark);
+                    let mut list = StepList::new("Step 1 of 4");
+                    for (name, state) in ["One", "Two", "Three", "Four"].iter().zip(states) {
+                        list = list.step(*name, state);
+                    }
+                    *out.borrow_mut() = Some(list.show(ui));
+                });
             h.run_steps(2);
             let shown = out.borrow_mut().take().unwrap();
             assert_eq!(shown.rect.width(), STEP_LIST_WIDTH, "{shown:?}");
@@ -703,12 +716,15 @@ mod tests {
     #[test]
     fn a_page_bar_is_26_high_across_its_room() {
         let mut out = None;
-        let mut h = Harness::builder().with_size(vec2(500.0, 200.0)).build_ui(|ui| {
-            crate::apply(ui.ctx(), crate::Theme::Dark);
-            let room = ui.available_rect_before_wrap();
-            let r = page_bar(ui, Some(Icon::Wizard), "Class and Level");
-            out = Some((room, r.rect, ui.cursor().top()));
-        });
+        let mut h = Harness::builder()
+            .with_context_setup(crate::FieldLabels::install)
+            .with_size(vec2(500.0, 200.0))
+            .build_ui(|ui| {
+                crate::apply(ui.ctx(), crate::Theme::Dark);
+                let room = ui.available_rect_before_wrap();
+                let r = page_bar(ui, Some(Icon::Wizard), "Class and Level");
+                out = Some((room, r.rect, ui.cursor().top()));
+            });
         h.run_steps(2);
         let _ = h.get_by_label("Class and Level");
         let spacing = h.ctx.global_style().spacing.item_spacing.y;

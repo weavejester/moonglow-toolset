@@ -3,7 +3,7 @@ type: Reference
 title: 'Moonglow Toolset: Architecture and Record of the Phases'
 description: What Moonglow Toolset reproduces of Aurora, the landscape, its principles, crate architecture and key designs, a record of the phases it was built in with the tests that hold each, the testing strategy and licensing. The plan it began as, kept as the description of what was built.
 tags: [architecture, testing, parity, phases, plan]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-19T14:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-30T02:38:30Z }
 ---
 
 # Moonglow Toolset: Architecture and Record of the Phases
@@ -140,6 +140,7 @@ in this list (test code may also use `mg-testkit` and `mg-testkit-gpu`). All of 
 | `mg-ssf` | soundsets |
 | `mg-audio` | what a sound file holds, told from its bytes or its first bytes, and where the game plays it (`role`: the names music, ambient sounds and other sounds are looked for under and the forms played there, for the window's log and Verify); decoded for playback (the default feature `decode`, Symphonia, which mg-module leaves off): MP3 (its first frame found behind `BMU V1.0`, ID3v2 tags or junk, bare or inside a WAVE), IMA ADPCM and PCM WAVE; what is refused is named |
 | `mg-resman` | layered resolution in the engine's order, DDS/TGA rule, install detection |
+| `mg-nwsync` | NWSync content read: manifests (`NSYM`) and origins files, the game's NWSync storage (its SQLite files, read only, bundled SQLite), Moonglow's own cache, a manifest as a resman layer at `priority::NWSYNC`, the download of what is missing (the requests, ureq, are the feature `http`), haks written from a manifest for what can't read NWSync (`haks`), and the cache pruned (`prune`) |
 | `mg-image` | TGA, DDS (standard and BioWare, BC1–BC5), PLT and palettes, TXI, MTR (KTX: not yet) |
 | `mg-shader` | the game's own shaders (`.shd`): a program assembled as the engine does it (preamble, `#include` splicing through the load order), compiled by glslang (built in), its combined samplers split and locations given on the SPIR-V, read into a validated naga module with its uniforms, textures and varyings by name, a program's uniforms checked against the std430 layout OpenGL reads (`layout`, `split_uniforms`); errors at their file and line ([the shaders proposal](shaders-proposal.md), M0) |
 | `mg-mdl` | MDL binary and ASCII, read and written; the model compiler, the linter and the outline; WOK/PWK/DWK walkmeshes |
@@ -154,7 +155,7 @@ in this list (test code may also use `mg-testkit` and `mg-testkit-gpu`). All of 
 | `mg-serve` | the game's headless server run on a module: private unless asked, a user directory of the caller's, its log followed, its console on a pipe (`mg serve`, `mg test`, the engine tests) |
 | `mg-render` | renderer: scene, materials and maps, EE lighting (matched to the client), offscreen mode, animation, skinning, animated and dangly meshes, particles, the game's camera (`Camera::game`), presenting to a window (`present`: `Presenter`, `Screen`), the game's programs and the renderer's own drawn on wgpu's OpenGL back end as on the others |
 | `mg-preview` | blueprint previews: part-based and single-model creatures with equipment, wings and tails, PLT colors (a creature drawn from its looks as values, `DressedLook`, into which a blueprint is read: a game client's way in); items; placeables; doors (the renderer's half, `compose`, is the default feature `render`: without it, no mg-render); what a module uses of its haks, the walk from its resources (`usage`, the feature `usage`: it reads modules, with mg-module and mg-ssf; `mg` and the window turn it on, the viewer leaves it off) |
-| `mg-area` | areas as the area editor shows them: tiles with their lights and animation loops, placed objects with their previews and outlines, sun, moon and fog, read from an area's files or built from values (`values`); the renderer's scene of an area, its objects added, moved and taken out without building it again; picking, arranging and the walkmesh; the editing half (undoable edits, painting, reshaping, Change Tileset: mg-edit and mg-module) is the default feature `edit`, which a game client (Moonglow Client) leaves off |
+| `mg-area` | areas as the area editor shows them: tiles with their lights and animation loops, placed objects with their previews and outlines, sun, moon and fog, read from an area's files or built from values (`values`); the renderer's scene of an area, its objects added, moved and taken out and its tiles set anew (a server's `SetTile`: `AreaModel::set_tiles`, `AreaScene::update_tiles`, `Ground::update_tiles`) without building it again; picking, arranging and the walkmesh; the editing half (undoable edits, painting, reshaping, Change Tileset: mg-edit and mg-module) is the default feature `edit`, which a game client (Moonglow Client) leaves off |
 | `mg-update` | the app updating itself: the releases GitHub lists, the package each install takes, its checks against the release's `SHA256SUMS` signed with minisign, the download beside what it replaces, and the install's steps; the requests themselves (ureq) are the feature `http`, the GUI's alone ([the design](update-install-proposal.md)) |
 | `mg-uikit` | the suite's look, on egui alone so that Moonglow Viewer takes it too: the color tokens of the dark and light themes, metrics, the theme applied to egui's style, fonts, the drawn icon set and the generic form helpers ([the UI redesign](ui-redesign-proposal.md)) |
 | `mg-ui` | egui widgets and editors |
@@ -344,6 +345,8 @@ list holds what each left undone.
 | Remappable keys | Tools › Options › Keyboard: every command of the menus, kept by command id | `crates/mg-ui/src/keys.rs`, `crates/mg-ui/src/commands.rs` |
 | Automation | `--json` on every `mg` command, `mg find`, `mg info`, `mg set`, `mg apply`; plugins (`mg-plugin`, experimental) | `apps/mg/tests/json.rs`, `crates/mg-plugin/tests/` |
 | NWSync publishing | Build › Publish to NWSync…, `mg nwsync` | `nwsync.rs` |
+| NWSync content read (a module's haks from its server, without the hak files) | `[nwsync] source`, Build › NWSync Content…, `mg nwsync-status`, `mg nwsync-pull` | `crates/mg-nwsync/tests/nwsync.rs`, `a_module_s_nwsync_content_over_its_haks`, `apps/mg/tests/nwsync_read.rs` |
+| Haks written from NWSync content (tests, a server's folder) and the cache pruned | Test Module, `mg serve`, `mg test`, `mg nwsync-haks`, Clean Up Cache…, `mg nwsync-cache-prune` | `crates/mg-nwsync/src/haks.rs`, `crates/mg-nwsync/tests/nwsync.rs`, `haks_from_nwsync_are_written_for_the_server`, `a_module_s_haks_are_written_from_its_nwsync_content`, `nwsync_haks_for_test_module_and_the_cache_cleaned_up`, `a_content_user_directory` |
 | Tileset authoring | Tools › Tilesets, `mg tileset-palette` | `tileset_authoring.rs` |
 
 Built since, outside this list (see the manual's
@@ -433,7 +436,9 @@ whole game get some slack on a sample. Sweeps that take a second or two
 are not sampled. Where several tests need the same costly thing they share
 it: one decompile of each model feeds three tests, one compile of each
 script two, and the engine tests that compare a changed module with the
-original run the original once (`common::original_world`). The corpus
+original run the original once (`common::original_world`). The few tests of a
+builder's own project read it only where `MG_TDOD` names its folder
+(`mg_testkit::builder_project`), and say they skip elsewhere. The corpus
 tests are six binaries (`tests/groups/`), so that tests of different
 files run side by side; at most eight servers run at once
 (`mg_testkit::engine`), and GPU tests four at a time (`mg_testkit::gpu`;

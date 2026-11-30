@@ -295,6 +295,19 @@ pub struct PaletteView {
     palette_total: Option<(Arc<Palette>, usize)>,
     open_synced: Vec<String>,
     open_set: std::collections::HashSet<String>,
+    /// Find in Palette's blueprint, while its row is still to be brought
+    /// into view ([`find_in_palette`]).
+    finding: Option<Finding>,
+}
+
+/// Find in Palette's request: the blueprint, in which palette (Custom or
+/// Standard), and the frames it has waited for its row to show (its
+/// categories open over a few frames, the list scrolling as they do).
+#[derive(Debug, Clone, Copy)]
+struct Finding {
+    key: ResKey,
+    custom: bool,
+    frames: u32,
 }
 
 /// A branch of a palette's tree: a category (by its place among the
@@ -834,7 +847,7 @@ fn flat_step(rows: &[FlatRow], at: usize, key: egui::Key, page: f32) -> Step {
 /// there, as W, A, S and D go on doing all along). The palette moves by
 /// them with the pointer over it.
 pub(crate) fn has_arrows(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("palette-arrow-keys"))).unwrap_or(false)
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("palette-arrow-keys"))).unwrap_or(false)
 }
 
 /// Gives the arrow keys to the palette, or back to the area's view.
@@ -967,9 +980,9 @@ pub(crate) enum Keys {
 
 pub(crate) fn give_keys(ctx: &egui::Context, to: Keys) {
     ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new("palette-arrow-keys"), to != Keys::Area);
-        d.insert_temp(egui::Id::new("arrow-keys-of"), to);
-        d.remove_temp::<bool>(egui::Id::new(KEYS_HELD));
+        d.insert_temp(egui::Id::unique("palette-arrow-keys"), to != Keys::Area);
+        d.insert_temp(egui::Id::unique("arrow-keys-of"), to);
+        d.remove_temp::<bool>(egui::Id::unique(KEYS_HELD));
     });
 }
 
@@ -980,7 +993,7 @@ pub(crate) fn give_keys(ctx: &egui::Context, to: Keys) {
 /// another pane is given them.
 pub(crate) fn hold_keys(ctx: &egui::Context, to: Keys) {
     give_keys(ctx, to);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_HELD), true));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(KEYS_HELD), true));
 }
 
 const KEYS_HELD: &str = "arrow-keys-held";
@@ -988,14 +1001,14 @@ const KEYS_HELD: &str = "arrow-keys-held";
 /// Whether the keys are held by the pane a command gave them to
 /// ([`hold_keys`]).
 pub(crate) fn keys_held(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(KEYS_HELD))).unwrap_or(false)
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(KEYS_HELD))).unwrap_or(false)
 }
 
 /// Each frame's start: a press anywhere ends a command's hold on the keys
 /// (they stay where they are, to be taken by a click as any pane's are).
 pub(crate) fn let_go_of_held_keys(ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_pressed()) {
-        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(KEYS_HELD)));
+        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(KEYS_HELD)));
     }
 }
 
@@ -1026,7 +1039,7 @@ pub fn keys_are_the_logs(ctx: &egui::Context) -> bool {
 /// the window's tests (F6's order).
 #[doc(hidden)]
 pub fn arrow_keys_are(ctx: &egui::Context) -> String {
-    let of = ctx.data(|d| d.get_temp::<Keys>(egui::Id::new("arrow-keys-of")));
+    let of = ctx.data(|d| d.get_temp::<Keys>(egui::Id::unique("arrow-keys-of")));
     match of {
         Some(keys) if has_arrows(ctx) => format!("{keys:?}"),
         _ => format!("{:?}", Keys::Area),
@@ -1087,7 +1100,7 @@ pub(crate) fn list_hints(app: &Moonglow, ctx: &egui::Context) -> Vec<mg_uikit::s
 
 pub(crate) fn keys_are(ctx: &egui::Context, list: Keys) -> bool {
     has_arrows(ctx)
-        && ctx.data(|d| d.get_temp::<Keys>(egui::Id::new("arrow-keys-of"))) == Some(list)
+        && ctx.data(|d| d.get_temp::<Keys>(egui::Id::unique("arrow-keys-of"))) == Some(list)
 }
 
 /// Says that the letters and digits typed this frame are a list's (the
@@ -1095,7 +1108,7 @@ pub(crate) fn keys_are(ctx: &egui::Context, list: Keys) -> bool {
 /// [`letters_taken`].
 pub(crate) fn take_letters(ctx: &egui::Context) {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("letters-taken-in"), pass));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("letters-taken-in"), pass));
 }
 
 /// Whether the letters and digits are a list's: the conversation tree's
@@ -1105,7 +1118,7 @@ pub(crate) fn take_letters(ctx: &egui::Context) {
 /// letter typed to go to a line went to the camera too.
 pub(crate) fn letters_taken(ctx: &egui::Context) -> bool {
     keys_are(ctx, Keys::Dialog)
-        || ctx.data(|d| d.get_temp::<u64>(egui::Id::new("letters-taken-in")))
+        || ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("letters-taken-in")))
             == Some(ctx.cumulative_pass_nr())
 }
 
@@ -1246,6 +1259,7 @@ impl Default for PaletteView {
             palette_total: None,
             open_synced: Vec::new(),
             open_set: Default::default(),
+            finding: None,
         }
     }
 }
@@ -1297,6 +1311,106 @@ pub fn copy_resref_named(
 ) -> Option<ResRef> {
     let stem = naming.strip(from).trim_end_matches(|c: char| c.is_ascii_digit());
     naming.numbered(mg_module::palette_add::first_chars(stem, 13), 1, taken)
+}
+
+/// Find in Palette (a placed object's right-click menu, in the area's
+/// view, the module tree and the Outliner): the Palette shown, on the
+/// object's type, with the blueprint it was made from (`template`, its
+/// `TemplateResRef`) selected, its categories opened down to it and its
+/// row brought into view, in the Custom palette where that has it, else
+/// in the Standard one. The search is cleared where it would hide it. The
+/// blueprint is then in hand, as a click on its row puts it. Where no
+/// palette has it (or the object names none), the log says so and the
+/// palette is left as it was.
+pub(crate) fn find_in_palette(app: &mut Moonglow, kind: BlueprintKind, template: Option<ResRef>) {
+    let Some(resref) = template else {
+        let field = kind.resref_field();
+        app.log
+            .warn(format!("Find in Palette: the object names no blueprint (its {field} is empty)"));
+        return;
+    };
+    let has = |p: Option<Arc<Palette>>| p.is_some_and(|p| path_in(&p.nodes, resref).is_some());
+    let custom = if app.ws.is_some() && has(palette(app, kind, true)) {
+        true
+    } else if has(palette(app, kind, false)) {
+        false
+    } else {
+        app.log.warn(format!("Find in Palette: no blueprint named {resref} in the palettes"));
+        return;
+    };
+    // (Before the palettes are first drawn: the search they bring back
+    // from the settings, which the rest of what they bring back is set
+    // over below.)
+    let view = &mut app.palette;
+    if !std::mem::replace(&mut view.restored, true) && !app.settings.palette_search.is_empty() {
+        view.filter = app.settings.palette_search.clone();
+    }
+    view.kind = kind;
+    view.custom = custom;
+    // The search kept where it finds the blueprint, cleared where it would
+    // hide it.
+    if !app.palette.filter.trim().is_empty()
+        && let Some(p) = palette(app, kind, custom)
+    {
+        let tags = tags(app, &p, kind, custom);
+        if !found(app, &p, kind, custom, &tags).0.contains(&resref) {
+            app.palette.filter.clear();
+        }
+    }
+    let key = ResKey::new(resref, kind.restype());
+    let view = &mut app.palette;
+    // (The blueprints' page: not the tiles', the prefabs', the lights' or
+    // the start location's, nothing else in hand.)
+    (view.tiles, view.prefabs, view.lights, view.start) = (false, false, false, false);
+    (view.placing_start, view.placing_light, view.placing_appearance) = (false, None, None);
+    view.tile_brush = None;
+    view.selected = Some(key);
+    view.chosen.clear();
+    view.finding = Some(Finding { key, custom, frames: 0 });
+    // (Kept for the next start, as the palette's own buttons keep them.)
+    app.settings.palette_type = kind.restype().extension().map(str::to_string);
+    app.settings.palette_custom = custom;
+    app.settings.palette_search.clone_from(&app.palette.filter);
+    app.actions.push(Action::ShowPanel(crate::Panel::Palette));
+}
+
+/// [`find_in_palette`] for the object at `index` of `kind`'s list in
+/// `area`'s GIT (its view open or not), as the module tree and the
+/// Outliner ask for it.
+pub(crate) fn find_placed_in_palette(
+    app: &mut Moonglow,
+    area: ResRef,
+    kind: BlueprintKind,
+    index: usize,
+) {
+    let git = ResKey::new(area, mg_core::ResType::GIT);
+    let template = (app.ws.as_mut())
+        .and_then(|ws| ws.doc(&git).ok())
+        .and_then(|g| g.root.list(kind.list())?.get(index)?.resref(kind.resref_field()))
+        .filter(|r| !r.is_empty());
+    find_in_palette(app, kind, template);
+}
+
+/// The path (child indices, down from the top) of the first category of
+/// `nodes` that holds the blueprint `resref`.
+pub(crate) fn path_in(nodes: &[PaletteNode], resref: ResRef) -> Option<Vec<usize>> {
+    fn walk(n: &PaletteNode, path: &mut Vec<usize>, resref: ResRef) -> bool {
+        if n.blueprints.iter().any(|b| b.resref == resref) {
+            return true;
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            path.push(i);
+            if walk(c, path, resref) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    nodes.iter().enumerate().find_map(|(i, n)| {
+        let mut path = vec![i];
+        walk(n, &mut path, resref).then_some(path)
+    })
 }
 
 /// Opens one of the game's blueprints to look at (the module's own of
@@ -1796,7 +1910,7 @@ pub(crate) fn fold_keys(ui: &egui::Ui, keymap: &crate::keys::Keymap) -> Option<b
 /// are the palette's go to it; Escape clears it; Escape again, or Down,
 /// goes back to the list. Whether Down left it for the list.
 fn search_row(ui: &mut egui::Ui, view: &mut PaletteView, hint: &str) -> bool {
-    let search_id = egui::Id::new("palette-search-field");
+    let search_id = egui::Id::unique("palette-search-field");
     let left = crate::widgets::SearchField::new(search_id, &mut view.filter)
         .hint(hint)
         .find_when(keys_are(ui.ctx(), Keys::Palette))
@@ -2131,6 +2245,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
                     false => 0.0,
                 };
                 crate::widgets::dropdown("palette-type")
+                    .name("Palette type")
                     .selected_text(shown.2)
                     .width((ui.available_width() - after).max(60.0))
                     .show_with(
@@ -2388,7 +2503,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
         });
         // (New… and More's width as drawn last time: the slider's room is
         // what is left before them.)
-        let tail_id = egui::Id::new("palette-toolbar-tail");
+        let tail_id = egui::Id::unique("palette-toolbar-tail");
         let tail = ui.data(|d| d.get_temp::<f32>(tail_id)).unwrap_or(120.0);
         let room = ui.available_size_before_wrap().x - tail - ui.spacing().item_spacing.x;
         let slider_here = shown && room >= SLIDER_LEAST;
@@ -2460,7 +2575,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
     // A search typed opens every category with a match, as it is typed.
     // (So does another palette shown with the search still there.)
     let said = format!("{:?}/{}/{}/{}", view.kind, view.custom, view.tiles, view.filter);
-    let typed = crate::widgets::text_changed(ui, egui::Id::new("palette-filter"), &said);
+    let typed = crate::widgets::text_changed(ui, egui::Id::unique("palette-filter"), &said);
     if typed && !view.filter.trim().is_empty() {
         view.fold = view.fold.or(Some(true));
     }
@@ -2568,6 +2683,29 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
             }
         }
     });
+    // Find in Palette: the cursor at the blueprint's row (in the palette as
+    // it is grouped) and brought into view, its categories opened, until
+    // its row shows; given up where the palette shown is another now.
+    let finding = match view.finding {
+        Some(f) if f.key.restype == kind.restype() && f.custom == custom => {
+            let nodes = grouped.as_ref().map_or(&palette.nodes, |g| &g.palette.nodes);
+            path_in(nodes, f.key.resref).map(|path| (f.key, path))
+        }
+        _ => None,
+    };
+    if finding.is_none() {
+        view.finding = None;
+    }
+    if let Some((key, path)) = &finding {
+        view.cursor = Some(At {
+            kind,
+            custom,
+            grouping: grouping.map(|g| (g.id.clone(), nested)),
+            branch: Branch::Category(path.clone()),
+            blueprint: Some(*key),
+        });
+        view.reveal = true;
+    }
     ui.separator();
     // While Paint is on (in an area that is not read-only, where Paint's
     // header shows), the Brush section right under the list (the
@@ -2576,7 +2714,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
     let brush = app.paint
         && kind == BlueprintKind::Placeable
         && view.area.is_none_or(|a| crate::claims::read_only(app, a).is_none());
-    let brush_id = egui::Id::new("palette-brush-height");
+    let brush_id = egui::Id::unique("palette-brush-height");
     let brush_room = brush.then(|| ui.data(|d| d.get_temp::<f32>(brush_id)).unwrap_or(120.0));
     let (resrefs, cr) = (app.settings.name_resrefs, !app.settings.palette_no_cr);
     let ext = kind.restype().extension().unwrap_or_default();
@@ -2723,6 +2861,8 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
         has_plugin_menu,
         meta,
         found_at: picks,
+        finding: finding.as_ref().map(|(_, path)| path.as_slice()),
+        found_shown: false,
     };
     if find.is_in_order() {
         ui.weak("No exact matches: close ones");
@@ -2863,6 +3003,17 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui) {
         give_arrows(ui.ctx(), true);
     }
     view.cursor = tree.cursor.take();
+    // Find in Palette's request kept until its row is in sight: its
+    // categories take a few frames to open, and the list scrolls as they
+    // do. Given up after 60 frames (about a second) if it never shows.
+    if let Some(f) = &mut view.finding {
+        f.frames += 1;
+        if tree.found_shown || f.frames > 60 {
+            view.finding = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
     let (sel, picks, hovered) = (tree.sel, tree.picks, tree.hovered);
     let enlarged = tree.enlarged.take();
     if view.open_synced != app.settings.palette_open {
@@ -3037,6 +3188,18 @@ impl Selection {
 
 /// How many blueprints a palette node and those under it hold.
 /// Every blueprint under a palette node.
+/// See [`Tree::room_fresh`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoomFresh {
+    meta: usize,
+    found: usize,
+    gallery: bool,
+    side: u32,
+    width: i32,
+    hide_empty: bool,
+    open: bool,
+}
+
 fn all_under(node: &PaletteNode, kind: BlueprintKind, out: &mut Vec<ResKey>) {
     out.extend(node.blueprints.iter().map(|b| ResKey::new(b.resref, kind.restype())));
     for c in &node.children {
@@ -3144,6 +3307,11 @@ struct Tree<'a> {
     meta: Arc<[NodeMeta]>,
     /// The places of the blueprints the search finds ([`MetaCache::picks`]).
     found_at: Arc<[u32]>,
+    /// Find in Palette's category, opened with those above it while its
+    /// blueprint's row is brought into view ([`find_in_palette`]).
+    finding: Option<&'a [usize]>,
+    /// Find in Palette's row was drawn whole in sight.
+    found_shown: bool,
 }
 
 /// Where a blueprint's row is: its branch, the branch's place in the
@@ -3204,6 +3372,17 @@ impl Tree<'_> {
         self.open_changed = true;
     }
 
+    /// How the cursor's row is brought into view: by the keys, just into
+    /// sight, as a list scrolls; by Find in Palette, at once to the middle
+    /// (its row's place known only as its categories open, a scroll still
+    /// on its way would end where the row was a frame before).
+    fn scroll_how(&self, ui: &egui::Ui) -> (Option<egui::Align>, egui::style::ScrollAnimation) {
+        match self.finding {
+            Some(_) => (Some(egui::Align::Center), egui::style::ScrollAnimation::none()),
+            None => (None, ui.style().scroll_animation),
+        }
+    }
+
     /// Whether a blueprint the search finds since the module changed is in
     /// a node or under it.
     fn arrives_in(&self, node: &PaletteNode) -> bool {
@@ -3216,6 +3395,21 @@ impl Tree<'_> {
     /// at a blueprint's under it.
     fn cursor_in(&self, branch: &Branch) -> Option<Option<ResKey>> {
         self.cursor.as_ref().filter(|c| c.branch == *branch).map(|c| c.blueprint)
+    }
+
+    /// What a category's room out of sight is kept for ([`Tree::node`]):
+    /// the palette's categories and finds, how its rows are laid out, and
+    /// whether it was open.
+    fn room_fresh(&self, ui: &egui::Ui) -> RoomFresh {
+        RoomFresh {
+            meta: Arc::as_ptr(&self.meta).cast::<()>() as usize,
+            found: Arc::as_ptr(&self.found_at).cast::<()>() as usize,
+            gallery: self.gallery,
+            side: self.side.to_bits(),
+            width: ui.available_width().round() as i32,
+            hide_empty: self.hide_empty,
+            open: false,
+        }
     }
 
     /// What the keys ask of a branch's header, this frame: open or closed.
@@ -3276,6 +3470,29 @@ impl Tree<'_> {
         *meta_idx += 1;
         let (game, kind, custom) = (self.game, self.kind, self.custom);
         let branch = Branch::Category(path.to_vec());
+        // Out of sight, the room it took when last drawn alone, while what
+        // it holds and shows is as it was then (a search finding 8,000 items
+        // built a header for each of their categories every frame). Drawn
+        // whole where the keys need every place or ask something of it.
+        let room_id = egui::Id::unique(("palette-room", kind, custom, path, &self.grouping));
+        let fresh = self.room_fresh(ui);
+        if self.listed.is_none()
+            && !self.reveal
+            && self.range.is_none()
+            && self.asked(&branch).is_none()
+            && let Some((was, header_id, size)) =
+                ui.data(|d| d.get_temp::<(RoomFresh, egui::Id, egui::Vec2)>(room_id))
+            && (RoomFresh { open: was.open, ..fresh }) == was
+            && Some(was.open)
+                == egui::collapsing_header::CollapsingState::load(ui.ctx(), header_id)
+                    .map(|s| s.is_open())
+            && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size))
+            && !self.arrives_in(node)
+        {
+            ui.allocate_space(egui::vec2(1.0, (size.y - ui.spacing().item_spacing.y).max(0.0)));
+            *meta_idx = end;
+            return;
+        }
         let top = ui.cursor().top();
         let listing = self.listed.as_mut().map(|l| l.branch(branch.clone(), parent, top));
         let within = self.cursor_in(&branch).flatten();
@@ -3322,7 +3539,10 @@ impl Tree<'_> {
             .icon(mg_uikit::collapsing_icon)
             .id_salt(("palette", kind, custom, path, searching, &self.grouping))
             .default_open(default_open)
-            .open(self.asked(&branch).or_else(|| self.arrives_in(node).then_some(true)))
+            .open(self.asked(&branch).or_else(|| {
+                let finding = self.finding.is_some_and(|f| f.starts_with(path));
+                (finding || self.arrives_in(node)).then_some(true)
+            }))
             .show(ui, |ui| {
                 for (i, child) in node.children.iter().enumerate() {
                     let mut p = path.to_vec();
@@ -3342,6 +3562,12 @@ impl Tree<'_> {
             });
         // Advance unconditionally past this subtree even when collapsed so sibling indices stay aligned.
         *meta_idx = end;
+        let header_id = shown.header_response.id;
+        let open = egui::collapsing_header::CollapsingState::load(ui.ctx(), header_id)
+            .is_some_and(|s| s.is_open());
+        let room = egui::vec2(1.0, ui.cursor().top() - top);
+        let fresh = RoomFresh { open, ..fresh };
+        ui.data_mut(|d| d.insert_temp(room_id, (fresh, header_id, room)));
         let row = shown.header_response.rect;
         if let Some(c) = count_text {
             let t = mg_uikit::tokens(ui.ctx());
@@ -3351,7 +3577,7 @@ impl Tree<'_> {
         shown.header_response.widget_info(|| {
             let name = shown_name(&node.name, game);
             let said = if count > 0 { format!("{name} ({count})") } else { name };
-            egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, &said)
+            egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, &said)
         });
         self.header(ui, &branch, listing, &shown.header_response, behind);
         if let Some(remembered) = remembered {
@@ -3432,6 +3658,16 @@ impl Tree<'_> {
         }
         // (The row the keys moved the cursor to is brought into view.)
         let reveal = self.reveal && cursor == Some(key);
+        // (Find in Palette's, until it is drawn whole in sight.)
+        if reveal && self.finding.is_some() {
+            let height = ui.spacing().interact_size.y;
+            let at = cell.as_ref().map_or_else(
+                || egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, height)),
+                |c| c.at,
+            );
+            let seen = ui.clip_rect().y_range();
+            self.found_shown |= seen.contains(at.top()) && seen.contains(at.bottom());
+        }
         // In the Gallery, a cell where the grid's arithmetic puts it: out of
         // sight, its place alone (for the keys), and its picture asked for
         // in the row ahead.
@@ -3440,7 +3676,10 @@ impl Tree<'_> {
                 listed.places.insert(listed.rows.len() - 1, cell.at);
             }
             if reveal {
-                ui.scroll_to_rect(cell.at, None);
+                // (With a selected ring's room above it.)
+                let room = egui::vec2(0.0, mg_uikit::gallery::RING_ROOM);
+                let (align, animation) = self.scroll_how(ui);
+                ui.scroll_to_rect_animation(cell.at.expand2(room), align, animation);
             }
             if cell.ahead {
                 self.shown.push(key);
@@ -3489,7 +3728,8 @@ impl Tree<'_> {
             self.hovered = Some(key);
         }
         if reveal && cell.is_none() {
-            r.scroll_to_me(None);
+            let (align, animation) = self.scroll_how(ui);
+            r.scroll_to_me_animation(align, animation);
         }
         if r.clicked() {
             // The arrow keys go on from here.
@@ -3726,7 +3966,7 @@ impl Tree<'_> {
         // (Found once for the palette and the list, and kept: every
         // blueprint of the palette was listed twice a frame and each of
         // the list's looked for among them by its text.)
-        let id = egui::Id::new(("palette-remembered-kept", title, self.kind, self.custom));
+        let id = egui::Id::unique(("palette-remembered-kept", title, self.kind, self.custom));
         let kind = self.kind;
         let kept = crate::blueprint::kept_for(ui.ctx(), id, palette, &list.to_vec(), || {
             Arc::new(remembered_in(palette, kind, list))
@@ -3837,7 +4077,7 @@ impl Tree<'_> {
         let (rect, grid) = ui.allocate_exact_size(size, egui::Sense::hover());
         // (A list of all of the category's pictures to a screen reader:
         // those out of sight are not built, the keys reach them.)
-        grid.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Pictures"));
+        grid.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Pictures"));
         mg_uikit::gallery::said_as_list(ui.ctx(), grid.id, rows.len());
         let clip = ui.clip_rect();
         let in_sight = layout.rows_in(rect.top(), clip.y_range(), rows.len());
@@ -3864,7 +4104,7 @@ impl Tree<'_> {
             && let Some(b) = rows.get(i)
         {
             let key = ResKey::new(b.resref, kind);
-            let cell = ui.id().with(("palette-cell", key)).accesskit_id();
+            let cell = ui.scope_id().with(("palette-cell", key)).accesskit_id();
             ui.ctx().accesskit_node_builder(grid.id, |n| n.set_active_descendant(cell));
         }
     }
@@ -3891,7 +4131,7 @@ impl Tree<'_> {
         let key = ResKey::new(b.resref, self.kind.restype());
         let pictured = crate::model_view::Pictured::Resource(key);
         let made = self.ready.made(pictured);
-        let id = ui.id().with(("palette-cell", key));
+        let id = ui.scope_id().with(("palette-cell", key));
         let r = ui.interact(cell.at, id, egui::Sense::CLICK | egui::Sense::DRAG);
         let state = mg_uikit::gallery::CellState {
             hovered: r.hovered(),
@@ -3939,7 +4179,7 @@ fn enlargement(app: &Moonglow, ui: &egui::Ui, e: &Enlarged, dock: egui::Rect) {
         .and_then(|(_, t)| t.as_deref())
         .filter(|t| !t.is_empty());
     let no_model = app.thumbnails.blueprint_has_no_model(e.key);
-    let id = egui::Id::new("palette-enlargement");
+    let id = egui::Id::unique("palette-enlargement");
     // (Measured anew for another cell, or as its picture, Tag or lines
     // come.)
     let what = (e.key, thumb.is_some(), tag, about.len(), no_model);
@@ -4123,7 +4363,7 @@ fn prefabs_ui(app: &mut Moonglow, ui: &mut egui::Ui) {
         return;
     }
     // The prefab Rename… was chosen for, and the name typed so far.
-    let renamed_id = egui::Id::new("palette-prefab-rename");
+    let renamed_id = egui::Id::unique("palette-prefab-rename");
     let mut renamed: Option<(String, String)> = ui.data(|d| d.get_temp(renamed_id));
     // (Renamed this frame: the list read again, so the old name isn't
     // listed, nor its missing file read for its hover.)

@@ -65,7 +65,7 @@ fn keys_wait_for_menus(h: &mut Harness<'_, Moonglow>, name: &str) {
         Some(first),
         "{name}: the cell clicked has the cursor"
     );
-    let menu = egui::Id::new("mg-test-menu");
+    let menu = egui::Id::unique("mg-test-menu");
     for key in [egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::End, egui::Key::PageDown] {
         egui::Popup::open_id(&h.ctx, menu);
         h.key_press(key);
@@ -268,6 +268,41 @@ fn select_texture_opens_at_the_texture_chosen() {
     assert_eq!(grid_cursor(&h, "Textures").unwrap().0, chosen);
 }
 
+/// Select Texture where the window keeps going (the desktop app's): the
+/// game's textures listed on a thread of their own while the window is
+/// shown ("Listing the textures…" until then), and then the same list as
+/// one made in the frame.
+#[test]
+fn select_texture_lists_the_game_s_textures_apart() {
+    let said = |h: &Harness<'_, Moonglow>, what: &dyn Fn(&str) -> bool| {
+        h.query_all_by(|n| n.label().or(n.value()).is_some_and(|l| what(&l)))
+            .find_map(|n| n.accesskit_node().label().or(n.accesskit_node().value()))
+    };
+    let count = |h: &Harness<'_, Moonglow>| {
+        said(h, &|l: &str| l.contains(" of ") && l.ends_with(" textures"))
+    };
+    let Some((mut h, _)) = blueprint_harness("plc_chest1", "texture_apart", ResType::UTP) else {
+        return;
+    };
+    h.state_mut().background_jobs = true;
+    page(&mut h, "Visuals");
+    settle(&mut h);
+    h.get_all_by_label("Select Texture…").next().unwrap().click();
+    let started = std::time::Instant::now();
+    let apart = loop {
+        h.run_steps(1);
+        if let Some(c) = count(&h) {
+            break c;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "not listed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    h.state_mut().background_jobs = false;
+    drop(h);
+    let Some(h) = select_texture("texture_in_frame") else { return };
+    assert_eq!(count(&h).as_deref(), Some(apart.as_str()));
+}
+
 /// What finds textures far down Select Texture's list (the rural
 /// tileset's).
 const FAR_TEXTURE: &str = "ttr01_";
@@ -365,7 +400,7 @@ fn select_portrait_takes_no_keys_with_a_menu_or_its_race_open() {
     keys_wait_for_menus(&mut h, "Portraits");
     let before = grid_cursor(&h, "Portraits");
     // (Its Race: the dropdown beside the dialog's label, the last drawn.)
-    let label = h.get_all_by_label("Race").last().unwrap().rect();
+    let label = label_nodes(&h, "Race").last().unwrap().rect();
     h.query_all_by(|n| n.role() == Role::ComboBox)
         .find(|n| {
             (n.rect().center().y - label.center().y).abs() < 6.0 && n.rect().left() > label.right()
@@ -374,7 +409,9 @@ fn select_portrait_takes_no_keys_with_a_menu_or_its_race_open() {
         .click();
     settle(&mut h);
     assert!(egui::Popup::is_any_open(&h.ctx), "Race's dropdown open");
-    for key in [egui::Key::ArrowRight, egui::Key::End] {
+    // (Not End, which the clicked dropdown takes for its last race, as it
+    // takes Down for the next: the portraits shown then are the race's.)
+    for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
         h.key_press(key);
         h.step();
         assert_eq!(grid_cursor(&h, "Portraits"), before, "{key:?} taken with Race open");
@@ -444,6 +481,7 @@ fn the_creature_wizard_s_portraits_choose_by_the_keys_and_open_at_the_one_chosen
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 2000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         settle(&mut h);

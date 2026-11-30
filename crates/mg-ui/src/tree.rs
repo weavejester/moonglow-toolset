@@ -784,6 +784,8 @@ pub(crate) enum Asked {
     Variables,
     /// In the model viewer, as it is placed.
     Preview,
+    /// The blueprint it was made from shown in the Palette.
+    FindInPalette,
     Copy,
     Delete,
     /// Written out as a blueprint of its own, in an archive (Export as
@@ -806,7 +808,7 @@ pub(crate) fn previewable(kind: mg_area::ObjectKind) -> bool {
 /// An area's placed objects under its row of the module tree, kind by
 /// kind as Aurora lists them. A click goes to the object in the area's
 /// view; a double click opens its Properties; a right click has both, and
-/// Adjust Location…, Copy, Delete, Export as Blueprint… and the plugins' commands for its
+/// Adjust Location…, Find in Palette, Copy, Delete, Export as Blueprint… and the plugins' commands for its
 /// kind. Ctrl and Shift with a click choose several (`chosen`, marked),
 /// which a right click on one of them acts on together. With a filter
 /// that some of them match (lower case), only those are listed. Only the
@@ -849,7 +851,7 @@ pub(crate) fn contents_ui(
     let closing = fold == Some(false)
         || !outliner
             && ui.data_mut(|d| {
-                d.remove_temp::<bool>(egui::Id::new(("tree-area-kinds-closed", area))).is_some()
+                d.remove_temp::<bool>(egui::Id::unique(("tree-area-kinds-closed", area))).is_some()
             });
     let mut body = |ui: &mut Ui| {
         for (at, KindContents { kind, rows, order, tagged_order }) in contents.iter().enumerate() {
@@ -944,10 +946,10 @@ pub(crate) fn contents_ui(
                 true => ("outliner-kind-filter", OUTLINER_FILTER_CHANGES),
                 false => ("tree-kind-filter", "tree-filter-changes"),
             };
-            let opened_for = egui::Id::new((opened_for, area, *kind));
+            let opened_for = egui::Id::unique((opened_for, area, *kind));
             let newly_found = filtered
                 && ui.data_mut(|d| {
-                    let now = d.get_temp::<u64>(egui::Id::new(changes));
+                    let now = d.get_temp::<u64>(egui::Id::unique(changes));
                     let was = d.get_temp::<Option<u64>>(opened_for);
                     d.insert_temp(opened_for, now);
                     was != Some(now)
@@ -1074,6 +1076,7 @@ pub(crate) fn contents_ui(
                             ("Go To", Asked::Go),
                             ("Adjust Location…", Asked::Adjust),
                             ("Preview", Asked::Preview),
+                            ("Find in Palette", Asked::FindInPalette),
                             ("Copy", Asked::Copy),
                             ("Delete", Asked::Delete),
                             ("Export as Blueprint…", Asked::Export),
@@ -1107,7 +1110,10 @@ pub(crate) fn contents_ui(
                             // (One at a time: its variables, and a
                             // blueprint of it; Properties of several of one
                             // kind.)
-                            let one = matches!(asked, Asked::Export | Asked::Variables);
+                            let one = matches!(
+                                asked,
+                                Asked::Export | Asked::Variables | Asked::FindInPalette
+                            );
                             if several && (one || (asked == Asked::Properties && !one_kind)) {
                                 continue;
                             }
@@ -1275,7 +1281,7 @@ fn reveal_into_view(ui: &Ui, rect: egui::Rect) {
 /// out ([`areas_well`]): its view on the screen (as high as it is at
 /// most).
 fn well_view() -> egui::Id {
-    egui::Id::new("tree-well-view")
+    egui::Id::unique("tree-well-view")
 }
 
 /// A row of the Areas group's well to scroll to, once its rows are laid
@@ -1313,7 +1319,7 @@ fn well_target(ui: &Ui, rect: egui::Rect, center: bool) -> bool {
     let center = center && !seen;
     let rows = (!seen).then(|| rect.y_range());
     let target = WellTarget { rows, at: rect.y_range(), center };
-    ui.data_mut(|d| d.insert_temp(egui::Id::new("tree-well-target"), target));
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique("tree-well-target"), target));
     true
 }
 
@@ -1352,7 +1358,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
         app.plugins.pane = Some(crate::plugins::Pane::Tree);
     }
-    let filter_id = egui::Id::new("tree-filter");
+    let filter_id = egui::Id::unique("tree-filter");
     let mut filter = app.buffers.get(&filter_id).cloned().unwrap_or_default();
     // As the palettes' pane: the search across the pane, with a button to
     // clear it. Find's keys (Ctrl+F), with the keys the tree's, go to it;
@@ -1368,7 +1374,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     let left = egui::Frame::new()
         .inner_margin(bar)
         .show(ui, |ui| {
-            crate::widgets::SearchField::new(egui::Id::new("tree-filter-field"), &mut filter)
+            crate::widgets::SearchField::new(egui::Id::unique("tree-filter-field"), &mut filter)
                 .icon(mg_uikit::Icon::Filter)
                 .hint("Filter")
                 .name(TREE_FILTER)
@@ -1400,7 +1406,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     // (Each change of the Filter counted, for the kinds of objects it
     // opens once: `contents_ui`.)
     if changed {
-        ui.data_mut(|d| *d.get_temp_mut_or(egui::Id::new("tree-filter-changes"), 0_u64) += 1);
+        ui.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique("tree-filter-changes"), 0_u64) += 1);
     }
     // Expand All and Collapse All (on the tab bar), and their keys too,
     // while the keys are the tree's.
@@ -1419,10 +1425,10 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         for area in ws.module.keys_of(ResType::ARE).map(|k| k.resref) {
             ui.data_mut(|d| {
                 // (Those the Filter opened out too, until it changes.)
-                let now = d.get_temp::<u64>(egui::Id::new("tree-filter-changes"));
-                d.insert_temp(egui::Id::new(("tree-area-filter-closed", area)), now);
-                d.insert_temp(egui::Id::new(("tree-area-open", area)), false);
-                d.insert_temp(egui::Id::new(("tree-area-kinds-closed", area)), true);
+                let now = d.get_temp::<u64>(egui::Id::unique("tree-filter-changes"));
+                d.insert_temp(egui::Id::unique(("tree-area-filter-closed", area)), now);
+                d.insert_temp(egui::Id::unique(("tree-area-open", area)), false);
+                d.insert_temp(egui::Id::unique(("tree-area-kinds-closed", area)), true);
             });
         }
     }
@@ -1432,7 +1438,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     let view = ui.available_height();
     // (Where the Areas group's well is, known for the frame it is drawn
     // in: `areas_well`.)
-    let well_rect = egui::Id::new("tree-well-rect");
+    let well_rect = egui::Id::unique("tree-well-rect");
     ui.data_mut(|d| {
         d.remove::<egui::Rect>(well_rect);
         d.remove::<WellFoot>(well_foot());
@@ -1440,7 +1446,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     // Where the tree was scrolled to before something was typed in the
     // Filter, back once it is cleared (a word that finds little made the
     // tree short, and a scroll area keeps no more than it can show).
-    let unfiltered = egui::Id::new("tree-unfiltered-offset");
+    let unfiltered = egui::Id::unique("tree-unfiltered-offset");
     // (egui's default id, under which eframe has kept the tree's place
     // from run to run; the Resources panel's list, drawn in the same place
     // of the Left Dock, has one of its own: `browser::ui`.)
@@ -1463,7 +1469,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         // (Rows out of sight are not laid out: the widest drawn since the
         // filter changed keeps the width scrolled through, which then
         // doesn't change as rows go by.)
-        let widest = egui::Id::new("tree-widest");
+        let widest = egui::Id::unique("tree-widest");
         let drawn = ui.min_rect().right() - left;
         let width = ui.data_mut(|d| {
             let (kept_filter, w) = d.get_temp_mut_or_default::<(String, f32)>(widest);
@@ -1478,7 +1484,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         ui.expand_to_include_x(left + width);
     });
     if filter.is_empty() {
-        ui.data_mut(|d| d.insert_temp(unfiltered, rows.state.offset.y));
+        ui.data_mut(|d| d.insert_temp(unfiltered, rows.state.clamped_offset().y));
     }
     // (Over the Areas group's well, its own: `areas_well`.)
     let well = ui.data(|d| d.get_temp::<egui::Rect>(well_rect));
@@ -1490,7 +1496,8 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     // tree (the next group's row is laid out after the well's foot, and
     // would be over it).
     if let Some(foot) = ui.data(|d| d.get_temp::<WellFoot>(well_foot())) {
-        well_handle(app, ui, foot, rows.inner_rect);
+        let alone = app.settings.areas_alone && filter.is_empty();
+        well_handle(app, ui, foot, rows.inner_rect, alone);
     }
     crate::palette_view::keys_outline(ui, rows.inner_rect, crate::palette_view::Keys::Tree);
 }
@@ -1519,7 +1526,7 @@ fn in_well<R>(
     let foot = ui.min_rect().bottom().max(top);
     let row = mg_uikit::row_height(ui);
     let auto = ((view / row).floor() - others as f32).max(WELL_LEAST_ROWS) * row;
-    let kept = WellFoot { top, foot, content: foot - top, auto, scrolls: false, filtered };
+    let kept = WellFoot { top, foot, content: foot - top, auto, scrolls: false };
     ui.data_mut(|d| d.insert_temp(well_foot(), kept));
     inner
 }
@@ -1539,13 +1546,11 @@ struct WellFoot {
     auto: f32,
     /// Whether the well holds more than it shows.
     scrolls: bool,
-    /// Whether the Filter has something typed.
-    filtered: bool,
 }
 
 /// Where [`WellFoot`] is kept for the frame.
 fn well_foot() -> egui::Id {
-    egui::Id::new("tree-well-foot")
+    egui::Id::unique("tree-well-foot")
 }
 
 /// The Areas group's menu's Areas Group Height: fitted, as high as its
@@ -1575,30 +1580,35 @@ pub(crate) const AREAS_HEIGHT_MENU: &str = "Areas Group Height";
 /// The handle's name, for a screen reader (and the tests).
 pub(crate) const WELL_HANDLE: &str = "Resize the Areas Group";
 /// The handle's tip.
-const WELL_HANDLE_TIP: &str = "Drag to resize the list of areas, or double-click to fit it.";
+const WELL_HANDLE_TIP: &str =
+    "Drag to resize the list of areas, or double-click to hide the groups under it.";
+/// The handle's tip while the groups under the areas are hidden.
+const WELL_HANDLE_ALONE_TIP: &str = "Double-click to show the groups under the areas again.";
+/// The Areas group's menu's switch that hides the groups under it.
+pub(crate) const AREAS_ALONE: &str = "Hide Other Groups";
 
 /// The handle along the Areas group's foot ([`WellFoot`]), over the tree's
 /// view `view`: a line across the pane with a grip in its middle, which
 /// the builder drags (3 points either side of it, the resize cursor, lit
 /// in the kit's accent, as the docks' seams are) to make the well taller
 /// or shorter in whole rows ([`AreasHeight::Rows`], at least
-/// [`WELL_LEAST_ROWS`]); dragged down to all its rows or past them and
-/// let go, the areas open out in the tree ([`AreasHeight::Open`]; not
-/// while the Filter has something typed, which shows only some of them).
-/// A double click fits it again ([`AreasHeight::Fit`]). Drawn only where
-/// there is something to give: not while the areas fit as they are, nor
-/// with the group closed (no foot is kept then).
-fn well_handle(app: &mut Moonglow, ui: &mut Ui, foot: WellFoot, view: egui::Rect) {
+/// [`WELL_LEAST_ROWS`]), no taller than the fitted well. A double click
+/// hides the groups under the areas (`alone`: [`Settings::areas_alone`]),
+/// the handle then a bar at the tree's foot, not dragged, whose double
+/// click shows them again. Drawn only where there is something to give:
+/// not while the areas fit as they are (unless `alone`), nor with the
+/// group closed (no foot is kept then).
+///
+/// [`Settings::areas_alone`]: crate::settings::Settings::areas_alone
+fn well_handle(app: &mut Moonglow, ui: &mut Ui, foot: WellFoot, view: egui::Rect, alone: bool) {
     let row = mg_uikit::row_height(ui);
     let height = app.settings.areas_height;
     let least = WELL_LEAST_ROWS * row;
     let given = height != AreasHeight::Fit && foot.content > foot.auto + 0.5;
-    let id = egui::Id::new("tree-well-handle");
-    // (Held, kept whatever the well becomes and wherever its foot goes:
-    // dragged as high as its rows, or below the tree's view, it is let go
-    // of here, where it opens out.)
+    let id = egui::Id::unique("tree-well-handle");
+    // (Held, kept whatever the well becomes and wherever its foot goes.)
     let held = ui.ctx().dragged_id() == Some(id) || ui.ctx().drag_stopped_id() == Some(id);
-    if !held && (foot.content <= least + 0.5 || !(foot.scrolls || given)) {
+    if !held && !alone && (foot.content <= least + 0.5 || !(foot.scrolls || given)) {
         return;
     }
     let y = foot.foot;
@@ -1611,10 +1621,16 @@ fn well_handle(app: &mut Moonglow, ui: &mut Ui, foot: WellFoot, view: egui::Rect
     }
     // (A press and a drag alone, never the keyboard's Tab: the docks'
     // seams'.)
-    let r = ui.interact(grip, id, egui::Sense::CLICK | egui::Sense::DRAG);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, WELL_HANDLE));
+    // (With the groups hidden, a bar at the panel's foot: a double click
+    // alone, nothing to drag.)
+    let sense = match alone {
+        true => egui::Sense::CLICK,
+        false => egui::Sense::CLICK | egui::Sense::DRAG,
+    };
+    let r = ui.interact(grip, id, sense);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, WELL_HANDLE));
     let lit = r.hovered() || r.dragged();
-    if lit {
+    if lit && !alone {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     let t = mg_uikit::tokens(ui.ctx());
@@ -1630,24 +1646,20 @@ fn well_handle(app: &mut Moonglow, ui: &mut Ui, foot: WellFoot, view: egui::Rect
     painter.rect_filled(line_at, 0.0, line);
     let pill = egui::Rect::from_center_size(egui::pos2(view.center().x, y), egui::vec2(28.0, 4.0));
     painter.rect_filled(pill, 2.0, grip_color);
-    let r = r.on_hover_text(WELL_HANDLE_TIP);
+    let r = r.on_hover_text(if alone { WELL_HANDLE_ALONE_TIP } else { WELL_HANDLE_TIP });
     if r.double_clicked() {
-        app.settings.areas_height = AreasHeight::Fit;
+        app.settings.areas_alone = !app.settings.areas_alone;
         ui.ctx().request_repaint();
         return;
     }
-    // (All its rows: the well as high as they are while it is held, so
-    // that the handle stays under the pointer, then opened out once let
-    // go there.)
+    if alone {
+        return;
+    }
+    // (At most all its rows and the fitted well's: the groups under it
+    // stay in sight, the handle held at that stop however far the pointer
+    // goes. Open Out is the menu's.)
     let all = (foot.content / row).ceil().max(WELL_LEAST_ROWS);
-    if r.drag_stopped()
-        && !foot.filtered
-        && matches!(height, AreasHeight::Rows(n) if f32::from(n) >= all)
-    {
-        app.settings.areas_height = AreasHeight::Open;
-        ui.ctx().request_repaint();
-        return;
-    }
+    let most = all.min((foot.auto / row).round()).max(WELL_LEAST_ROWS);
     let Some(at) = r.interact_pointer_pos() else { return };
     // (By how far the pointer has gone since it was pressed (not since the
     // drag began, a few points on), from the rows shown then: taken from
@@ -1660,12 +1672,13 @@ fn well_handle(app: &mut Moonglow, ui: &mut Ui, foot: WellFoot, view: egui::Rect
         ui.ctx().data_mut(|d| d.insert_temp(taken, (from, shown)));
     }
     let (from, shown) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(taken)).unwrap_or((at.y, 0.0));
-    let rows = (shown + ((at.y - from) / row).round()).clamp(WELL_LEAST_ROWS, all);
+    let rows = (shown + ((at.y - from) / row).round()).clamp(WELL_LEAST_ROWS, most);
     if r.dragged() {
         let now = ((foot.foot - foot.top) / row).round();
-        if rows != now || matches!(height, AreasHeight::Rows(_)) {
-            let rows = rows.min(f32::from(u16::MAX)) as u16;
-            app.settings.areas_height = AreasHeight::Rows(rows);
+        let next = AreasHeight::Rows(rows.min(f32::from(u16::MAX)) as u16);
+        // (Only as it changes: held still, the frame settles.)
+        if (rows != now || matches!(height, AreasHeight::Rows(_))) && height != next {
+            app.settings.areas_height = next;
             ui.ctx().request_repaint();
         }
     }
@@ -1714,8 +1727,12 @@ fn areas_well<R>(
     let row = mg_uikit::row_height(ui);
     let auto = ((view / row).floor() - others as f32).max(WELL_LEAST_ROWS);
     // (Or as high as its foot was dragged to: [`well_handle`].)
+    // (Never taller than the fitted well: the groups under it stay in
+    // sight, and the well's is the one scroll bar. Dragged taller than the
+    // tree's view in 5.7.0 it pushed them out of it, under a second one,
+    // the owner's report; a height kept from a taller window is held so.)
     let rows = match given {
-        AreasHeight::Rows(n) => f32::from(n).max(WELL_LEAST_ROWS),
+        AreasHeight::Rows(n) => f32::from(n).clamp(WELL_LEAST_ROWS, auto),
         AreasHeight::Fit | AreasHeight::Open => auto,
     };
     let height = rows * row;
@@ -1724,7 +1741,7 @@ fn areas_well<R>(
     // the well spans the pane as the board draws it.)
     let at = egui::pos2(clip.left(), ui.cursor().top());
     let room = egui::Rect::from_min_size(at, egui::vec2(clip.width(), height));
-    let target_id = egui::Id::new("tree-well-target");
+    let target_id = egui::Id::unique("tree-well-target");
     ui.data_mut(|d| {
         d.insert_temp(well_view(), Some(room));
         d.remove_temp::<WellTarget>(target_id);
@@ -1748,9 +1765,9 @@ fn areas_well<R>(
     // scroll area scrolls), to its middle or only as far as it shows it;
     // and the well into the tree's view.
     let target = ui.data_mut(|d| d.remove_temp::<WellTarget>(target_id));
-    let offset_was = out.state.offset.y;
+    let offset_was = out.state.clamped_offset().y;
     if let Some(WellTarget { rows, center, .. }) = target {
-        let (now, tall) = (out.state.offset.y, view.height());
+        let (now, tall) = (out.state.clamped_offset().y, view.height());
         let most = (out.content_size.y - tall).max(0.0);
         let (from, to) = rows.map_or((now, now), |r| (r.min - top, r.max - top));
         let offset = if rows.is_none() {
@@ -1766,7 +1783,8 @@ fn areas_well<R>(
         };
         let offset = offset.clamp(0.0, most);
         if (offset - now).abs() > 0.1 {
-            out.state.offset.y = offset;
+            let x = out.state.clamped_offset().x;
+            crate::widgets::set_scroll_offset(&mut out.state, egui::vec2(x, offset));
             out.state.store(ui.ctx(), out.id);
             ui.ctx().request_repaint();
         }
@@ -1776,17 +1794,11 @@ fn areas_well<R>(
     // takes a row's so too.)
     ui.allocate_space(egui::vec2(1.0, rect.height()));
     ui.data_mut(|d| {
-        d.insert_temp(egui::Id::new("tree-well-rect"), rect);
+        d.insert_temp(egui::Id::unique("tree-well-rect"), rect);
         let content = out.content_size.y;
         let scrolls = content > view.height() + 0.5;
-        let kept = WellFoot {
-            top: rect.top(),
-            foot: rect.bottom(),
-            content,
-            auto: auto * row,
-            scrolls,
-            filtered,
-        };
+        let kept =
+            WellFoot { top: rect.top(), foot: rect.bottom(), content, auto: auto * row, scrolls };
         d.insert_temp(well_foot(), kept);
     });
     if let Some(target) = target {
@@ -1796,7 +1808,7 @@ fn areas_well<R>(
         if rect.height() <= tree.height() {
             ui.scroll_to_rect(rect, None);
         } else {
-            let moved = out.state.offset.y - offset_was;
+            let moved = out.state.clamped_offset().y - offset_was;
             let at = egui::Rangef::new(target.at.min - moved, target.at.max - moved);
             let x = tree.center().x;
             let to = egui::Rect::from_x_y_ranges(x..=x, at);
@@ -1815,9 +1827,13 @@ fn areas_well<R>(
 /// Outliner shows, the tree stops following the selection"), the
 /// Outliner follows instead: the tree marks the object's row (and the
 /// keys' row goes to it) but neither opens its area out nor scrolls to
-/// it, staying where the builder left it. What the builder does in the
-/// tree, and what asks the tree by name (Show in Module Tree, a tab
-/// chosen), still moves it.
+/// it, staying where the builder left it. Folded to its header (its
+/// chevron, or a dock too short for its rows: `Outliner::folded`), it
+/// lists nothing, and the tree follows again (the owner's second ruling
+/// on Taro49's report, 2026-11-28); from the next selection on, not
+/// moving as it is folded, which a builder does to browse the tree. What
+/// the builder does in the tree, and what asks the tree by name (Show in
+/// Module Tree, a tab chosen), still moves it.
 fn follow_selection(app: &mut Moonglow) {
     // (Shown this frame: the tree is drawn, so the Left Dock is, unfolded,
     // and the Outliner under it where the active editor brings it. The
@@ -1826,7 +1842,10 @@ fn follow_selection(app: &mut Moonglow) {
     // unfolded by hand there with `hide_tree` true.)
     // (The Outliner listing an area's objects: beside a conversation it
     // lists bookmarks, and the tree follows as without it, M4's U15.)
-    let outliner = crate::outliner::area(app).is_some() && !crate::shell::left_folded(app);
+    // (Folded to its header, as drawn this frame, set before the tree is.)
+    let outliner = crate::outliner::area(app).is_some()
+        && !crate::shell::left_folded(app)
+        && !app.outliner.folded;
     let seen = app.palette.area.and_then(|area| {
         let view = app.area_views.get(&area)?;
         Some((area, view.selection.clone()))
@@ -2375,7 +2394,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     // together, its making undone): at the row that takes its place, as for
     // a placed object deleted (`past_deleted`), by the rows its group
     // listed the frame before, which held it.
-    let before_id = egui::Id::new("tree-rows-before");
+    let before_id = egui::Id::unique("tree-rows-before");
     let before = ui.data(|d| d.get_temp::<RowsBefore>(before_id));
     let gone = match app.tree_cursor {
         Some(TreeAt::Resource(k)) => Some(k),
@@ -2428,12 +2447,23 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     let left_out = |all: &[ResKey]| hide_empty && all.is_empty() && filter.is_empty();
     // The tree's rows outside the Areas group's well, for its height:
     // Module Properties, each group's row and the line under them.
-    let others = 2 + lists.iter().filter(|(all, _)| !left_out(all)).count();
+    // (The groups under the areas hidden by a double click on the
+    // handle at their foot: the areas the room down to the tree's foot,
+    // as fitted, the handle there. Shown while the Filter has something
+    // typed, for what it finds in them.)
+    let alone = app.settings.areas_alone && filter.is_empty();
+    let others = match alone {
+        true => 2,
+        false => 2 + lists.iter().filter(|(all, _)| !left_out(all)).count(),
+    };
     // (Or as high as the builder made it, or opened out: [`well_handle`].)
-    let areas_height = app.settings.areas_height;
+    let areas_height = match app.settings.areas_height {
+        AreasHeight::Rows(_) if alone => AreasHeight::Fit,
+        height => height,
+    };
     for (group, ((name, types), (all, names))) in GROUPS.iter().zip(lists.iter()).enumerate() {
         listed += all.len();
-        if left_out(all) {
+        if left_out(all) || (alone && *name != "Areas") {
             continue;
         }
         let holds = |k: &ResKey| k.restype == ResType::ARE && found_of(k.resref).is_some();
@@ -2503,19 +2533,19 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                         egui::Sense::click()
                     };
                     // An area opens out to what is placed in it.
-                    let opened = egui::Id::new(("tree-area-open", k.resref));
+                    let opened = egui::Id::unique(("tree-area-open", k.resref));
                     let is_area = k.restype == ResType::ARE;
                     let mut out = is_area && ui.data(|d| d.get_temp(opened).unwrap_or(false));
                     // (Shown opened out while the Filter finds what is
                     // placed in it, until it is closed: then closed until
                     // what is typed changes. It was held open, a click on
                     // its arrow undone the next frame, a builder's report.)
-                    let closed_for = egui::Id::new(("tree-area-filter-closed", k.resref));
+                    let closed_for = egui::Id::unique(("tree-area-filter-closed", k.resref));
                     let by_filter = is_area
                         && !filter.is_empty()
                         && holds(&k)
                         && ui.data(|d| {
-                            let now = d.get_temp::<u64>(egui::Id::new("tree-filter-changes"));
+                            let now = d.get_temp::<u64>(egui::Id::unique("tree-filter-changes"));
                             d.get_temp::<Option<u64>>(closed_for) != Some(now)
                         });
                     out |= by_filter;
@@ -2527,7 +2557,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                             if open {
                                 d.remove_temp::<Option<u64>>(closed_for);
                             } else {
-                                let now = d.get_temp::<u64>(egui::Id::new("tree-filter-changes"));
+                                let now = d.get_temp::<u64>(egui::Id::unique("tree-filter-changes"));
                                 d.insert_temp(closed_for, now);
                             }
                         });
@@ -2630,7 +2660,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                     // are cut then. The unlisted mark measured this frame;
                     // the claims mark, which claims.rs draws, as wide as
                     // it was the frame before.)
-                    let marks_id = egui::Id::new(("tree-area-marks", k.resref));
+                    let marks_id = egui::Id::unique(("tree-area-marks", k.resref));
                     let is_unlisted = is_area && unlisted.contains(&k.resref);
                     if is_area {
                         let claims = ui.data(|d| d.get_temp::<f32>(marks_id)).unwrap_or(0.0);
@@ -3043,6 +3073,8 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                 if types.contains(&ResType::ARE) {
                     mg_uikit::menu_separator(ui);
                     areas_height_menu(ui, &mut app.settings.areas_height);
+                    mg_uikit::menu_check(ui, &mut app.settings.areas_alone, AREAS_ALONE)
+                        .on_hover_text("Show the areas alone, down to the Outliner");
                 }
             });
         }
@@ -3073,8 +3105,10 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             app.area_names.areas_all_read = Some(all_read_key);
         }
     }
-    let others = ws.module.len() - listed;
-    mg_uikit::TreeRow::new(format!("{others} other resources")).dim().show(ui);
+    if !alone {
+        let others = ws.module.len() - listed;
+        mg_uikit::TreeRow::new(format!("{others} other resources")).dim().show(ui);
+    }
     // Down from the Filter: to the first row in sight that it finds (a
     // resource by its ResRef or name, a placed object: an area listed for
     // its objects alone is passed over for them), else the first row.
@@ -3182,7 +3216,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
         let tags = app.settings.tree_tags;
         let text = |at: TreeAt| row_text(at, &named, &app.area_contents, tags);
         let seek_from = |from: Option<TreeAt>, typed: &str| seek(&shown, &outs, from, typed, &text);
-        let to = typed_row(ui, egui::Id::new("tree-typed"), app.tree_cursor, &seek_from);
+        let to = typed_row(ui, egui::Id::unique("tree-typed"), app.tree_cursor, &seek_from);
         if let Some(at) = to {
             app.tree_cursor = Some(at);
             app.tree_cursor_moved = true;
@@ -3421,6 +3455,7 @@ pub(crate) fn act_on_object(
             app.actions.push(Action::OpenTab(Tab::InstanceModel { area, path }));
         }
         Asked::Export => app.actions.push(Action::ExportObject { area, kind, index }),
+        Asked::FindInPalette => crate::palette_view::find_placed_in_palette(app, area, kind, index),
         Asked::Adjust => {
             // Selected in the area's view (once it is open and has
             // them), then Adjust Location for them, as its menu's.

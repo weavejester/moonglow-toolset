@@ -51,7 +51,9 @@ and Pillow (`python3`) for textures.
 `MOONGLOW_REQUIRE_CORPUS=1` turns skips into failures. `MOONGLOW_HAKS`
 (folders, separated as `PATH` is) adds a builder's haks to those the
 tests take as installed: the shader test's baseline is 102 of 102 with
-`~/Projects/tdod-module/build/hak`.
+`~/Projects/tdod-module/build/hak`. `MG_TDOD` names that project for the
+tests of it (`mg_testkit::builder_project`, the one way to its folder): no default, skipped unset.
+`MOONGLOW_USER_HAKS=1` has the shader test read the runner's own `hak/` too, which it leaves alone otherwise.
 
 ## Layout
 
@@ -109,6 +111,12 @@ wait for it. A wait is on stderr (`MOONGLOW_LOCK_WAIT=SECONDS`, 0 refuses).
 Take the lock first, then start or check the display inside the hold
 (`headless.sh start` there gives `DISPLAY`): never read `DISPLAY` before
 the hold, since the holder before you may restart the display.
+A run that measures time (frames, a soak) holds the machine's quiet lock
+alone, `tools/locks.sh hold quiet -- CMD...`, and the ordinary heavy runs
+wait for it: test binaries share it themselves (their first GPU or display
+hold, `mg_testkit::nwn_root`), a heavy run by hand shares it with
+`tools/locks.sh share quiet -- CMD...`. The order is the quiet lock, the
+display, a GPU slot.
 Reading the client's own code (`nm`, `objdump` on the unstripped
 `nwmain-linux`) is a last resort, by the owner's word: only once its
 pictures, patched includes, scripts, shims and runs made to tell the
@@ -137,9 +145,7 @@ installed game; `crates/mg-corpus-tests/examples/observed_schema.rs`).
   machine are part of the work, not entries. What can't be done or
   checked here (a builder's files, a Windows machine, an answer) is
   said in the report and filed as waiting on it. An entry says which
-  reason it was deferred for. A piece of work closes at least as many
-  entries as it adds while the [deferred sprint](docs/deferred-sprint.md)
-  runs.
+  reason it was deferred for.
 - **Never write to the real NWN user folder** (`~/.local/share/Neverwinter
   Nights`) or the game install. Engine tests use scratch user directories under
   `target/test-output/` (`mg_testkit::engine`); the Aurora oracle runs in its

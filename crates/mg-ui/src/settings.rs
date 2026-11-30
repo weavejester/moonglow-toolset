@@ -128,6 +128,17 @@ named!(MissingFeats: Ask, Add, Refuse);
 named!(ShadowQuality: Fast, High);
 named!(GraphicsBackend: Automatic, Vulkan, Direct3d12, Metal);
 named!(OpenEditors: Tabs, Floating);
+named!(TestStarts: Game, Command);
+
+/// Options › Test Module › Test Module starts: the game on the module, as
+/// Aurora's F9 does, or a command of the builder's own (a server of
+/// theirs with NWNX, in WSL: GitHub issue 52).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TestStarts {
+    #[default]
+    Game,
+    Command,
+}
 
 /// Options › General › Editors › Open editors: where an editor opens
 /// when nothing of its kind has a place kept for it
@@ -778,6 +789,11 @@ pub struct Settings {
     /// stay visible. Written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_properties: bool,
+    /// A script's Reference and Help hidden (View › Reference Pane, its
+    /// header's switch): its window's right pane, or the Right Dock's two
+    /// panels. Written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_script_reference: bool,
     /// The area view's Animations switch is off: creatures and other
     /// placed objects hold still.
     pub still_objects: bool,
@@ -789,6 +805,12 @@ pub struct Settings {
     /// them (in every area view). Off by default, as Aurora draws nothing
     /// there and the area's edge shows plainest so.
     pub tile_border: bool,
+    /// The area view's Player's Light switch is on: in a dim area, the
+    /// game's player's vision light at the start location
+    /// ([`mg_area::player_light`]), in every area view. Off by default (the
+    /// owner's ruling). Written only when true: an older Moonglow ignores it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub player_light: bool,
     /// The 3D views' Shaders switch (the area header's Lighting popover, the
     /// model view's): the game's own shaders draw what they can, a material's
     /// custom ones among them (`docs/shaders-proposal.md`). `None`: as
@@ -997,6 +1019,23 @@ pub struct Settings {
     /// module. Written only once chosen, so files stay as they were.
     #[serde(skip_serializing_if = "AreasHeight::is_fit")]
     pub areas_height: AreasHeight,
+    /// The Left Dock's Outliner folded to its header by its chevron
+    /// (Taro49's report, the owner's ruling of 2026-11-28, option B): the
+    /// panel over it takes the dock's height, and the seam kept comes back
+    /// as it is unfolded. One for every editor that brings the Outliner,
+    /// per installation as the seams are; View › Reset Layout unfolds it.
+    /// Written only when true, so files stay as they were.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outliner_folded: bool,
+    /// The Module panel's groups under the Areas group hidden by a double
+    /// click on the grip at the areas' foot (the owner's ruling on 5.7.0's
+    /// fixes, for a builder who wants the areas and the Outliner alone):
+    /// the areas take the room down to the panel's foot, and a double
+    /// click there brings the groups back. Shown while the Filter has
+    /// something typed. Per installation; View › Reset Layout shows them.
+    /// Written only when true, so files stay as they were.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub areas_alone: bool,
     /// The height of the Left Dock's panel over the Outliner beside a
     /// tileset, its parts (M4's U20: a seam of its own, as the Layers').
     /// `None`: not chosen, the Tileset board's (394). Written only once
@@ -1133,6 +1172,30 @@ pub struct Settings {
     pub drag_windows_anywhere: bool,
     /// Options > General: Minimize Toolset on test module.
     pub minimize_on_test: bool,
+    /// Options › Test Module: what Test Module starts.
+    pub test_starts: TestStarts,
+    /// Options › Test Module: the command run in place of the game
+    /// ([`TestStarts::Command`]), `{module_path}` and `{module_name}`
+    /// filled in (`test_module::fill_in`), by the system's shell.
+    pub test_command: String,
+    /// Options › Test Module: Then start the game: once a server answers
+    /// at [`Settings::test_address`], the game joins it.
+    pub test_joins: bool,
+    /// The server's address the game joins; empty:
+    /// `test_module::DEFAULT_ADDRESS`.
+    pub test_address: String,
+    /// The server's player password, if it has one (kept as typed, in
+    /// these settings: a test server's).
+    pub test_password: String,
+    /// Options › Test Module: Quick start: a project whose module a local
+    /// server tests (with NWNX) is joined with the project's character in
+    /// [`Settings::test_characters`], alone in the server's vault (the
+    /// player still confirms it once on the list).
+    pub test_quick_start: bool,
+    /// The character each project's quick start takes, by the project's
+    /// folder: the `.bic` chosen last (only read).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub test_characters: std::collections::BTreeMap<PathBuf, PathBuf>,
     // (`test_without_steam`, Options > General's Start a Steam copy of the
     // game through Steam for a test, unticked, was retired in 5.1.0: a
     // test follows Read Steam Workshop content,
@@ -1213,6 +1276,16 @@ pub struct Settings {
     /// Aurora's close button do (`blueprint::closing`). Off by default:
     /// closing keeps the changes, as OK does.
     pub close_cancels: bool,
+    /// Options > General: Open a new blueprint's Properties. On, every
+    /// wizard's Launch Properties box starts checked, and the box decides
+    /// for its run. Off by default, each box starts as it always has
+    /// (the Sound Wizard's alone checked), which is what Aurora's forms
+    /// have (form data: only the Item Wizard's box, unchecked, was seen in
+    /// Aurora 89.8193.37 running, `edit-copy-cancel/e6.png`). Edit Copy
+    /// and Add to Palette open the new blueprint either way, and an import
+    /// or a plugin's command never does. Written only when on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open_new_blueprints: bool,
     /// Options > Conversation Editor: each conversation opens in a window
     /// of its own (off: as a tab of the window one is open in already).
     pub dialogs_own_windows: bool,
@@ -1719,6 +1792,16 @@ impl Settings {
         self.last_areas.truncate(LAST_AREAS_MAX);
     }
 
+    /// Takes a module off the recent list, with what was kept beside it:
+    /// when it was opened and its areas opened lately. Its files stay, and
+    /// opening or saving it again puts it back.
+    pub fn forget(&mut self, module: &Path) {
+        self.recent.retain(|p| p != module);
+        self.recent_opened.remove(module);
+        self.recent_areas.retain(|(m, _)| m != module);
+        self.last_areas.retain(|(m, _)| m != module);
+    }
+
     /// Notes `folder` as what the hak at `hak` was built from.
     pub fn remember_hak_folder(&mut self, hak: &Path, folder: &Path) {
         self.hak_folders.retain(|(h, _)| h != hak);
@@ -1914,6 +1997,21 @@ mod tests {
         assert!(back.tile_border);
     }
 
+    /// The area view's Player's Light: off by default and for settings
+    /// saved before it was (and not written while off); on, kept.
+    #[test]
+    fn the_player_s_light_is_off_by_default_and_kept() {
+        assert!(!Settings::default().player_light);
+        let old: Settings = serde_json::from_str(r#"{"no_grass":true}"#).unwrap();
+        assert!(!old.player_light);
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("player_light"));
+        let on = Settings { player_light: true, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.player_light);
+        let back = Settings::read_fields(&on.saved_text()).expect("it reads").0;
+        assert!(back.player_light);
+    }
+
     /// Smooth scrolling: on by default and for settings saved before it
     /// was an option (5.2.0); off, kept, in RON and JSON. And the
     /// interface sizes 250% and 300% (5.2.0) are kept as chosen.
@@ -1988,6 +2086,18 @@ mod tests {
         let on = Settings { close_cancels: true, ..Settings::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.close_cancels);
+    }
+
+    /// Open a new blueprint's Properties: off by default and for settings
+    /// saved before it was; on, kept.
+    #[test]
+    fn opening_a_new_blueprint_is_off_by_default_and_kept() {
+        assert!(!Settings::default().open_new_blueprints);
+        let old: Settings = serde_json::from_str(r#"{"close_cancels":true}"#).unwrap();
+        assert!(!old.open_new_blueprints);
+        let on = Settings { open_new_blueprints: true, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.open_new_blueprints);
     }
 
     /// A 5.0.0 file with `test_without_steam` either way, and Read Steam
@@ -2814,6 +2924,57 @@ mod tests {
         assert_eq!(seen.recent, new.recent);
     }
 
+    /// A module taken off the list goes with its time and its areas, the
+    /// others' stay, the settings saved and read say so, and opening it
+    /// again puts it back on top.
+    #[test]
+    fn a_forgotten_module_leaves_nothing_until_it_is_opened_again() {
+        let (a, b) = (Path::new("a.mod"), Path::new("b.mod"));
+        let mut s = Settings::default();
+        for m in [a, b] {
+            s.remember(m);
+            s.remember_area(m, "town");
+            s.remember_area(m, "inn");
+        }
+        s.forget(a);
+        s.forget(Path::new("never-there.mod"));
+        let mut s: Settings = ron::from_str(&s.saved_text()).unwrap();
+        assert_eq!(s.recent, [b]);
+        assert_eq!(s.recent_opened.keys().collect::<Vec<_>>(), [b]);
+        assert_eq!((s.last_area(a), s.recent_areas(a).len()), (None, 0));
+        assert_eq!((s.last_area(b), s.recent_areas(b).len()), (Some("inn"), 2));
+        s.remember(a);
+        assert_eq!(s.recent, [a, b]);
+        assert_eq!(s.last_area(a), None);
+    }
+
+    /// Two windows: a module taken off the list in one stays off as the
+    /// other saves its settings, and returns only when the other itself
+    /// opens or saves a module (its own list then goes over).
+    #[test]
+    fn a_forgotten_module_returns_only_by_another_window_s_open_or_save() {
+        let paths = ["a.mod", "b.mod"].map(PathBuf::from);
+        let started = Settings { recent: paths.to_vec(), ..Default::default() };
+        let mut mine = started.clone();
+        mine.forget(&paths[0]);
+        let saved = mine.saved_over(&started, &started.saved_text());
+        // The other window, saving another setting.
+        let mut theirs = started.clone();
+        theirs.no_grass = true;
+        let after: Settings = ron::from_str(&theirs.saved_over(&started, &saved)).unwrap();
+        assert!(after.no_grass);
+        assert_eq!(after.recent, paths[1..]);
+        // And opening, or saving, a module.
+        let theirs_do: [fn(&mut Settings, &Path); 2] =
+            [Settings::remember, Settings::remember_saved];
+        for act in theirs_do {
+            let mut theirs = started.clone();
+            act(&mut theirs, &paths[1]);
+            let after: Settings = ron::from_str(&theirs.saved_over(&started, &saved)).unwrap();
+            assert_eq!(after.recent, [paths[1].clone(), paths[0].clone()]);
+        }
+    }
+
     #[test]
     fn recent_modules_are_most_recent_first_without_duplicates() {
         let mut s = Settings::default();
@@ -2873,10 +3034,11 @@ mod tests {
             let retired = ["toolbar_icons_only", "test_without_steam"];
             let kept: Vec<_> =
                 old.into_iter().filter(|(n, _)| !retired.contains(&n.as_str())).collect();
-            // (Seven fields came after the file, Anti-aliasing, two from
+            // (Twelve fields came after the file, Anti-aliasing, two from
             // develop's Builders' asks, M5's W1's, 5.2.0's W6's Smooth
-            // scrolling, W7's Colored icons and W5's Show declarations in
-            // tips: written at their defaults, the rest as it was.)
+            // scrolling, W7's Colored icons, 5.5.0's six of Options › Test
+            // Module and W5's Show declarations in tips: written at their
+            // defaults, the rest as it was.)
             let (added, written): (Vec<_>, Vec<_>) = fields_of(&back)
                 .expect("fields")
                 .into_iter()
@@ -2888,6 +3050,12 @@ mod tests {
                 ("appearance_portrait", "false"),
                 ("no_smooth_scrolling", "false"),
                 ("colored_icons", "false"),
+                ("test_starts", "Game"),
+                ("test_command", "\"\""),
+                ("test_joins", "false"),
+                ("test_address", "\"\""),
+                ("test_password", "\"\""),
+                ("test_quick_start", "false"),
                 ("no_symbol_tips", "false"),
             ]
             .map(|(n, v)| (n.to_string(), v.to_string()));
@@ -2991,6 +3159,32 @@ mod tests {
         let merged: Settings =
             ron::from_str(&mine.saved_over(&started, &theirs.saved_text())).unwrap();
         assert_eq!(merged.areas_height, AreasHeight::Open);
+    }
+
+    /// The Outliner's fold: not written while unfolded (files stay as they
+    /// were), written and read back folded (RON and JSON), and merged with
+    /// another window's as the other layout settings are.
+    #[test]
+    fn outliner_folded_omits_unfolded_reads_back_and_merges() {
+        let started = Settings::default();
+        assert!(!started.saved_text().contains("outliner_folded"), "{}", started.saved_text());
+        let folded = Settings { outliner_folded: true, ..Default::default() };
+        let text = folded.saved_text();
+        assert!(text.contains("outliner_folded:true"), "{text}");
+        assert_eq!(Settings::read_fields(&text).unwrap(), (folded.clone(), Vec::new()));
+        let json = serde_json::to_string(&folded).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), folded);
+        // Another untouched window takes theirs; their unfolded (not
+        // written) is kept over this window's unchanged fold; this
+        // window's own wins.
+        let merged: Settings = ron::from_str(&started.saved_over(&started, &text)).unwrap();
+        assert!(merged.outliner_folded);
+        let merged: Settings =
+            ron::from_str(&folded.saved_over(&folded, &started.saved_text())).unwrap();
+        assert!(!merged.outliner_folded);
+        let merged: Settings =
+            ron::from_str(&folded.saved_over(&started, &started.saved_text())).unwrap();
+        assert!(merged.outliner_folded);
     }
 
     #[test]

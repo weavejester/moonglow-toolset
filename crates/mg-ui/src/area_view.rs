@@ -536,8 +536,10 @@ pub struct AreaView {
     places: std::collections::HashMap<(ObjectKind, usize), usize>,
     /// How high above the ground each object being moved stood as its
     /// drag began ([`AreaView::lift_of`]): asked of the walkmesh once a
-    /// drag, not every frame of it.
-    lifts: std::cell::RefCell<std::collections::HashMap<(ObjectKind, usize), f32>>,
+    /// drag, not every frame of it. By place in the model's objects, with
+    /// the object it was for (not a map: a drag of 5,000 hashed each one
+    /// each frame).
+    lifts: std::cell::RefCell<Vec<Option<Lift>>>,
     /// The outlines of tile-sized squares laid along the ground
     /// ([`AreaView::tile_outline`]), by the square's place: asked of the
     /// walkmesh once for the ground as it is, not every frame (every tile
@@ -545,13 +547,13 @@ pub struct AreaView {
     /// frame). And how many were laid (for tests).
     outlines: std::cell::RefCell<std::collections::HashMap<[u32; 3], std::sync::Arc<Vec<Vec3>>>>,
     outlines_laid: std::cell::Cell<u64>,
-    /// The selected tiles' outlines on screen as last drawn, and what for:
-    /// kept while the camera, the view's rect, the area and the tiles
-    /// selected stay as they were (`tile_select::overlay`; every tile of a
-    /// hilly area selected, 0.6 ms a frame at rest). And how many times
-    /// they were made (for tests).
-    pub(crate) tile_lines_kept:
-        std::cell::RefCell<Option<(TileLinesKey, std::sync::Arc<[egui::Shape]>)>>,
+    /// The selected tiles' outlines along the ground, in the area, as last
+    /// drawn into the picture, and what for: kept while the area and the
+    /// tiles selected stay as they were (`tile_select::selection_outline`;
+    /// the camera's turning moves them on the GPU: every tile of a hilly
+    /// area selected, put on screen each turning frame, took 0.8 to
+    /// 1.1 ms). And how many times they were made (for tests).
+    pub(crate) tile_lines_kept: std::cell::RefCell<Option<(TileLinesKey, TileLines)>>,
     pub tile_lines_made: std::cell::Cell<u64>,
     /// The model with a drag, Q and E's turning or Adjust Location
     /// applied to what they move, as the last frame drew it, and which of
@@ -613,7 +615,7 @@ pub struct AreaView {
     /// Counted up each time the area is read again or reloaded (its
     /// ground and its objects' walkmeshes may have changed): the walkmesh
     /// overlays' kept meshes are made again.
-    overlay_generation: u64,
+    pub(crate) overlay_generation: u64,
     /// The ground's walkmesh overlay as last made, and what for: kept
     /// while the camera, the view's rect and the area stay as they were.
     walk_mesh: Option<(OverlayKey, std::sync::Arc<egui::Mesh>)>,
@@ -624,20 +626,12 @@ pub struct AreaView {
     /// How many times the ground's and the objects' walkmesh overlays
     /// have been made (the tests' count of a kept one).
     pub overlay_builds: [u64; 2],
-    /// The boxes of the objects selected or marked as last drawn, and what
-    /// for: kept while the camera, the view's rect, the area, the
-    /// selection and the kinds shown stay as they were (made again every
-    /// frame of a drag, which poses what it moves).
-    boxes_kept: std::cell::RefCell<Option<(BoxesKey, std::sync::Arc<[egui::Shape]>)>>,
     /// The turning rings' lines on screen, kept for the view and the
     /// rings they were made for (`handles::selection`).
     #[allow(clippy::type_complexity)]
     rings_kept: std::cell::RefCell<
         Option<(OverlayKey, Vec<TurnRing>, std::sync::Arc<Vec<handles::RingLines>>)>,
     >,
-    /// How many times those boxes have been made (the tests' count of
-    /// kept ones).
-    pub box_builds: std::cell::Cell<u64>,
     /// What Adjust Location shows of its values, worked out for them and
     /// the model as it was (its revision and the overlays' generation):
     /// not worked out each frame of 5,000 chosen.
@@ -775,7 +769,7 @@ pub struct AreaView {
     pub pasted_shown: usize,
     /// The placed objects' particles, from frame to frame
     /// (`AreaScene::particles`).
-    particles: std::collections::HashMap<(usize, usize), mg_render::particles::Particles>,
+    particles: std::collections::HashMap<mg_area::SimKey, mg_render::particles::Particles>,
     /// How many particles were drawn last frame.
     pub particles_shown: usize,
     /// The blueprint about to be placed (dragged over the view, or chosen
@@ -856,16 +850,37 @@ pub struct AreaView {
     targets: Option<(Targets, egui::TextureId)>,
     /// What the picture in `targets` was drawn from, and when (`time`):
     /// while that stays as it is, the picture is kept, and drawn anew only
-    /// as the animations step ([`ANIMATION_STEP`]).
-    drawn: Option<(Drawn, f32)>,
+    /// as the animations step ([`AreaView::animation_step`]).
+    drawn: Option<(Drawn, f64)>,
     /// How many times the picture has been drawn.
     pub pictures: u64,
+    /// How long the GPU takes over the pictures, where it can say
+    /// ([`crate::gpu_timer`]); made with the first picture (`None` within:
+    /// the device takes no timestamps).
+    gpu_timer: Option<Option<crate::gpu_timer::GpuTimer>>,
+    /// A GPU time a picture takes, milliseconds, taken instead of the one
+    /// measured (for tests: a GPU that takes longer than it does).
+    #[doc(hidden)]
+    pub gpu_ms_given: Option<f32>,
+    /// The boxes of the objects selected or marked as last made
+    /// ([`object_boxes`]), and what for: kept while nothing they show
+    /// changes (made each frame something poses the objects).
+    boxes_kept: Option<(BoxesKey, PictureBoxes)>,
+    /// How many times those boxes have been made (the tests' count of
+    /// kept ones).
+    pub box_builds: u64,
+    /// How many times the posed copy of the model has been made anew
+    /// (`posed`: kept from frame to frame of a drag; the tests' count).
+    pub posed_builds: u64,
     /// The watch on what the GPU draws of it ([`mg_render::watch`]).
     pub watching: Watching,
     /// How many textures read apart the picture was drawn with
     /// ([`mg_render::Renderer::textures_read`]).
     textures_drawn: u64,
-    time: f32,
+    /// Seconds since it opened, as its animations count them: kept to the
+    /// microsecond for days, and given to the scene within the hour
+    /// ([`AreaView::clock`]).
+    time: f64,
     last_frame: Option<f64>,
     /// Where the view was last drawn, in points.
     pub rect: Rect,
@@ -899,6 +914,42 @@ struct Drawn {
     high_shadows: bool,
     /// The placed sounds' ranges drawn (Sound Ranges).
     sound_ranges: std::sync::Arc<Vec<SoundRange>>,
+    /// The boxes of the objects selected or marked, as posed
+    /// ([`object_boxes`]).
+    boxes: PictureBoxes,
+    /// The selected tiles' outlines (Select Tiles), and their width in
+    /// the picture's pixels.
+    tile_lines: Option<(TileLines, f32)>,
+}
+
+/// The boxes a picture is drawn with ([`object_boxes`]), shared with the
+/// list kept: the same list is the same at once (a pointer), at rest with
+/// 5,000 selected, and one made anew is compared by its boxes.
+#[derive(Debug, Clone, Default)]
+struct PictureBoxes(std::sync::Arc<[mg_render::BoxCopy]>);
+
+impl PartialEq for PictureBoxes {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0[..] == other.0[..]
+    }
+}
+
+/// What the boxes of the objects selected or marked were made for: the
+/// workspace's revision the area was read at and the overlays' generation
+/// (a variable's preview), the selection, the kinds shown, the boxes'
+/// two colors, the picture's pixels a point, whether a merchant's sign
+/// stands for a store (which objects draw, and their bounds) and where
+/// Adjust Location shows the objects it changes.
+#[derive(Clone, Debug, PartialEq)]
+struct BoxesKey {
+    revision: Option<u64>,
+    generation: u64,
+    selection: Vec<(ObjectKind, usize)>,
+    show: [bool; 9],
+    colors: (Color32, Color32),
+    ppp: f32,
+    merchant_signs: bool,
+    adjusted: crate::area_tools::Previewed,
 }
 
 /// A positional sound's distances as Sound Ranges draws them in the
@@ -918,7 +969,9 @@ struct SoundRange {
 /// step this often (the camera and what is dragged are drawn every
 /// frame). The picture costs far more than the rest of a frame, and a
 /// frame is drawn for every move of the pointer over a menu or key typed
-/// in a window in front of the area.
+/// in a window in front of the area. Where the GPU takes longer over a
+/// picture than a frame's budget, they step less often
+/// ([`AreaView::animation_step`]).
 const ANIMATION_STEP: f32 = 0.04;
 
 /// The area view's watch on what the GPU draws ([`mg_render::watch`]):
@@ -1234,7 +1287,35 @@ impl AreaView {
     /// no time passed: pictures of a view compared from run to run, where
     /// tiles animate (`frame_perf`'s `FRAME_SHOTS`).
     pub fn set_clock(&mut self, seconds: f32) {
-        (self.time, self.last_frame, self.drawn) = (seconds, None, None);
+        (self.time, self.last_frame, self.drawn) = (f64::from(seconds), None, None);
+    }
+
+    /// Its animations' clock as the scene takes it ([`mg_area::View::time`]):
+    /// the seconds since it opened, taken back by an hour
+    /// ([`mg_preview::play::REBASE`]) each time they reach one, as a
+    /// player's time is, so that a view kept open for days steps its
+    /// animations as finely as in its first hour (an `f32` of a day's
+    /// seconds keeps only a hundredth of a second). The tiles' and objects'
+    /// loops take one step at each hour, where an hour is no whole number
+    /// of their rounds.
+    pub fn clock(&self) -> f32 {
+        clock_of(self.time)
+    }
+
+    /// The boxes its last picture was drawn with (`mg_render::Scene::boxes`):
+    /// for the tests.
+    pub fn picture_boxes(&self) -> &[mg_render::BoxCopy] {
+        self.drawn.as_ref().map_or(&[], |(d, _)| &d.boxes.0)
+    }
+
+    /// Object `i` (its place in the model's objects) as the last frame
+    /// posed it (a drag, a key, a handle, Adjust Location), else as the
+    /// model has it: for the tests.
+    pub fn shown_object(&self, i: usize) -> Option<&mg_area::AreaObject> {
+        match &self.posed {
+            Some((posed, _)) => posed.objects.get(i),
+            None => self.model.as_ref()?.objects.get(i),
+        }
     }
 
     /// Whether its scene is on the GPU (its tiles' and objects' models).
@@ -1348,10 +1429,8 @@ impl AreaView {
             walk_mesh: None,
             object_walk_mesh: None,
             overlay_builds: [0; 2],
-            boxes_kept: Default::default(),
             rings_kept: Default::default(),
             previewed_kept: None,
-            box_builds: Default::default(),
             sound_ranges_kept: None,
             sound_rings: Vec::new(),
             tile_mode: false,
@@ -1432,6 +1511,11 @@ impl AreaView {
             targets: None,
             drawn: None,
             pictures: 0,
+            gpu_timer: None,
+            gpu_ms_given: None,
+            boxes_kept: None,
+            box_builds: 0,
+            posed_builds: 0,
             watching: Watching::default(),
             time: 0.0,
             last_frame: None,
@@ -1473,9 +1557,10 @@ impl AreaView {
         app: &Moonglow,
         o: &mg_area::AreaObject,
     ) -> Option<(Vec3, Vec3)> {
+        let clock = self.clock();
         let (scene, vp, game) =
             (self.scene.as_mut()?, app.viewport.as_ref()?, app.game.as_deref()?);
-        Some(scene.ghost(&vp.gpu, game, o, self.time, 1.0).1)
+        Some(scene.ghost(&vp.gpu, game, o, clock, 1.0).1)
     }
 
     /// The box of the area's object `i` (of its model's objects) in its
@@ -1623,6 +1708,14 @@ impl AreaView {
         let (Some(scene), Some(model)) = (&self.scene, &self.model) else { return Vec::new() };
         let view = mg_area::View { time: t, lit: true, animate: true, ..mg_area::View::of(model) };
         scene.scene(model, &view).lights
+    }
+
+    /// Where the picture last drawn put the player whose light Player's
+    /// Light gives (`View::player`: the start location as shown, and its
+    /// facing), if it did: for the tests.
+    #[doc(hidden)]
+    pub fn player_drawn(&self) -> Option<(Vec3, f32)> {
+        self.drawn.as_ref().and_then(|(d, _)| d.settings.player)
     }
 
     /// The placed object `index` of `kind` as a light with nothing to see
@@ -1810,20 +1903,12 @@ impl AreaView {
         (screen.len() == 4).then_some(screen)
     }
 
-    /// A tile-sized square's outline laid along the ground the pointer
-    /// picks, on screen: each edge in steps of half a metre, each step on
-    /// the ground a little inside the square, so that over a cliff or a
-    /// slope the outline follows the tile's own ground rather than cutting
-    /// straight across from corner to corner (on a cliff's corner turned
-    /// away from the view, a thin strip). `None` where a point is out of
-    /// view. A tile whose corners and middle are level is its four corners
-    /// (a large selection of flat tiles asks the ground no more than that).
-    pub(crate) fn square_along_ground(&self, x: f32, y: f32, z: f32) -> Option<Vec<Pos2>> {
-        // (The outline in the area is the ground's, kept while the ground
-        // is as it is; where it is on screen is the camera's, each frame.)
+    /// [`tile_outline`](Self::tile_outline), kept while the ground is as
+    /// it is.
+    pub(crate) fn tile_outline_kept(&self, x: f32, y: f32, z: f32) -> std::sync::Arc<Vec<Vec3>> {
         let key = [x, y, z].map(f32::to_bits);
         let kept = self.outlines.borrow().get(&key).cloned();
-        let outline = kept.unwrap_or_else(|| {
+        kept.unwrap_or_else(|| {
             let laid = std::sync::Arc::new(self.tile_outline(x, y, z));
             self.outlines_laid.set(self.outlines_laid.get() + 1);
             let mut outlines = self.outlines.borrow_mut();
@@ -1834,8 +1919,27 @@ impl AreaView {
             }
             outlines.insert(key, laid.clone());
             laid
-        });
-        outline.iter().map(|p| self.screen_pos(*p)).collect()
+        })
+    }
+
+    /// How often the animations step, seconds: [`ANIMATION_STEP`], longer
+    /// while the GPU takes more than a frame's budget over a picture
+    /// ([`crate::gpu_timer::animation_step`]).
+    pub fn animation_step(&self) -> f32 {
+        crate::gpu_timer::animation_step(ANIMATION_STEP, self.picture_gpu_ms())
+    }
+
+    /// How long the GPU takes over the view's pictures, milliseconds,
+    /// smoothed; `None` until one is timed, or where the device takes no
+    /// timestamps.
+    pub fn picture_gpu_ms(&self) -> Option<f32> {
+        self.gpu_ms_given.or_else(|| self.gpu_timer.as_ref()?.as_ref()?.smoothed)
+    }
+
+    /// How many pictures the GPU has timed (none where it takes no
+    /// timestamps).
+    pub fn pictures_timed(&self) -> u64 {
+        self.gpu_timer.as_ref().and_then(Option::as_ref).map_or(0, |t| t.read)
     }
 
     /// How many tile outlines were laid along the ground (for tests: not
@@ -1844,8 +1948,14 @@ impl AreaView {
         self.outlines_laid.get()
     }
 
-    /// [`square_along_ground`](Self::square_along_ground)'s points in the
-    /// area, before they are put on screen.
+    /// A tile-sized square's outline laid along the ground the pointer
+    /// picks, in the area: each edge in steps of half a metre, each step on
+    /// the ground a little inside the square, so that over a cliff or a
+    /// slope the outline follows the tile's own ground rather than cutting
+    /// straight across from corner to corner (on a cliff's corner turned
+    /// away from the view, a thin strip). A tile whose corners and middle
+    /// are level is its four corners (a large selection of flat tiles asks
+    /// the ground no more than that).
     pub fn tile_outline(&self, x: f32, y: f32, z: f32) -> Vec<Vec3> {
         const STEPS: usize = 20;
         let corners = tile_square(x, y, z);
@@ -1887,12 +1997,25 @@ impl AreaView {
     /// Where an object moved by `offset` stands: at the same height above
     /// the ground as before (on it, for most; creatures always on it).
     /// Outlines keep their height.
-    fn moved(&self, o: &mg_area::AreaObject, offset: Vec2) -> Vec3 {
+    /// (`i`: its place in the model's objects.)
+    fn moved(&self, i: usize, o: &mg_area::AreaObject, offset: Vec2) -> Vec3 {
         let to = o.position.truncate() + offset;
         let ground = self.ground.as_ref().filter(|_| !o.kind.has_outline());
         let Some(g) = ground else { return to.extend(o.position.z) };
-        let lift =
-            *(self.lifts.borrow_mut()).entry((o.kind, o.index)).or_insert_with(|| self.lift_of(o));
+        let lift = {
+            let mut lifts = self.lifts.borrow_mut();
+            if lifts.len() <= i {
+                lifts.resize(i + 1, None);
+            }
+            match lifts[i] {
+                Some((of, lift)) if of == (o.kind, o.index) => lift,
+                _ => {
+                    let lift = self.lift_of(o);
+                    lifts[i] = Some(((o.kind, o.index), lift));
+                    lift
+                }
+            }
+        };
         let near = o.position.z - lift;
         g.height(to, near).map_or(to.extend(o.position.z), |z| to.extend(z + lift))
     }
@@ -2628,9 +2751,12 @@ impl AreaView {
     /// more than one object selected): the middle of the box around where
     /// they stand.
     fn middle(&self, model: &AreaModel) -> Option<Vec2> {
+        if !self.turn_together || self.selection.len() < 2 {
+            return None;
+        }
         let at: Vec<Vec2> =
             self.selected_indices().map(|i| model.objects[i].position.truncate()).collect();
-        if !self.turn_together || at.len() < 2 {
+        if at.len() < 2 {
             return None;
         }
         let low = at.iter().copied().reduce(Vec2::min)?;
@@ -2738,7 +2864,12 @@ impl AreaView {
                 _ => {}
             }
         }
-        let middle = self.middle(model);
+        // (Only a turn goes about it: a move of 5,000 found where they all
+        // were for nothing, a fifth of its cost.)
+        let middle = match drag {
+            Drag::Turn { .. } => self.middle(model),
+            _ => None,
+        };
         // (An outline on its own turns about its middle, not its position.)
         let own = |o: &mg_area::AreaObject| o.kind.has_outline().then(|| pivot(o).truncate());
         // Q and E pressed while it is dragged: their turning with it, as
@@ -2772,7 +2903,7 @@ impl AreaView {
                     Drag::Move { offset, .. } if locked.is_some() => {
                         (i, (o.position.truncate() + offset).extend(o.position.z), o.rotation)
                     }
-                    Drag::Move { offset, .. } => (i, self.moved(o, offset), o.rotation),
+                    Drag::Move { offset, .. } => (i, self.moved(i, o, offset), o.rotation),
                     Drag::Turn { angle } | Drag::Spin { angle, .. } => (
                         i,
                         Self::turned_about(middle.or(own(o)), o.position, angle),
@@ -2914,7 +3045,8 @@ fn preview_variables(app: &mut Moonglow, view: &mut AreaView) {
         scene.update_objects(&vp.gpu, &game, model, &read);
     }
     view.drawn = None;
-    // (Their models changed with no edit: the boxes kept are made again.)
+    // (Their models changed with no edit: the overlays kept are made
+    // again, and the picture drawn with their boxes.)
     view.overlay_generation += 1;
     view.var_previewed = (wanted, revision);
 }
@@ -3271,6 +3403,19 @@ pub(crate) fn start_location(app: &mut Moonglow, area: ResRef) -> Option<(Vec3, 
     let p =
         Vec3::new(r.read(&ifo::MOD_ENTRY_X), r.read(&ifo::MOD_ENTRY_Y), r.read(&ifo::MOD_ENTRY_Z));
     Some((p, r.read(&ifo::MOD_ENTRY_DIR_Y).atan2(r.read(&ifo::MOD_ENTRY_DIR_X))))
+}
+
+/// The start location `start` (on the ground, in the view's area) as the
+/// view shows it: where it is being dragged to, or as Adjust Location
+/// has it, changed.
+fn start_shown(app: &Moonglow, view: &AreaView, start: Option<(Vec3, f32)>) -> Option<(Vec3, f32)> {
+    match view.drag {
+        Some(Drag::Start { at, facing, .. }) => Some((at, facing)),
+        _ => match app.adjust.as_ref().filter(|a| a.start && a.area == view.area) {
+            Some(a) => start.map(|s| crate::area_tools::previewed_start(a, s)),
+            None => start,
+        },
+    }
 }
 
 /// Brings the view to the start location, if it is in its area.
@@ -3829,8 +3974,12 @@ fn viewport(
             view.drawn = None;
         }
     }
+    // The player's light at the start location as it is shown (dragged,
+    // or as Adjust Location tries it out), with Player's Light on.
+    let player = app.settings.player_light.then(|| start_shown(app, view, start)).flatten();
     let settings = View {
-        time: view.time,
+        player,
+        time: view.clock(),
         night: view.night,
         fog: view.fog,
         lit: view.lit,
@@ -3847,7 +3996,15 @@ fn viewport(
             let size = ui.available_size().max(egui::vec2(32.0, 32.0));
             mg_area::Sight::of(&o.camera(), size.x / size.y)
         }),
+        // (Every object posed: the view poses its own only every
+        // `ANIMATION_STEP`, and a game client's sight is its camera's.)
+        sight: None,
         camera: fog_camera(view.orbit.map(|o| o.distance)),
+        // (The sky on the ground where the view looks: the orbit's target
+        // stands on it.)
+        ground: sky_ground(view.orbit),
+        // (No script runs in the editor: its own, the wallpaper's tint.)
+        script_uniforms: None,
     };
     // The grass far off, put together by chunks on a thread of its own
     // (drawn tile by tile until it is, the same tufts: the picture stays as
@@ -3878,7 +4035,8 @@ fn viewport(
     let (ghost_instances, ghost_box) =
         match (&ghost, view.scene.as_mut(), app.viewport.as_ref(), app.game.as_deref()) {
             (Some(o), Some(scene), Some(vp), Some(game)) => {
-                let (instances, bounds) = scene.ghost(&vp.gpu, game, o, view.time, GHOST_OPACITY);
+                let (instances, bounds) =
+                    scene.ghost(&vp.gpu, game, o, clock_of(view.time), GHOST_OPACITY);
                 // Outlined too, to stand out from what is around it.
                 (instances, Some((o.transform(), bounds)))
             }
@@ -3911,7 +4069,8 @@ fn viewport(
         (view.scene.as_mut(), app.viewport.as_ref(), app.game.as_deref())
     {
         for o in &pasted {
-            let (instances, bounds) = scene.ghost(&vp.gpu, game, o, view.time, GHOST_OPACITY);
+            let (instances, bounds) =
+                scene.ghost(&vp.gpu, game, o, clock_of(view.time), GHOST_OPACITY);
             ghost_instances.extend(instances);
             paste_boxes.push((o.model_transform(), bounds));
         }
@@ -3969,13 +4128,13 @@ fn viewport(
     let (w, h) = (w.clamp(16, 8192), h.clamp(16, 8192));
 
     let now = ui.input(|i| i.time);
-    let dt = view.last_frame.map_or(0.0, |last| (now - last) as f32).min(0.25);
+    let dt = view.last_frame.map_or(0.0, |last| now - last).min(0.25);
     view.time += dt;
     view.last_frame = Some(now);
 
     // The picture is kept while what it was drawn from stays as it is,
     // until the animations step.
-    let from = Drawn {
+    let mut from = Drawn {
         size: (w, h),
         orbit,
         settings: View { time: 0.0, ..settings },
@@ -3988,8 +4147,90 @@ fn viewport(
         shaders,
         high_shadows,
         sound_ranges: sound_ranges.clone(),
+        boxes: PictureBoxes::default(),
+        tile_lines: crate::tile_select::selection_lines(view).map(|l| (l, 2.0 * ppp)),
     };
-    let since = view.drawn.as_ref().map(|(_, at)| view.time - at);
+    // The scene, with the drag (or Adjust Location) applied to what it
+    // moves.
+    let (dragged, tilted, scaled) = (view.dragged(), view.tilted(), view.scaled());
+    let spawn = match view.drag {
+        Some(Drag::FaceSpawn { object, point, facing, .. }) => Some((object, point, Err(facing))),
+        Some(Drag::MoveSpawn { object, point, at, .. }) => Some((object, point, Ok(at))),
+        _ => None,
+    };
+    // (Where nothing but Adjust Location poses the objects: their boxes
+    // kept while its values rest. Not while a drag, a key or a handle
+    // poses what it moves.)
+    let kept_poses = (dragged.is_empty() && tilted.is_empty() && scaled.is_empty())
+        .then(|| spawn.is_none().then(|| adjusting.clone()))
+        .flatten();
+    let mut poses = adjusting.0;
+    poses.extend(dragged);
+    let mut visuals = adjusting.1;
+    visuals.extend(tilted);
+    visuals.extend(scaled);
+    // (A copy of the model kept from frame to frame, the objects posed
+    // set back and posed again: not the whole model copied every frame.)
+    let Some(model) = &view.model else { return };
+    let mut copy = view.posed.take();
+    if poses.is_empty() && visuals.is_empty() && spawn.is_none() {
+        copy = None;
+    } else {
+        if copy.is_none() {
+            view.posed_builds += 1;
+        }
+        let (posed, last) = copy.get_or_insert_with(|| (model.clone(), Vec::new()));
+        pose_kept(&mut posed.objects, last, &model.objects, &poses, &visuals, spawn);
+    }
+    let shown: &AreaModel = copy.as_ref().map_or(model, |(posed, _)| posed);
+    // The boxes of the objects selected or marked, as this frame poses
+    // them: drawn in the picture, over everything 3D (thousands of lines
+    // over the view took egui milliseconds a frame), and part of what
+    // the picture is drawn from, so that it is drawn again as they
+    // change. (A width in points is so many of the picture's pixels.)
+    // Kept while what they show stays as it was: 5,000 selected took 70
+    // to 110 us a frame to make at rest.
+    {
+        let scene = view.scene.as_ref().expect("checked above");
+        let colors = handles::Colors::of(&mg_uikit::tokens(ui.ctx()));
+        let same = |key: &BoxesKey| {
+            let adjusted = kept_poses.as_ref();
+            (key.revision, key.generation, key.show, key.colors, key.ppp, key.merchant_signs)
+                == (
+                    view.revision,
+                    view.overlay_generation,
+                    view.show,
+                    (colors.edge, colors.turn.0),
+                    ppp,
+                    scene.merchant_signs,
+                )
+                && key.selection == view.selection
+                && adjusted == Some(&key.adjusted)
+        };
+        from.boxes = match &view.boxes_kept {
+            Some((key, boxes)) if same(key) => boxes.clone(),
+            _ => {
+                let made = object_boxes(scene, shown, &view.selection, view.show, &colors, ppp);
+                let boxes = PictureBoxes(made.into());
+                view.box_builds += 1;
+                view.boxes_kept = kept_poses.clone().map(|adjusted| {
+                    let key = BoxesKey {
+                        revision: view.revision,
+                        generation: view.overlay_generation,
+                        selection: view.selection.clone(),
+                        show: view.show,
+                        colors: (colors.edge, colors.turn.0),
+                        ppp,
+                        merchant_signs: scene.merchant_signs,
+                        adjusted,
+                    };
+                    (key, boxes.clone())
+                });
+                boxes
+            }
+        };
+    }
+    let since = view.drawn.as_ref().map(|(_, at)| (view.time - at) as f32);
     // (Every texture the picture waited for read: drawn again now, not at
     // the next step.)
     let read_all = vp.renderer.drawn.textures_pending > 0
@@ -3999,7 +4240,7 @@ fn viewport(
         && !read_all
         && view.targets.as_ref().is_some_and(|(t, _)| t.size == (w, h))
         && view.drawn.as_ref().is_some_and(|(was, _)| *was == from)
-        && since.is_some_and(|s| (0.0..ANIMATION_STEP).contains(&s));
+        && since.is_some_and(|s| (0.0..view.animation_step()).contains(&s));
     // (Textures read apart since the picture was drawn: shown at the next
     // step, a frame asked for then.)
     if kept
@@ -4008,58 +4249,35 @@ fn viewport(
             || vp.renderer.drawn.textures_pending > 0
             || vp.renderer.drawn.volumes_pending > 0)
     {
-        crate::jobs::repaint_in(ui.ctx(), f64::from(ANIMATION_STEP - s));
+        crate::jobs::repaint_in(ui.ctx(), f64::from(view.animation_step() - s));
     }
 
-    // The scene, with the drag (or Adjust Location) applied to what it
-    // moves.
-    let (dragged, tilted, scaled) = (view.dragged(), view.tilted(), view.scaled());
-    let spawn = match view.drag {
-        Some(Drag::FaceSpawn { object, point, facing, .. }) => Some((object, point, Err(facing))),
-        Some(Drag::MoveSpawn { object, point, at, .. }) => Some((object, point, Ok(at))),
-        _ => None,
-    };
-    let kept_poses = (dragged.is_empty() && tilted.is_empty() && scaled.is_empty())
-        .then(|| spawn.is_none().then(|| adjusting.clone()))
-        .flatten();
-    let mut poses = adjusting.0;
-    poses.extend(dragged);
-    let mut visuals = adjusting.1;
-    visuals.extend(tilted);
-    visuals.extend(scaled);
     let paint_instances = if !kept && !painted.is_empty() {
         let scene = view.scene.as_mut().expect("checked above");
         let mut out = Vec::new();
         for o in painted.iter() {
-            let (instances, _) = scene.ghost(&vp.gpu, game, o, view.time, GHOST_OPACITY);
+            let (instances, _) = scene.ghost(&vp.gpu, game, o, clock_of(view.time), GHOST_OPACITY);
             out.extend(instances);
         }
         out
     } else {
         Vec::new()
     };
-    // (A copy of the model kept from frame to frame, the objects posed
-    // set back and posed again: not the whole model copied every frame.)
-    let Some(model) = &view.model else { return };
-    let mut copy = view.posed.take();
-    if poses.is_empty() && visuals.is_empty() && spawn.is_none() {
-        copy = None;
-    } else {
-        let (posed, last) = copy.get_or_insert_with(|| (model.clone(), Vec::new()));
-        pose_kept(&mut posed.objects, last, &model.objects, &poses, &visuals, spawn);
-    }
-    let shown: &AreaModel = copy.as_ref().map_or(model, |(posed, _)| posed);
     vp.size_targets(&mut view.targets, w, h);
     let (targets, id) = view.targets.as_ref().expect("made above");
     if !kept {
         let scene = view.scene.as_ref().expect("checked above");
         let mut frame = scene.scene_hiding(shown, &settings, &hidden);
         frame.environment.clock = clock;
+        frame.boxes = from.boxes.0.to_vec();
+        if let Some((lines, width)) = &from.tile_lines {
+            frame.outlines.push(crate::tile_select::outline(lines, *width));
+        }
         // Flames, sparks and portals: with the animations (they need
         // frames), moved on by the time since they were last drawn.
         if settings.animate {
             let camera = orbit.camera().view();
-            let step = since.map_or(dt, |s| s.clamp(0.0, 0.25));
+            let step = since.map_or(dt as f32, |s| s.clamp(0.0, 0.25));
             let sims = &mut view.particles;
             let (particles, chunks) =
                 scene.particles_and_chunks(shown, &settings, sims, step, camera);
@@ -4099,25 +4317,32 @@ fn viewport(
         // frame.)
         vp.renderer.game_shaders = from.shaders;
         vp.renderer.shadow_volumes = from.high_shadows;
-        // (The game's programs made while the view goes on, Moonglow's own
-        // shader drawing until they are: no frame waits on them. The view
-        // is drawn again as the animations step, and when one is ready.)
-        vp.renderer.game_background = true;
-        // (Textures met for the first time read apart, where the window is
-        // kept going: a large area's took seconds. A model shows once its
-        // textures are read.)
-        vp.renderer.textures_apart = background;
-        // (And the casters' stencil volumes made apart: a large area's
-        // first frame with High made them for 20 ms. A caster casts its
-        // shadow once its volume is made.)
-        vp.renderer.volumes_apart = background;
+        // (As a view drawn again and again, `Renderer::for_view`: the game's
+        // programs made while the view goes on, Moonglow's own shader
+        // drawing until they are, so no frame waits on them; the view is
+        // drawn again as the animations step, and when one is ready. Where
+        // the window is kept going, textures met for the first time read
+        // apart (a large area's took seconds; a model shows once its
+        // textures are read) and the casters' stencil volumes made apart (a
+        // large area's first frame with High made them for 20 ms; a caster
+        // casts once its volume is made).)
+        vp.renderer.set_for_view(background);
         if background && let Some(game) = &game_arc {
             let from = vp.textures_from(game);
             vp.renderer.read_textures_apart(&vp.gpu, Some(from));
         }
         // (With the targets' framebuffer copies: shiny water by the
         // game's `fswater`.)
+        // (Timed by the GPU where it can say: the animations step less
+        // often while a picture costs more than a frame.)
+        let timer = view.gpu_timer.get_or_insert_with(|| crate::gpu_timer::GpuTimer::new(&vp.gpu));
+        if let Some(t) = timer.as_mut() {
+            t.begin(&vp.gpu, &mut vp.renderer);
+        }
         vp.renderer.render_targets(&vp.gpu, &game.resman, &frame, &camera, targets);
+        if let Some(t) = timer.as_mut() {
+            t.end(&vp.gpu, &mut vp.renderer);
+        }
         // (The watch: a look at what was drawn, now and then.)
         let failed = scene.failed_tiles(shown, &hidden);
         let ground = view.ground.as_ref();
@@ -4157,7 +4382,6 @@ fn viewport(
         door_arrows: !app.settings.no_door_arrows,
         ghost_box,
         paste_boxes,
-        kept_poses,
     };
     // The start location where it is being dragged to.
     let start = match view.drag {
@@ -4167,11 +4391,7 @@ fn viewport(
         _ if app.palette.placing_start && clicks_place(app) => {
             view.pointer_over(ui).and_then(|p| view.area_point(p)).map(|at| (at, view_facing(view)))
         }
-        // As Adjust Location has it, changed.
-        _ => match app.adjust.as_ref().filter(|a| a.start && a.area == view.area) {
-            Some(a) => start.map(|s| crate::area_tools::previewed_start(a, s)),
-            None => start,
-        },
+        _ => start_shown(app, view, start),
     };
     overlays(ui, view, shown, start, app.object_clip.as_ref(), door_brush, marks);
     sound_range_overlay(ui, view, shown, &sound_ranges);
@@ -4223,7 +4443,8 @@ fn viewport(
     // window is gone back to: a toolset left open drew 25 pictures a
     // second that no one looked at, an integrated GPU's every moment).
     if animates_now(ui, app.settings.animate_unfocused, view.drawn.is_some(), pending) {
-        let due = view.drawn.as_ref().map_or(0.0, |(_, at)| ANIMATION_STEP - (view.time - at));
+        let step = view.animation_step();
+        let due = view.drawn.as_ref().map_or(0.0, |(_, at)| step - (view.time - at) as f32);
         // (Due already, or the clock odd: at once.)
         match crate::jobs::wait(f64::from(due.min(1.0))) {
             Some(after) => ui.ctx().request_repaint_after(after),
@@ -4302,7 +4523,7 @@ fn minimap_overlay(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView) {
         map_painter.circle_filled(at, 3.5, Color32::WHITE);
         map_painter.circle_stroke(at, 3.5, Stroke::new(1.0, Color32::BLACK));
     }
-    let id = ui.id().with(("minimap", view.area));
+    let id = ui.scope_id().with(("minimap", view.area));
     // (Not focusable: a click on the map leaves the keys to the view.)
     let r = ui.interact(rect, id, egui::Sense::CLICK | egui::Sense::DRAG);
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4425,31 +4646,29 @@ impl OverlayKey {
     }
 }
 
-/// What the selected tiles' outlines were made for: as [`OverlayKey`],
-/// and the workspace's revision the area was read at and the tiles.
+/// How high above the ground an object being moved stood as its drag
+/// began, and the object (kind, index) it was for ([`AreaView::lifts`]).
+type Lift = ((ObjectKind, usize), f32);
+
+/// What the selected tiles' outlines were made for: the area as read
+/// ([`AreaView::overlay_generation`]), the workspace's revision it was
+/// read at and the tiles.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TileLinesKey {
-    pub(crate) at: OverlayKey,
+    pub(crate) generation: u64,
     pub(crate) revision: Option<u64>,
     pub(crate) tiles: Vec<(u32, u32)>,
 }
 
-/// What the boxes of the objects selected or marked were made for: as
-/// [`OverlayKey`], and the workspace's revision the area was read at, the
-/// selection, the kinds shown, the boxes' two colors and where Adjust
-/// Location shows what it changes.
-#[derive(Clone, Debug, PartialEq)]
-struct BoxesKey {
-    at: OverlayKey,
-    revision: Option<u64>,
-    selection: Vec<(ObjectKind, usize)>,
-    show: [bool; 9],
-    colors: (Color32, Color32),
-    /// Whether a merchant's sign stands for it (which objects draw, and
-    /// their bounds).
-    merchant_signs: Option<bool>,
-    /// Where Adjust Location shows the objects it changes.
-    poses: crate::area_tools::Previewed,
+/// The selected tiles' outlines a picture is drawn with: the same lines
+/// are the same at once (a pointer, kept while their key rests).
+#[derive(Debug, Clone)]
+pub(crate) struct TileLines(pub(crate) std::sync::Arc<[[Vec3; 2]]>);
+
+impl PartialEq for TileLines {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0[..] == other.0[..]
+    }
 }
 
 /// What the objects' walkmesh overlay was made for: as [`OverlayKey`],
@@ -4981,16 +5200,103 @@ struct Marks {
     answers: bool,
     /// The start location as a press takes it (on the ground under it).
     press_start: Option<(Vec3, f32)>,
-    /// Where Adjust Location shows the objects it changes, where nothing
-    /// else poses them (none at all while it is closed): the boxes kept
-    /// while it rests. `None` while a drag, a key or a handle poses them.
-    kept_poses: Option<crate::area_tools::Previewed>,
 }
 
 /// The width of a selected outline drawn in its own color (an
 /// encounter's Outline color), over the dark edge: a point wider than an
 /// outline unselected, so the selection shows by width and edge alone.
 const OWN_SELECTED_WIDTH: f32 = 2.5;
+
+/// Which objects of the selection `selection` are selected, by kind and
+/// place (a set of 5,000 was hashed each frame a drag posed them).
+fn chosen_of(selection: &[(ObjectKind, usize)]) -> [Vec<bool>; ObjectKind::ALL.len()] {
+    let mut chosen: [Vec<bool>; ObjectKind::ALL.len()] = Default::default();
+    for &(kind, index) in selection {
+        let of = &mut chosen[kind.index()];
+        if of.len() <= index {
+            of.resize(index + 1, false);
+        }
+        of[index] = true;
+    }
+    chosen
+}
+
+/// Whether an object of `kind` (of a kind shown) has a box: selected, or
+/// a marker's where the scene does not draw it (`in_scene`). Not an
+/// outline (drawn as it is), nor a waypoint or a store left undrawn,
+/// which is an arrow over the view while it is not selected.
+fn has_box(kind: ObjectKind, selected: bool, in_scene: bool) -> bool {
+    !kind.has_outline() && (selected || (!in_scene && !kind.has_arrow()))
+}
+
+/// A marker's box's color, by its object's kind.
+fn marker_color(kind: ObjectKind) -> Color32 {
+    match kind {
+        ObjectKind::Waypoint => Color32::from_rgb(90, 170, 255),
+        ObjectKind::Sound => Color32::from_rgb(240, 220, 80),
+        ObjectKind::Store => Color32::from_rgb(120, 220, 120),
+        _ => Color32::from_rgb(230, 70, 70),
+    }
+}
+
+/// The boxes of `shown`'s objects of the kinds shown (`show`) that have
+/// one ([`has_box`]), for the picture (`mg_render::Scene::boxes`): each
+/// round its model as `scene` draws it, posed where `shown` has it; a
+/// marker's in its kind's color 1.5 points wide, those of `selection` in
+/// the selection's color, thin over a dark edge, as the handles have
+/// them (`colors`); drawn after the markers' (their lines over them).
+/// `ppp`: so many of the picture's pixels a point; every line at least
+/// a pixel wide, the dark edge two wider than the line.
+fn object_boxes(
+    scene: &AreaScene,
+    shown: &AreaModel,
+    selection: &[(ObjectKind, usize)],
+    show: [bool; 9],
+    colors: &handles::Colors,
+    ppp: f32,
+) -> Vec<mg_render::BoxCopy> {
+    // (At least a pixel of the picture wide: under one the renderer draws
+    // a pixel that much fainter, and at a lower Area view resolution the
+    // boxes faded. The owner's ruling of 26 November.)
+    let stroke = |s: Stroke| {
+        let color = s.color.to_srgba_unmultiplied().map(|c| f32::from(c) / 255.0);
+        mg_render::BoxStroke { width: (s.width * ppp).max(1.0), color }
+    };
+    let (edge, line) = handles::box_strokes(colors);
+    let (mut edge, line) = (stroke(edge), stroke(line));
+    // (The dark edge a pixel wider than the line on each side, however
+    // small the picture: it shows either side of it.)
+    edge.width = edge.width.max(line.width + 2.0);
+    let chosen = chosen_of(selection);
+    let (mut markers, mut selected) = (Vec::new(), Vec::with_capacity(selection.len()));
+    for (i, o) in shown.objects.iter().enumerate() {
+        if !show[o.kind.index()] {
+            continue;
+        }
+        let picked = chosen[o.kind.index()].get(o.index).copied().unwrap_or(false);
+        if !has_box(o.kind, picked, scene.draws(shown, i)) {
+            continue;
+        }
+        let (min, max) = scene.bounds(shown, i);
+        let transform = o.model_transform()
+            * glam::Mat4::from_translation(min)
+            * glam::Mat4::from_scale(max - min);
+        // (Nowhere to draw one placed at no number, from a GIT's broken
+        // values: and a box unequal to itself would draw the picture
+        // again every frame, its key never the same.)
+        if !transform.is_finite() {
+            continue;
+        }
+        if picked {
+            selected.push(mg_render::BoxCopy { transform, line, edge: Some(edge) });
+        } else {
+            let line = stroke(Stroke::new(1.5, marker_color(o.kind)));
+            markers.push(mg_render::BoxCopy { transform, line, edge: None });
+        }
+    }
+    markers.extend(selected);
+    markers
+}
 
 /// Markers for objects without models, outlines, the grid, the start
 /// location and the selection, drawn over the view.
@@ -5041,47 +5347,7 @@ fn overlays(
         }
     };
     let scene = view.scene.as_ref();
-    // (Which are selected, by kind and place: a set of 5,000 hashed each
-    // frame a drag poses them.)
-    let mut chosen: [Vec<bool>; ObjectKind::ALL.len()] = Default::default();
-    for &(kind, index) in &view.selection {
-        let of = &mut chosen[kind.index()];
-        if of.len() <= index {
-            of.resize(index + 1, false);
-        }
-        of[index] = true;
-    }
-    // (The boxes kept from a frame before, where what they show is as it
-    // was: 5,000 objects selected, their boxes took 3 ms a frame at rest.
-    // Not while a drag, a key or a handle poses the objects it moves.)
-    let boxes_key = OverlayKey::of(view).zip(marks.kept_poses.as_ref()).map(|(at, _)| BoxesKey {
-        at,
-        revision: view.revision,
-        selection: Vec::new(),
-        show: view.show,
-        colors: (colors.edge, colors.turn.0),
-        merchant_signs: view.scene.as_ref().map(|s| s.merchant_signs),
-        poses: Default::default(),
-    });
-    let kept_boxes = boxes_key.as_ref().and_then(|key| {
-        let kept = view.boxes_kept.borrow();
-        let (was, shapes) = kept.as_ref()?;
-        let same = (was.at, was.revision, was.show, was.colors, was.merchant_signs)
-            == (key.at, key.revision, key.show, key.colors, key.merchant_signs)
-            && was.selection == view.selection
-            && Some(&was.poses) == marks.kept_poses.as_ref();
-        same.then(|| shapes.clone())
-    });
-    // (The boxes' edges, painted together after the objects are gone
-    // through: the selected ones' dark edges, then their lines, over the
-    // markers'.)
-    let mut boxes: Vec<([Pos2; 2], Stroke)> = Vec::new();
-    // (Twelve edges a box: grown edge by edge, 5,000 boxes' were copied
-    // again and again.)
-    let room = if kept_boxes.is_none() { 12 * view.selection.len() } else { 0 };
-    let (mut selected_edges, mut selected_lines) =
-        (Vec::with_capacity(room), Vec::with_capacity(room));
-    boxes.reserve(3 * room);
+    let chosen = chosen_of(&view.selection);
     for (i, o) in shown.objects.iter().enumerate() {
         if !view.show[o.kind.index()] {
             continue;
@@ -5244,51 +5510,7 @@ fn overlays(
                 }
             }
         }
-        let marker = !in_scene;
-        if (marker || selected) && kept_boxes.is_none() {
-            let (min, max) = match scene {
-                Some(s) => s.bounds(shown, i),
-                None => mg_area::pick::marker_bounds(o.kind),
-            };
-            let color = match o.kind {
-                ObjectKind::Waypoint => Color32::from_rgb(90, 170, 255),
-                ObjectKind::Sound => Color32::from_rgb(240, 220, 80),
-                ObjectKind::Store => Color32::from_rgb(120, 220, 120),
-                _ => Color32::from_rgb(230, 70, 70),
-            };
-            let (t, eye) = (o.model_transform(), camera.as_ref().zip(to_screen.as_ref()));
-            let edges = box_edges_on_screen(eye, t, min, max, segment).into_iter().flatten();
-            if selected {
-                // (Thin, over a dark edge: the handles lead.)
-                let (dark, lines) = handles::box_lines(edges, &colors);
-                selected_edges.extend(dark);
-                selected_lines.extend(lines);
-            } else {
-                let stroke = Stroke::new(1.5, color);
-                boxes.extend(edges.map(|points| (points, stroke)));
-            }
-        }
     }
-    let shapes = kept_boxes.unwrap_or_else(|| {
-        boxes.extend(selected_edges);
-        boxes.extend(selected_lines);
-        // (Painted together: one at a time, each of thousands took the
-        // window's lock; and past some eighty boxes as one mesh.)
-        let shapes: std::sync::Arc<[egui::Shape]> = if boxes.len() > BOXES_MESHED {
-            std::sync::Arc::new([egui::Shape::mesh(lines_mesh(&boxes))])
-        } else {
-            let lines = boxes.into_iter();
-            lines.map(|(points, stroke)| egui::Shape::LineSegment { points, stroke }).collect()
-        };
-        if let (Some(mut key), Some(poses)) = (boxes_key, &marks.kept_poses) {
-            key.selection.clone_from(&view.selection);
-            key.poses.clone_from(poses);
-            *view.boxes_kept.borrow_mut() = Some((key, shapes.clone()));
-        }
-        view.box_builds.set(view.box_builds.get() + 1);
-        shapes
-    });
-    painter.extend(shapes.iter().cloned());
     if view.pasting
         && let Some(clip) = clip
         && let Some(at) = hover.and_then(|p| view.area_point(p))
@@ -6438,7 +6660,7 @@ fn camera_input(
     let rect = view.rect;
     // The keys drive the area view the pointer was in last, wherever the
     // pointer is now (over the palette, the module tree).
-    let last = egui::Id::new("area-view-camera-keys");
+    let last = egui::Id::unique("area-view-camera-keys");
     if response.hovered() {
         ui.data_mut(|d| d.insert_temp(last, view.area));
     }
@@ -6838,32 +7060,6 @@ const BOX_EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-/// The edges of the box `min` to `max` posed by `t` on screen, as
-/// `segment` puts each (cut where it passes behind the eye): where all
-/// eight corners are in front of the near plane (`eye`: the camera and
-/// what puts points on screen), the corners put on screen once rather
-/// than each edge's two ends (the boxes of thousands selected were
-/// worked out anew each frame of a drag).
-fn box_edges_on_screen(
-    eye: Option<(&Camera, &Projector)>,
-    t: glam::Mat4,
-    min: Vec3,
-    max: Vec3,
-    segment: impl Fn(Vec3, Vec3) -> Option<[Pos2; 2]>,
-) -> [Option<[Pos2; 2]>; 12] {
-    let c = mg_render::box_corners(min, max).map(|p| t.transform_point3(p));
-    if let Some((camera, to_screen)) = eye
-        && c.iter().all(|p| mg_area::pick::depth(camera, *p) - camera.near >= 0.0)
-    {
-        let on = c.map(|p| to_screen.at(p));
-        if on.iter().all(Option::is_some) {
-            let on = on.map(Option::unwrap_or_default);
-            return BOX_EDGES.map(|(a, b)| Some([on[a], on[b]]));
-        }
-    }
-    BOX_EDGES.map(|(a, b)| segment(c[a], c[b]))
-}
-
 /// The farthest the game's camera stands from the player (metres; the
 /// camera as a player enters, NWScript's SetCameraFacing): the view's fog
 /// is measured from that near its target.
@@ -6878,9 +7074,18 @@ const GAME_CAMERA: f32 = mg_area::GAME_CAMERA;
 /// `View::camera` wants the distance as the game keeps it (a script's
 /// `SetCameraFacing` distance); the orbit's is an eye's, which the game's
 /// fitted cameras put a little nearer (19 m for its 20, 11 for 12, 5.0
-/// for 5.5). With no rule between them the orbit's is taken as it is:
-/// the fog starts up to a metre nearer than the game's would for the
-/// camera that draws the same picture.
+/// for 5.5, fitted with a field of view of 48; at the client's 45 a
+/// script's camera stands at its distance as given: `docs/findings.md`,
+/// "The skybox's height and a script's camera"). The orbit's is taken as
+/// it is.
+/// The ground the skybox stands on in the view ([`View::ground`]): the
+/// height of the orbit's target, which stands on the ground where the
+/// view looks, as the client stands the sky on its player's ground; 0
+/// with no orbit yet.
+fn sky_ground(orbit: Option<Orbit>) -> f32 {
+    orbit.map_or(0.0, |o| o.target.z)
+}
+
 fn fog_camera(distance: Option<f32>) -> f32 {
     distance.map_or(GAME_CAMERA, |d| d.min(GAME_CAMERA))
 }
@@ -7924,7 +8129,7 @@ fn arrange_selection(
         .zip(after)
         .map(|(&i, (xy, r))| {
             let o = &model.objects[i];
-            let position = view.moved(o, xy - o.position.truncate());
+            let position = view.moved(i, o, xy - o.position.truncate());
             (i, position, if faces(o.kind) { r } else { o.rotation })
         })
         .collect();
@@ -7958,12 +8163,12 @@ fn set_locked(
     }
 }
 
-/// The context menu of the selection: Preview, Adjust Location, Position
-/// (the drops, Random Facing), what the object's type offers (Aurora's
-/// `pmViewerArea`), Reuse, Delete, the start location and Test (from
-/// here); last, as in Aurora, Variables and Properties. Runs of related
-/// commands are submenus of one level, as the wide header's Shadows and
-/// Walkmesh keep theirs behind one button.
+/// The context menu of the selection: Preview, Find in Palette, Adjust
+/// Location, Position (the drops, Random Facing), what the object's type
+/// offers (Aurora's `pmViewerArea`), Reuse, Delete, the start location
+/// and Test (from here); last, as in Aurora, Variables and Properties.
+/// Runs of related commands are submenus of one level, as the wide
+/// header's Shadows and Walkmesh keep theirs behind one button.
 fn context_menu(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui) {
     let single = match view.selection.as_slice() {
         [one] => Some(*one),
@@ -7976,6 +8181,7 @@ fn context_menu(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui) {
         Some(why) => {
             mg_uikit::menu_note(ui, format!("{why}: read-only here"));
             preview_item(app, view, ui, single);
+            find_item(app, view, ui, single);
         }
         None => editing_items(app, view, ui, single),
     }
@@ -8027,6 +8233,28 @@ fn preview_item(
     }
 }
 
+/// The context menu's Find in Palette: the blueprint the object selected
+/// was made from, shown in the Palette (`palette_view::find_in_palette`).
+/// For one object at a time: left out with several selected, as the
+/// module tree's menu leaves it (a menu no longer than it was, which the
+/// least window has room for).
+fn find_item(
+    app: &mut Moonglow,
+    view: &AreaView,
+    ui: &mut egui::Ui,
+    single: Option<(ObjectKind, usize)>,
+) {
+    if let Some((kind, index)) = single
+        && ui
+            .button("Find in Palette")
+            .on_hover_text("Show the blueprint it was made from in the palette")
+            .clicked()
+    {
+        crate::palette_view::find_placed_in_palette(app, view.area, kind, index);
+        ui.close();
+    }
+}
+
 /// The context menu's items of an area that may be changed, Properties
 /// aside: the tile's, the selection's, where it was opened, the plugins'.
 fn editing_items(
@@ -8040,6 +8268,7 @@ fn editing_items(
         crate::tile_select::ground_items(app, view, ui, t);
     }
     preview_item(app, view, ui, single);
+    find_item(app, view, ui, single);
     let any = !view.selection.is_empty();
     let start = view.start_is_selected().then(|| start_location(app, view.area)).flatten();
     // (Adjust Location…, the start location's too, at the top as in
@@ -8614,7 +8843,7 @@ fn start_field(label: &str, value: Value) -> mg_edit::Edit {
     }
 }
 
-fn start_at(at: Vec3) -> [mg_edit::Edit; 3] {
+pub(crate) fn start_at(at: Vec3) -> [mg_edit::Edit; 3] {
     [
         start_field("Mod_Entry_X", Value::Float(at.x)),
         start_field("Mod_Entry_Y", Value::Float(at.y)),
@@ -9391,9 +9620,35 @@ pub(crate) fn objects_moved(app: &mut Moonglow, moved: &crate::blueprint::follow
     }
 }
 
+/// [`AreaView::clock`] of `seconds` since the view opened.
+fn clock_of(seconds: f64) -> f32 {
+    (seconds % f64::from(mg_preview::play::REBASE)) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The view's clock kept for days steps as finely as in its first
+    /// hour: a frame's step at 144 frames a second moves it a frame on
+    /// (an `f32` of three days' seconds moved by a 64th of a second at
+    /// best), and within the first hour it is the seconds themselves, the
+    /// pictures of a view as before.
+    #[test]
+    fn the_area_view_s_clock_kept_for_days_stays_fine() {
+        let frame = 1.0 / 144.0;
+        assert_eq!(clock_of(1234.5), 1234.5);
+        let mut seconds = 3.0 * 86_400.0 + 0.25;
+        let f32_step = (seconds as f32 + frame as f32) - seconds as f32;
+        assert!(f32_step == 0.0 || (f32_step - frame as f32).abs() > 0.001, "{f32_step}");
+        for _ in 0..4 {
+            let before = clock_of(seconds);
+            seconds += frame;
+            let step = clock_of(seconds) - before;
+            assert!((step - frame as f32).abs() < 1e-5, "a frame on: {step}");
+        }
+        assert!(clock_of(seconds) < mg_preview::play::REBASE);
+    }
 
     /// The module tree's Go To (or Adjust Location) on several objects
     /// holds them by their places until the area's view is ready, which
@@ -9796,6 +10051,11 @@ mod tests {
         // near as the view (`fog_camera`: the area gives it).
         assert_eq!(view_fog(city, 15.0), city);
         assert_eq!(fog_camera(Some(15.0)), 15.0);
+        // The sky on the ground the orbit looks at (a raised tile's 5 m).
+        let raised =
+            Orbit { target: Vec3::new(5.0, 5.0, 5.0), yaw: 0.0, pitch: 0.5, distance: 20.0 };
+        assert_eq!(sky_ground(Some(raised)), 5.0);
+        assert_eq!(sky_ground(None), 0.0);
         assert_eq!(fog_camera(Some(60.0)), GAME_CAMERA);
         assert_eq!(fog_camera(None), GAME_CAMERA);
         assert_eq!(view_fog(city, GAME_CAMERA), city);
@@ -9803,49 +10063,5 @@ mod tests {
         // as the game shows a player 20 m from its camera.
         let far = view_fog(city, 60.0);
         assert_eq!((far.start, far.end, far.color), (35.0, 85.0, city.color));
-    }
-
-    /// A box's edges on screen are where each edge cut at the near plane
-    /// would put them (`AreaView::screen_segment`), its corners put on
-    /// screen once where all are in front of the eye or each edge cut where
-    /// not.
-    #[test]
-    fn box_edges_are_put_on_screen_as_segments_are() {
-        let mut view = AreaView::new(ResRef::EMPTY);
-        view.rect = Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(800.0, 500.0));
-        let orbit =
-            Orbit { target: Vec3::new(50.0, 50.0, 0.0), yaw: 0.7, pitch: 0.2, distance: 12.0 };
-        view.orbit = Some(orbit);
-        let camera = view.camera().unwrap();
-        let to_screen = view.projector().unwrap();
-        let mut seed = 9u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 40) as f32 / (1u64 << 24) as f32
-        };
-        let (mut whole, mut cut) = (0, 0);
-        for _ in 0..2000 {
-            let at = camera.eye + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * 60.0;
-            let t = glam::Mat4::from_rotation_translation(
-                glam::Quat::from_rotation_z(next() * 6.0),
-                at,
-            );
-            let (min, max) = (-Vec3::splat(next() * 3.0), Vec3::splat(next() * 3.0 + 0.1));
-            let segment = |a: Vec3, b: Vec3| view.screen_segment(a, b);
-            let edges = box_edges_on_screen(Some((&camera, &to_screen)), t, min, max, segment);
-            let each: Vec<_> = box_edges(t, min, max).map(|(a, b)| segment(a, b)).collect();
-            assert_eq!(&edges[..], &each[..], "{t:?} {min:?} {max:?}");
-            let corners = mg_render::box_corners(min, max).map(|p| t.transform_point3(p));
-            match corners
-                .iter()
-                .filter(|p| mg_area::pick::depth(&camera, **p) >= camera.near)
-                .count()
-            {
-                8 => whole += 1,
-                0 => {}
-                _ => cut += 1,
-            }
-        }
-        assert!(whole > 100 && cut > 20, "both ways tried: {whole} whole, {cut} cut");
     }
 }

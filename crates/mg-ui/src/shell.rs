@@ -864,6 +864,8 @@ impl Panel {
             Panel::TileProperties | Panel::Properties => {
                 brings.has(self) || brings.window_has(self)
             }
+            // (Hidden by View › Reference Pane: a builder's request.)
+            Panel::Reference if app.settings.hide_script_reference => false,
             Panel::Reference
             | Panel::Help
             | Panel::Compiler
@@ -2141,17 +2143,31 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
         false => app.panes_dropped.insert(owner.clone()),
     };
     if !right.is_empty() && fits {
-        let (least, most) = match halves && room < 2.0 * RIGHT_DOCK_LEAST {
-            true => {
-                let half = (room / 2.0).floor();
-                (half, half)
-            }
-            false => (RIGHT_DOCK_LEAST, (room * 0.6).max(RIGHT_DOCK_LEAST)),
+        // (A script's Reference narrows further than the docks' least, its
+        // names cut short: a builder's report on 5.5.0, held to the
+        // longest of them. It still opens at the docks' least, Jasperre's
+        // ruling on its thinness.)
+        let pane_least = match tab {
+            crate::Tab::Script(_) => SCRIPT_PANE_LEAST,
+            _ => RIGHT_DOCK_LEAST,
+        };
+        // (In a window too small for two of the docks' least, at most
+        // half of it, so the editor keeps the other half; at half where
+        // half is under the pane's least.)
+        let half = (room / 2.0).floor();
+        let (least, most) = match halves {
+            true if room < 2.0 * pane_least => (half, half),
+            true if room < 2.0 * RIGHT_DOCK_LEAST => (pane_least, half),
+            _ => (pane_least, (room * 0.6).max(RIGHT_DOCK_LEAST)),
         };
         // (As wide as the kind's last was dragged to, in a window of its
         // own: 5.2.0, Jasperre's report.)
         let kept = window_kept(app, kind, false);
-        seed_window_pane(ui, pane.with("window-right"), kept);
+        // (egui keeps the pane by its salt under the window's `Ui`; the
+        // seam drawn after the editor sizes it by that id.)
+        let right_id = ui.scope_id().with(pane.with("window-right"));
+        ui.ctx().data_mut(|d| d.insert_temp(window_edge_id(pane).with("panel"), right_id));
+        seed_window_pane(ui, right_id, kept);
         let shown = egui::Panel::right(pane.with("window-right"))
             .resizable(true)
             .default_size(kept.unwrap_or(RIGHT_DOCK_LEAST))
@@ -2219,8 +2235,7 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
         if least < most {
             let edge = RightEdge { dock: shown.response.rect, least, most };
             ui.ctx().data_mut(|d| d.insert_temp(window_edge_id(pane), edge));
-            let edges =
-                [pane.with("window-right").with("__resize"), window_edge_id(pane).with("seam")];
+            let edges = [right_id.with("__resize"), window_edge_id(pane).with("seam")];
             let now = shown.response.rect.width();
             keep_window_size(app, ui, (kind, false), &edges, kept, now);
         }
@@ -2304,8 +2319,12 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
         // over the right pane, nor is what it holds.)
         let room = ui.available_rect_before_wrap();
         ui.set_clip_rect(ui.clip_rect().intersect(room));
-        let bottom_id = egui::Id::new(("window-bottom", &owner));
-        seed_window_pane(ui, bottom_id, kept);
+        let bottom_id = egui::Id::unique(("window-bottom", &owner));
+        // (egui keeps the pane by its id under the window's `Ui`: kept
+        // under `bottom_id`'s "panel" for whoever reads its size.)
+        let bottom_panel = ui.scope_id().with(bottom_id);
+        ui.ctx().data_mut(|d| d.insert_temp(bottom_id.with("panel"), bottom_panel));
+        seed_window_pane(ui, bottom_panel, kept);
         let shown = egui::Panel::bottom(bottom_id)
             .resizable(true)
             .default_size(kept.unwrap_or(WINDOW_BOTTOM_HIGH).clamp(least, most))
@@ -2341,7 +2360,7 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
                         ui.set_max_width(room - 4.0);
                         let r = ui.add(label);
                         r.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said)
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &said)
                         });
                         r
                     } else {
@@ -2361,7 +2380,7 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
                 (bar.changed.then(|| bottom[at]), bar.inner)
             });
         if least < most {
-            let edges = [bottom_id.with("__resize")];
+            let edges = [bottom_panel.with("__resize")];
             let now = shown.response.rect.height();
             keep_window_size(app, ui, (kind, true), &edges, kept, now);
         }
@@ -2432,7 +2451,7 @@ fn keep_window_size(
     let pass = ui.ctx().cumulative_pass_nr();
     // (The window's own, by its edges: not the kind's, or another window
     // of the kind drawn after it would keep its own untouched size.)
-    let slot = egui::Id::new(("window-size-dragged", edges));
+    let slot = egui::Id::unique(("window-size-dragged", edges));
     if edges.iter().any(|id| ui.ctx().is_being_dragged(*id)) {
         ui.ctx().data_mut(|d| d.insert_temp(slot, pass));
     }
@@ -2871,6 +2890,10 @@ pub(crate) const RIGHT_DOCK_ID: &str = "right-dock";
 /// The Right Dock's least width (`Narrow.png`'s 280): the palette's type
 /// strip in two rows, its list's toolbar on one.
 pub const RIGHT_DOCK_LEAST: f32 = kit::RIGHT_DOCK_NARROW;
+
+/// The least width of a floating script's right pane (its Reference over
+/// its Help), narrower than [`RIGHT_DOCK_LEAST`]: the names are cut short.
+pub const SCRIPT_PANE_LEAST: f32 = 160.0;
 /// The late slot: where a panel's body that draws a 3D view an editor's
 /// tab may also show is drawn in this frame, after the editor area
 /// ([`draw_late`]; a model is drawn in one place a frame, `model_view`, and
@@ -2958,7 +2981,7 @@ const FIRST_ROW: &str = "bottom-dock-first-row";
 pub(crate) fn first_row_ends(ui: &Ui, y: f32) {
     // (The lowest said this frame: a form says where it ends whole, its
     // rows where they are under it as drawn.)
-    let id = egui::Id::new(FIRST_ROW);
+    let id = egui::Id::unique(FIRST_ROW);
     ui.ctx().data_mut(|d| {
         let y = d.get_temp::<f32>(id).map_or(y, |was| was.max(y));
         d.insert_temp(id, y);
@@ -2969,7 +2992,7 @@ pub(crate) fn first_row_ends(ui: &Ui, y: f32) {
 /// where what it drew ends, unless a row said where it ends: the dock's
 /// least height shows its form whole all the same.
 pub(crate) fn drawn_ends(ui: &Ui) {
-    let id = egui::Id::new(FIRST_ROW);
+    let id = egui::Id::unique(FIRST_ROW);
     if ui.ctx().data(|d| d.get_temp::<f32>(id)).is_none() {
         first_row_ends(ui, ui.min_rect().bottom());
     }
@@ -3300,6 +3323,7 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     // (Made after the editor area, last frame: `update_shown`.)
     let shown = std::mem::take(&mut app.bar_shown);
+    let chips = minimized_chips(app);
     let cap = last_line_cap(app);
     // (The Bottom Dock's switches, in their order, each on while its
     // panel is shown: the Log's at least.)
@@ -3401,6 +3425,7 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
     });
     let hints = &shown.hints;
     let yields = app.yields;
+    let mut chip_action = None;
     let (clicked, last_clicked) = egui::Panel::bottom("status")
         .exact_size(size)
         .resizable(false)
@@ -3455,6 +3480,20 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
                 (Some(l), true) => status::SEPARATOR_WIDTH + status::GAP + l,
                 (Some(l), false) => status::SEPARATOR_WIDTH + 2.0 * status::GAP + l + hints_full,
             };
+            // (The minimized windows' chips at their fullest, after the
+            // hints; at their least, the one chip that folds them all.)
+            let chip_words: Vec<f32> = chips.iter().map(|c| c.switch(false).width(ui)).collect();
+            let chip_icons: Vec<f32> = chips.iter().map(|c| c.switch(true).width(ui)).collect();
+            let more_widths: Vec<f32> = (0..=chips.len()).map(|n| more_chip(n).width(ui)).collect();
+            let more_width = |n: usize| more_widths[n];
+            let chips_least = if chips.is_empty() { 0.0 } else { more_width(chips.len()) };
+            let middle_full = match chip_words.is_empty() {
+                true => middle_full,
+                false if middle_full == 0.0 => {
+                    status::SEPARATOR_WIDTH + status::GAP + chip_row(&chip_words)
+                }
+                false => middle_full + status::GAP + chip_row(&chip_words),
+            };
             // The right-hand items by the order they yield in: the folder
             // first (where it does not fit beside the middle at its
             // fullest), the middle's own (the hints, then the line, in
@@ -3485,7 +3524,8 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
             let full = with_folder + middle_full;
             let bare = core
                 + all_counts
-                + line_full.map_or(0.0, |l| status::SEPARATOR_WIDTH + status::GAP + l);
+                + line_full.map_or(0.0, |l| status::SEPARATOR_WIDTH + status::GAP + l)
+                + chips_least;
             let icons = yields.status_switch_icons
                 || switches_width(ui, &switches) + gaps + bare > ui.available_width();
             let switches: Vec<StatusSwitch> =
@@ -3501,6 +3541,14 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
             let error_need = line_full.map_or(0.0, |l| status::SEPARATOR_WIDTH + gaps + l);
             let show_folder = yields.game_folder && full <= room;
             let room = if error_line { room - error_need } else { room };
+            // (The chips' fold at the least is kept from the right-hand
+            // items as the line is: a minimized window stays in reach, and
+            // a live error has its room beside it.)
+            let room = match (chips.is_empty(), error_line) {
+                (true, _) => room,
+                (false, true) => room - chips_least - status::GAP,
+                (false, false) => room - chips_least - status::SEPARATOR_WIDTH - gaps,
+            };
             // (Where a count goes, the middle has gone before it: what the
             // count leaves is no room for the line.)
             let mut middle_on = true;
@@ -3570,24 +3618,39 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
                     clicked
                 },
                 |ui, room| {
-                    if !middle_on {
-                        return None;
-                    }
                     // (After a separator, as the boards have it.)
                     let inner = room - status::SEPARATOR_WIDTH - status::GAP;
+                    // (Where the counts go, the chips alone stay, folded as
+                    // far as they must: a minimized window is never out of
+                    // reach while the bar has room for its fold.)
+                    let middle_on = middle_on;
                     // The line takes its room first, up to its cap, and is
-                    // shown in its least or more; the hints have what it
-                    // leaves (the boards' `flex: 0 1 auto` and `1 1 0`).
-                    let line = last.as_ref().zip(line_full).and_then(|((i, text, color), full)| {
-                        let fits = full <= inner || inner >= LAST_LINE_LEAST;
-                        fits.then_some((*i, text, *color, full.min(inner)))
-                    });
-                    let hints_room = match &line {
+                    // shown in its least or more, leaving the chips their
+                    // fold at the least (a live error too, the chips folding
+                    // before it is cut); the chips have what it leaves, the
+                    // hints what both leave (the boards' `flex: 0 1 auto`
+                    // and `1 1 0`).
+                    let reserve = if chips.is_empty() { 0.0 } else { chips_least + status::GAP };
+                    let line_room = inner - reserve;
+                    let line = (last.as_ref().zip(line_full).filter(|_| middle_on)).and_then(
+                        |((i, text, color), full)| {
+                            let fits = full <= line_room || line_room >= LAST_LINE_LEAST;
+                            fits.then_some((*i, text, *color, full.min(line_room)))
+                        },
+                    );
+                    let after_line = match &line {
                         Some((.., width)) => inner - width - status::GAP,
                         None => inner,
                     };
-                    let any_hint = measured.fitting(hints_room) > 0;
-                    if line.is_none() && !any_hint {
+                    let fold = chip_fold(&chip_words, &chip_icons, more_width, after_line);
+                    let chips_width = fold.map_or(0.0, |(_, w)| w);
+                    let hints_room = match fold {
+                        Some(_) if !chips.is_empty() => after_line - chips_width - status::GAP,
+                        _ => after_line,
+                    };
+                    let any_hint = middle_on && measured.fitting(hints_room) > 0;
+                    let any_chip = !chips.is_empty() && fold.is_some();
+                    if line.is_none() && !any_hint && !any_chip {
                         return None;
                     }
                     status::separator(ui);
@@ -3616,6 +3679,11 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
                     if any_hint {
                         measured.show(ui, hints_room);
                     }
+                    if let Some((fold, width)) = fold.filter(|_| any_chip) {
+                        // (At the middle's right end, before the counts.)
+                        ui.add_space((ui.available_width() - width).max(0.0));
+                        chip_action = show_chips(ui, &chips, fold);
+                    }
                     pressed
                 },
                 |ui| {
@@ -3643,6 +3711,7 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
         .inner;
     app.last_line_tips += tips_made.get();
     app.bar_shown = shown;
+    app.actions.extend(chip_action.into_iter().flatten());
     // A switch on closes the dock; one off opens it on its panel.
     if let Some(panel) = clicked {
         let on = switched.iter().any(|(p, on, ..)| *p == panel && *on);
@@ -3662,6 +3731,159 @@ pub(crate) fn status_bar(app: &mut Moonglow, ui: &mut Ui) {
             None => app.show_panel(Id::ViewLog, true),
         }
     }
+}
+
+/// A window minimized to the Status Bar, as its chip shows it: the tab in
+/// front's icon and name (its tab's), the unsaved dot where any of its
+/// tabs has changes, a count where it holds several.
+pub(crate) struct Chip {
+    front: crate::Tab,
+    tabs: Vec<crate::Tab>,
+    icon: Icon,
+    name: String,
+    names: Vec<String>,
+    modified: bool,
+}
+
+impl Chip {
+    /// Its switch, with its words or (`icon_only`) its icon alone.
+    fn switch(&self, icon_only: bool) -> StatusSwitch {
+        let count = (self.tabs.len() > 1).then(|| mg_uikit::Badge::count(self.tabs.len()));
+        StatusSwitch::new(self.icon, &self.name, false)
+            .badge_if(count)
+            .modified(self.modified)
+            .icon_only(icon_only)
+            .name(format!("Restore {}", self.name))
+            .tooltip(self.tip())
+    }
+
+    /// Its tip: what a click does and every tab of the window.
+    fn tip(&self) -> String {
+        match self.tabs.len() {
+            0 | 1 => format!("Restore {}", self.name),
+            _ => format!("Restore the window of {}", self.names.join(", ")),
+        }
+    }
+}
+
+/// The minimized windows' chips, in the dock's order.
+fn minimized_chips(app: &mut Moonglow) -> Vec<Chip> {
+    let name = |app: &mut Moonglow, tab: &crate::Tab| match app.doc_tabs.get(tab) {
+        Some(look) => look.name.clone(),
+        None => crate::tabs::name(app, tab),
+    };
+    (app.minimized_window_tabs().into_iter())
+        .map(|(front, tabs)| {
+            let icon =
+                app.doc_tabs.get(&front).map_or_else(|| crate::tabs::icon(&front), |l| l.icon);
+            let names = tabs.iter().map(|t| name(app, t)).collect();
+            let name = name(app, &front);
+            let modified = tabs.iter().any(|t| app.doc_tabs.get(t).is_some_and(|l| l.modified));
+            Chip { front, tabs, icon, name, names, modified }
+        })
+        .collect()
+}
+
+/// The chip that folds the last `n` minimized windows ("+3"), its menu
+/// listing them.
+fn more_chip(n: usize) -> StatusSwitch {
+    let windows = if n == 1 { "window" } else { "windows" };
+    StatusSwitch::new(Icon::MoreHorizontal, format!("+{n}"), false)
+        .name(format!("{n} more minimized {windows}"))
+        .tooltip(format!("Show the {n} other minimized {windows}"))
+}
+
+/// The width of chips side by side, [`status::GAP`] apart.
+fn chip_row(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + status::GAP * widths.len().saturating_sub(1) as f32
+}
+
+/// How the minimized windows' chips are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipFold {
+    /// Each with its words.
+    Words,
+    /// The first `n` with their icons alone, the others folded into one
+    /// last chip, "+N" (none where `n` is all of them).
+    Icons(usize),
+}
+
+/// How chips `words` wide with their words, `icons` with their icons
+/// alone, fit `room` (`more(n)`: the width of the chip folding `n`), and
+/// the width they then take: with their words; else their icons alone;
+/// else as many icons as fit before "+N"; none where even "+N" does not
+/// fit.
+pub(crate) fn chip_fold(
+    words: &[f32],
+    icons: &[f32],
+    more: impl Fn(usize) -> f32,
+    room: f32,
+) -> Option<(ChipFold, f32)> {
+    let n = words.len();
+    if n == 0 {
+        return Some((ChipFold::Words, 0.0));
+    }
+    if chip_row(words) <= room {
+        return Some((ChipFold::Words, chip_row(words)));
+    }
+    if chip_row(icons) <= room {
+        return Some((ChipFold::Icons(n), chip_row(icons)));
+    }
+    (0..n).rev().find_map(|k| {
+        let gap = if k > 0 { status::GAP } else { 0.0 };
+        let width = chip_row(&icons[..k]) + gap + more(n - k);
+        (width <= room).then_some((ChipFold::Icons(k), width))
+    })
+}
+
+/// Draws the chips as `fold` says; what a click or a menu asked for.
+fn show_chips(ui: &mut Ui, chips: &[Chip], fold: ChipFold) -> Option<Vec<crate::Action>> {
+    use crate::Action;
+    let shown = match fold {
+        ChipFold::Words => chips.len(),
+        ChipFold::Icons(k) => k,
+    };
+    let mut asked = None;
+    for (i, chip) in chips.iter().enumerate().take(shown) {
+        let response = ui
+            .push_id(("minimized-window", i), |ui| ui.add(chip.switch(fold != ChipFold::Words)))
+            .inner;
+        if response.clicked() {
+            asked = Some(vec![Action::MinimizeWindow(chip.front.clone(), false)]);
+        }
+        mg_uikit::context_menu(&response, |ui| {
+            if ui.button("Restore").clicked() {
+                asked = Some(vec![Action::MinimizeWindow(chip.front.clone(), false)]);
+                ui.close();
+            }
+            if ui.button(crate::tabs::WINDOW_CLOSE).clicked() {
+                asked = Some(close_minimized(chip));
+                ui.close();
+            }
+        });
+    }
+    if shown < chips.len() {
+        let folded = &chips[shown..];
+        let response = ui.push_id("minimized-more", |ui| ui.add(more_chip(folded.len()))).inner;
+        egui::Popup::menu(&response).style(mg_uikit::menu_style).show(|ui| {
+            for chip in folded {
+                let item = egui::Button::new(&chip.name);
+                if ui.add(item).on_hover_text(chip.tip()).clicked() {
+                    asked = Some(vec![Action::MinimizeWindow(chip.front.clone(), false)]);
+                    ui.close();
+                }
+            }
+        });
+    }
+    asked
+}
+
+/// A minimized window closed from its chip's menu: its tabs closed as its
+/// Close closes them, the window restored where one asks first (the
+/// question is of it).
+fn close_minimized(chip: &Chip) -> Vec<crate::Action> {
+    use crate::Action;
+    vec![Action::CloseTabs(chip.tabs.clone()), Action::MinimizeWindow(chip.front.clone(), false)]
 }
 
 /// The width of the Status Bar's switches side by side, [`status::GAP`]
@@ -4352,7 +4574,7 @@ pub(crate) fn take_dock_sizes(app: &mut Moonglow, ctx: &egui::Context) {
         (&mut s.bottom_dock_height, "log", 1),
     ] {
         if kept.is_none() {
-            let was = egui::containers::panel::PanelState::load(ctx, egui::Id::new(id));
+            let was = egui::containers::panel::PanelState::load(ctx, egui::Id::unique(id));
             *kept = was.map(|s| s.size()[axis].round().max(0.0) as u32);
         }
     }
@@ -4369,8 +4591,9 @@ pub(crate) fn take_dock_sizes(app: &mut Moonglow, ctx: &egui::Context) {
 /// at the size it kept for it, and keeps the size it drew, so a window
 /// made smaller would otherwise leave the dock as small as it was drawn
 /// there, for good.
-fn draw_at(ctx: &egui::Context, id: &str, axis: usize, size: f32) {
-    size_panel(ctx, egui::Id::new(id), axis, size);
+/// `ui` is the one the panel is shown in.
+fn draw_at(ui: &Ui, id: &str, axis: usize, size: f32) {
+    size_panel(ui.ctx(), crate::note_panel(ui, id), axis, size);
 }
 
 /// [`draw_at`] for the panel of id `id`.
@@ -4404,8 +4627,9 @@ fn dock_pane(ui: &Ui) {
 /// at this frame (egui then draws the panel as large as the pointer asks,
 /// within its range): read before the panel is drawn, as egui reads it.
 /// (egui's resize handle is the panel's id with `"__resize"`.)
-fn edge_dragged(ctx: &egui::Context, id: &str) -> bool {
-    let handle = egui::Id::new(id).with("__resize");
+fn edge_dragged(ui: &Ui, id: &str) -> bool {
+    let ctx = ui.ctx();
+    let handle = crate::note_panel(ui, id).with("__resize");
     ctx.read_response(handle).is_some_and(|r| r.dragged() || r.drag_stopped())
 }
 
@@ -4420,6 +4644,8 @@ fn edge_dragged(ctx: &egui::Context, id: &str) -> bool {
 /// Outliner's after its tabs') under the chevron that brings it back.
 pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
     app.left_rect = None;
+    // (Set again where the Outliner is drawn under the tabs.)
+    app.outliner.folded = false;
     app.strips[0] = None;
     let held = panels(app, Dock::Left);
     let front = left_shown(app);
@@ -4458,10 +4684,12 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
         app.strips[0] = Some(shown.response.rect);
         match shown.inner {
             Some(StripClick::Panel(i)) if i < held.len() => app.show_dock_panel(held[i]),
-            // (The Outliner's: the dock unfolded, the keys the Outliner's,
-            // the tab shown as it was.)
+            // (The Outliner's: the dock unfolded, the Outliner too where
+            // its chevron had folded it, the keys the Outliner's, the tab
+            // shown as it was.)
             Some(StripClick::Panel(_)) => {
                 app.show_panel(Id::ViewTree, true);
+                app.settings.outliner_folded = false;
                 crate::outliner::take_keys(app, &ctx);
             }
             Some(StripClick::Unfold) => app.show_panel(Id::ViewTree, true),
@@ -4510,7 +4738,7 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
     let most = held.iter().map(|p| p.tools()).max().unwrap_or(0);
     let tools_width = button * (most + 1) as f32;
     let fold = fold_tip(app, &ctx, Side::Left, true);
-    let (range, dragged) = left_width(app, &ctx);
+    let (range, dragged) = left_width(app, ui);
     let upper =
         Upper { held: &held, front, tools: &tools, tools_width, browser: &browser, fold: &fold };
     let shown = egui::Panel::left("tree")
@@ -4530,10 +4758,15 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
             let whole = ui.max_rect().height();
             // (A dock too short for both at their least: the Outliner
             // folds to its header first, the panel over it keeping at
-            // least its own least, and the seam rests.)
+            // least its own least, and the seam rests. Folded by its
+            // chevron, the same, the seam kept for when it comes back.)
             let filter = crate::outliner::area(app).map_or(0.0, |_| OUTLINER_FILTER_HIGH);
             let least = OUTLINER_LEAST + filter;
-            let folded = outliner && whole - MODULE_PANEL_LEAST < least;
+            let short = outliner && whole - MODULE_PANEL_LEAST < least;
+            let folded = short || (outliner && app.settings.outliner_folded);
+            // (Read by the module tree as it is drawn, in the panel over
+            // it: folded, it follows the selection again.)
+            app.outliner.folded = folded;
             let most = (whole - least).max(MODULE_PANEL_LEAST);
             let range = MODULE_PANEL_LEAST..=most;
             // (The board's seam where none is chosen: 496, 760 in a wide
@@ -4581,9 +4814,9 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
                 (true, true) => (whole - metrics::DOCK_TABS).max(0.0),
                 (false, _) => whole,
             };
-            draw_at(&ctx, MODULE_PANEL_ID, 1, tall);
+            draw_at(ui, MODULE_PANEL_ID, 1, tall);
             let resizable = outliner && !folded;
-            let seam_dragged = resizable && edge_dragged(&ctx, MODULE_PANEL_ID);
+            let seam_dragged = resizable && edge_dragged(ui, MODULE_PANEL_ID);
             let mut top = egui::Panel::top(MODULE_PANEL_ID)
                 .resizable(resizable)
                 .show_separator_line(false)
@@ -4620,8 +4853,8 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
                     _ => app.settings.module_panel_height = high,
                 }
             }
-            if outliner {
-                crate::outliner::ui(app, ui);
+            if outliner && crate::outliner::ui(app, ui, folded, short) {
+                fold_outliner(app, ui.ctx(), !folded);
             }
             top.inner
         });
@@ -4645,20 +4878,42 @@ pub(crate) fn left_dock(app: &mut Moonglow, ui: &mut Ui) {
     }
 }
 
+/// The Outliner under the Left Dock's tabs folded to its header by its
+/// chevron (`fold`), or unfolded at the seam kept. Folded with the keys,
+/// they go to the panel over it, its rows no longer drawn.
+fn fold_outliner(app: &mut Moonglow, ctx: &egui::Context, fold: bool) {
+    use crate::palette_view::{Keys, give_keys, keys_are};
+    app.settings.outliner_folded = fold;
+    let owner = crate::outliner::contents(app).and_then(crate::outliner::Contents::owner);
+    let marks = keys_are(ctx, Keys::Marks) && owner.is_some() && app.outliner.marks_keys == owner;
+    if fold
+        && (keys_are(ctx, Keys::Outliner) || marks)
+        && let Some(front) = left_shown(app)
+    {
+        give_keys(ctx, front.keys());
+        if front == Panel::Module && app.tree_cursor.is_none() {
+            app.tree_cursor = Some(tree::first_row());
+            app.tree_cursor_moved = true;
+        }
+    }
+    ctx.request_repaint();
+}
+
 /// The Left Dock's widths: drawn at the width chosen (else the layout's:
 /// 260, 320 in a wide window), held to what the window allows: at most two
 /// fifths of it, and the editor area left its least beside the Right Dock
 /// (where the dock is not unfolded by hand in a window too narrow for
 /// that); the width chosen changes only as the edge is dragged. The range
 /// and whether its edge is dragged.
-fn left_width(app: &Moonglow, ctx: &egui::Context) -> (std::ops::RangeInclusive<f32>, bool) {
+fn left_width(app: &Moonglow, ui: &Ui) -> (std::ops::RangeInclusive<f32>, bool) {
+    let ctx = ui.ctx();
     let window = ctx.content_rect().size();
     let beside = right_reserved(app, window.x) + kit::EDITOR_LEAST;
     let most = (window.x * 0.4).min(window.x - beside).max(LEFT_DOCK_LEAST);
     let range = LEFT_DOCK_LEAST..=most;
     let wide = chosen_size(app.settings.left_dock_width, app.yields.left_dock_width);
-    draw_at(ctx, "tree", 0, wide.clamp(*range.start(), *range.end()));
-    (range, edge_dragged(ctx, "tree"))
+    draw_at(ui, "tree", 0, wide.clamp(*range.start(), *range.end()));
+    (range, edge_dragged(ui, "tree"))
 }
 
 /// The Left Dock holding the Outliner alone ([`outliner_alone`]), unfolded:
@@ -4668,7 +4923,7 @@ fn left_width(app: &Moonglow, ctx: &egui::Context) -> (std::ops::RangeInclusive<
 fn outliner_alone_ui(app: &mut Moonglow, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let t = mg_uikit::tokens(&ctx);
-    let (range, dragged) = left_width(app, &ctx);
+    let (range, dragged) = left_width(app, ui);
     let fold = fold_tip(app, &ctx, Side::Left, true);
     let shown = egui::Panel::left("tree")
         .resizable(true)
@@ -4795,7 +5050,7 @@ pub(crate) fn right_dock(app: &mut Moonglow, ui: &mut Ui) {
     // (Where it and the panels' late bodies are drawn, this frame's alone:
     // a dock that folds or goes leaves none behind.)
     app.right_rect = None;
-    ui.ctx().data_mut(|d| d.remove::<RightEdge>(egui::Id::new(RIGHT_EDGE)));
+    ui.ctx().data_mut(|d| d.remove::<RightEdge>(egui::Id::unique(RIGHT_EDGE)));
     app.strips[1] = None;
     app.preview_rect = None;
     app.late_slots.clear();
@@ -4862,7 +5117,13 @@ pub(crate) fn right_dock(app: &mut Moonglow, ui: &mut Ui) {
     let room = ui.available_rect_before_wrap().width().max(0.0);
     let least = RIGHT_DOCK_LEAST.min(room);
     let most = (window.x * 0.4).min(room - kit::EDITOR_LEAST).max(least);
-    let range = least..=most.min(room.max(least));
+    // (A script's Reference alone is dragged narrower, its names cut
+    // short, as in a script's window: a builder's report on 5.5.0.)
+    let drag_least = match held.iter().all(|p| *p == Panel::Reference) {
+        true => SCRIPT_PANE_LEAST.min(room),
+        false => least,
+    };
+    let range = drag_least..=most.min(room.max(least));
     // (Drawn at the width chosen, else the layout's (320, 741 in a wide
     // window), held to what the window allows, as the Left Dock; in a
     // window under 1400 at its narrow 280, whatever was chosen, which is
@@ -4870,10 +5131,10 @@ pub(crate) fn right_dock(app: &mut Moonglow, ui: &mut Ui) {
     let narrow = app.yields.right_dock_narrow;
     let wide = chosen_size(kept_right_width(app), right_layout_width(app));
     let drawn = if narrow { least } else { wide.clamp(*range.start(), *range.end()) };
-    draw_at(&ctx, RIGHT_DOCK_ID, 0, drawn);
+    draw_at(ui, RIGHT_DOCK_ID, 0, drawn);
     let resizable = !narrow;
     let edge_range = (*range.start(), *range.end());
-    let dragged = resizable && edge_dragged(&ctx, RIGHT_DOCK_ID);
+    let dragged = resizable && edge_dragged(ui, RIGHT_DOCK_ID);
     let mut panel = egui::Panel::right(RIGHT_DOCK_ID)
         .resizable(resizable)
         .frame(egui::Frame::new().fill(t.panel));
@@ -5146,7 +5407,7 @@ pub(crate) fn right_dock(app: &mut Moonglow, ui: &mut Ui) {
     }
     if resizable {
         let edge = RightEdge { dock, least: edge_range.0, most: edge_range.1 };
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(RIGHT_EDGE), edge));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(RIGHT_EDGE), edge));
     }
     app.right_rect = Some(dock);
     let (chosen, pressed, folded) = shown.inner;
@@ -5565,6 +5826,21 @@ struct Stack<'a> {
     brings: &'a Brings,
 }
 
+/// The panels the area's arrangement puts in `section`'s place, shown or
+/// not, by which its share is kept: a section of Preview and Properties
+/// with Properties hidden (the wide layout's while nothing editable is
+/// selected) is still theirs, not Preview's alone, whose share is another
+/// (the owner's report on 5.7.0: the seam over it moved at each selection
+/// and each clear). Elsewhere `section` as it is.
+fn arranged(app: &Moonglow, brings: &Brings, section: &[Panel]) -> Vec<Panel> {
+    let place = brings.area.is_some().then(|| active_area_right_base(app)).and_then(|base| {
+        let first = to_area_panel(*section.first()?)?;
+        let (c, s, _) = base.stack().find(first)?;
+        Some(base.columns[c][s].iter().copied().map(from_area_panel).collect())
+    });
+    place.unwrap_or_else(|| section.to_vec())
+}
+
 fn section_share_index(brings: &Brings, section: &[Panel]) -> Option<usize> {
     if brings.area.is_some() && section == [Panel::Preview] {
         return Some(2);
@@ -5584,7 +5860,7 @@ impl Stack<'_> {
     /// (`Brings::shares`), 1000 where it has none.
     fn share(&self, app: &Moonglow, section: &[Panel]) -> f32 {
         let layout = self.kind.and_then(|k| app.settings.dock_layouts.get(k));
-        let index = section_share_index(self.brings, section);
+        let index = section_share_index(self.brings, &arranged(app, self.brings, section));
         let kept = layout.zip(index).and_then(|(l, i)| l.shares.get(i));
         let first = index.and_then(|i| self.brings.shares.get(i));
         kept.or(first).map_or(1000.0, |s| f32::from((*s).max(1)))
@@ -5685,8 +5961,9 @@ fn section_seams(
         return;
     }
     let Some(kind) = stack.kind else { return };
-    let own: Vec<Option<usize>> =
-        sections.iter().map(|s| section_share_index(stack.brings, s)).collect();
+    let own: Vec<Option<usize>> = (sections.iter())
+        .map(|s| section_share_index(stack.brings, &arranged(app, stack.brings, s)))
+        .collect();
     let layout = app.settings.dock_layouts.entry(kind.to_string()).or_default();
     mg_uikit::stack::keep_shares(&mut layout.shares, stack.brings.right.len(), &now, &own);
 }
@@ -5848,7 +6125,7 @@ const RIGHT_EDGE: &str = "right-dock-edge";
 /// to (`keep_right_width`), held to the dock's range, the point taken
 /// staying under the pointer.
 pub(crate) fn right_edge_seam(app: &mut Moonglow, ui: &Ui) {
-    let id = egui::Id::new(RIGHT_EDGE);
+    let id = egui::Id::unique(RIGHT_EDGE);
     let Some(edge) = ui.ctx().data(|d| d.get_temp::<RightEdge>(id)) else { return };
     if let Some(width) = edge_seam(ui, id, edge) {
         keep_right_width(app, width as u32);
@@ -5865,7 +6142,8 @@ pub(crate) fn window_edge_seam(ui: &Ui, pane: egui::Id) {
     let id = window_edge_id(pane);
     let Some(edge) = ui.ctx().data(|d| d.get_temp::<RightEdge>(id)) else { return };
     if let Some(width) = edge_seam(ui, id, edge) {
-        size_panel(ui.ctx(), pane.with("window-right"), 0, width);
+        let panel = ui.ctx().data(|d| d.get_temp::<egui::Id>(id.with("panel")));
+        size_panel(ui.ctx(), panel.unwrap_or_else(|| pane.with("window-right")), 0, width);
     }
 }
 
@@ -5916,7 +6194,7 @@ fn edge_seam(ui: &Ui, id: egui::Id, edge: RightEdge) -> Option<f32> {
 /// width for the active editor's kind (`DockLayout::column`).
 fn column_seam(app: &mut Moonglow, ui: &Ui, pane: egui::Rect, x: f32) {
     // (A drag alone, never the keyboard's Tab: M5's W8.)
-    let id = egui::Id::new("right-dock-column-seam");
+    let id = egui::Id::unique("right-dock-column-seam");
     let Some(first) = mg_uikit::stack::column_seam(ui, id, pane, x, RIGHT_DOCK_LEAST) else {
         return;
     };
@@ -6218,8 +6496,8 @@ pub(crate) fn bottom_dock(app: &mut Moonglow, ui: &mut Ui) {
     // side docks' widths.)
     let range = least..=(window.y * 0.5).max(least);
     let high = chosen_size(app.settings.bottom_dock_height, metrics::BOTTOM_DOCK);
-    draw_at(&ctx, "log", 1, high.clamp(*range.start(), *range.end()));
-    let dragged = edge_dragged(&ctx, "log");
+    draw_at(ui, "log", 1, high.clamp(*range.start(), *range.end()));
+    let dragged = edge_dragged(ui, "log");
     let editor = app.active_editor().cloned();
     let shown = egui::Panel::bottom("log")
         .resizable(true)
@@ -6296,7 +6574,7 @@ pub(crate) fn bottom_dock(app: &mut Moonglow, ui: &mut Ui) {
             app.bottom_rect = Some(ui.max_rect());
             let margin = Margin { left: 8, right: 8, top: 4, bottom: 4 };
             let dock_top = ui.max_rect().top();
-            ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::new(FIRST_ROW)));
+            ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique(FIRST_ROW)));
             match front {
                 Panel::Log => {
                     egui::Frame::new().inner_margin(margin).show(ui, |ui| app.log_ui(ui));
@@ -6305,7 +6583,7 @@ pub(crate) fn bottom_dock(app: &mut Moonglow, ui: &mut Ui) {
             }
             // (Its first row's end as drawn: the least height from the
             // next frame, drawn again once where it changed.)
-            let first = ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::new(FIRST_ROW)));
+            let first = ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique(FIRST_ROW)));
             let need = first.map_or(0.0, |y| (y - dock_top + 8.0).ceil());
             if (need - app.dock_need).abs() > 0.5 {
                 app.dock_need = need;
@@ -6328,6 +6606,44 @@ pub(crate) fn bottom_dock(app: &mut Moonglow, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::share;
+
+    /// The minimized windows' chips give way in their order: their words,
+    /// then their icons alone, then those beyond the room folded into
+    /// "+N" (none at all where not even "+N" fits).
+    #[test]
+    fn chips_fold_words_then_icons_then_more() {
+        use super::{ChipFold, chip_fold};
+        use mg_uikit::status::GAP;
+        let words = [80.0, 60.0, 70.0];
+        let icons = [22.0, 22.0, 22.0];
+        let more = |_: usize| 10.0;
+        let all_words = 210.0 + 2.0 * GAP;
+        assert_eq!(chip_fold(&words, &icons, more, 1000.0), Some((ChipFold::Words, all_words)));
+        assert_eq!(chip_fold(&words, &icons, more, all_words), Some((ChipFold::Words, all_words)));
+        let all_icons = 66.0 + 2.0 * GAP;
+        assert_eq!(
+            chip_fold(&words, &icons, more, all_words - 1.0),
+            Some((ChipFold::Icons(3), all_icons))
+        );
+        // Two icons and "+1"; one and "+2"; "+3" alone; nothing.
+        let two = 44.0 + 2.0 * GAP + 10.0;
+        assert_eq!(
+            chip_fold(&words, &icons, more, all_icons - 1.0),
+            Some((ChipFold::Icons(2), two))
+        );
+        let one = 22.0 + GAP + 10.0;
+        assert_eq!(chip_fold(&words, &icons, more, two - 1.0), Some((ChipFold::Icons(1), one)));
+        assert_eq!(chip_fold(&words, &icons, more, one - 1.0), Some((ChipFold::Icons(0), 10.0)));
+        assert_eq!(chip_fold(&words, &icons, more, 9.0), None);
+        // (A fold wider than the icon it takes in: fewer icons before it.)
+        let wide_more = |_: usize| 30.0;
+        let one = 22.0 + GAP + 30.0;
+        assert_eq!(
+            chip_fold(&words, &icons, wide_more, all_icons - 1.0),
+            Some((ChipFold::Icons(1), one))
+        );
+        assert_eq!(chip_fold(&[], &[], more, 0.0), Some((ChipFold::Words, 0.0)));
+    }
 
     /// Each tool section's tab icon is no other panel's, and Custom
     /// Light's and Bake's are their own (M4's U29 review: under 1400 the
@@ -6512,6 +6828,7 @@ mod dock_tests {
         app.settings.hide_log = false;
         app.sample_brings = Some((kind, brings));
         let mut h = Harness::builder()
+            .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(width, 800.0))
             .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
         settle(&mut h);
@@ -6690,6 +7007,7 @@ mod dock_tests {
         app.settings.dock_layouts.insert("welcome".into(), layout);
         app.sample_brings = Some(("welcome", second_kind()));
         let mut h = Harness::builder()
+            .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(1600.0, 800.0))
             .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
         settle(&mut h);

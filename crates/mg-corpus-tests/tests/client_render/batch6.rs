@@ -1171,8 +1171,8 @@ fn darker_runs(with: &Rgba, without: &Rgba, path: &Path, rows: [f32; 2]) -> Vec<
 }
 
 /// How many creatures cast a light's shadow at once (the deferred list's
-/// "Shadows": `max-casting-lights` changed nothing with one; Moonglow casts
-/// 16): a dim tic01 room (as `reading_light_shadows`), one lamp post
+/// "Shadows": `max-casting-lights` changed nothing with one; Moonglow cast
+/// 16 until 2026-11-26): a dim tic01 room (as `reading_light_shadows`), one lamp post
 /// (placeables.2da row 73) at (20, 25), and `MG_OGRES` ogres (8 by
 /// default) in a row 3 m south of it, 1.2 m apart, each one's shadow
 /// falling south towards the camera; the client with Creature Shadow
@@ -1181,33 +1181,249 @@ fn darker_runs(with: &Rgba, without: &Rgba, path: &Path, rows: [f32; 2]) -> Vec<
 ///
 /// Seen (2026-11-01, 89.8193.37): six runs of darker columns for eight ogres
 /// (the server pushed some together), every ogre its own shadow.
+///
+/// Since 2026-11-26 Moonglow's area view is drawn beside each picture
+/// ([`casters_beside`]), and each ogre's shadow is read where it stands
+/// (the server's place for it in the client's, the placed one in
+/// Moonglow's).
+/// Seen again (2026-11-26): the same, every ogre casting in Moonglow's too.
 #[test]
 #[ignore]
 fn batch6_light_shadow_casters() {
     let n: usize = std::env::var("MG_OGRES").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-    let mut pictures = Vec::new();
+    let ogres: Vec<([f32; 2], f32)> =
+        (0..n).map(|i| ([20.0 + 1.2 * (i as f32 - (n as f32 - 1.0) / 2.0), 22.0], 270.0)).collect();
+    let name = format!("light_shadow_casters_{n}");
+    casters_beside(&name, "nw_ogre01", &ogres, &[[20.0, 25.0]], (90.0, 14.0, 50.0));
+}
+
+/// More creatures in one lamp's reach than Moonglow cast until 2026-11-26
+/// (16): `ring`, `MG_OGRES` commoners (`nw_commale`, 24 by default: ogres
+/// were pushed into the walls) in a ring 5.5 m round a lamp post at (20,
+/// 21), each facing away from it, its shadow falling outward, from a camera
+/// looking almost straight down (`SetCameraFacing(90, 25, 10)`); then
+/// `lamps`: six lamp posts (more than the client's `max-casting-lights`,
+/// 3), three in a row 6 m apart at y 26 and three at y 14, an ogre 2.5 m
+/// towards the room's middle from each, its shadow falling that way. Each
+/// with Creature Shadow Detail Best and Off, Moonglow beside it
+/// ([`casters_beside`]). `MG_B6_CASES` runs some.
+///
+/// `MG_LAMPS_DY` moves the lamps and ogres north; `MG_CASTING_LIGHTS` sets
+/// the client's `max-casting-lights`.
+///
+/// Seen (2026-11-26, 89.8193.37): `ring`, every one of the 24 casts,
+/// outward (by eye in `darker.png`; Moonglow cast 16 before that day, 24
+/// since). `lamps`: only the lamp nearest the player casts, and every
+/// creature in its reach from it (the ogres by the other lamps of its row,
+/// and the other lamp posts, away from it); the ogres by the other lamps
+/// nothing; with `MG_LAMPS_DY=-3` the lamp then nearest the player (not
+/// the camera's eye); `max-casting-lights` 1 and 3 alike. The findings,
+/// "Every creature in a casting light's reach casts; one light by day,
+/// three by night". Seen again
+/// (2026-11-28, `lamps`, Moonglow laying the fall along the ground): the
+/// ogre whose lamp the client casts from 0.391 dark in the client, 0.392
+/// in Moonglow. The area is by day, and by day the client casts from one
+/// light, the nearest the player, whatever `max-casting-lights` says; by
+/// night from that many (3 as it comes): `batch10_casting_lights`,
+/// 2026-11-28.
+#[test]
+#[ignore]
+fn batch6_light_shadow_ring() {
+    let n: usize = std::env::var("MG_OGRES").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    let only = std::env::var("MG_B6_CASES").ok();
+    let wanted = |c: &str| only.as_deref().is_none_or(|o| o.split(',').any(|x| x == c));
+    let camera = (90.0, 25.0, 10.0);
+    if wanted("ring") {
+        let lamp = [20.0, 21.0];
+        let people: Vec<([f32; 2], f32)> = (0..n)
+            .map(|i| {
+                let turn = i as f32 / n as f32 * std::f32::consts::TAU;
+                ([lamp[0] + 5.5 * turn.cos(), lamp[1] + 5.5 * turn.sin()], turn.to_degrees())
+            })
+            .collect();
+        let name = format!("light_shadow_ring_{n}");
+        casters_beside(&name, "nw_commale", &people, &[lamp], camera);
+    }
+    if wanted("lamps") {
+        // (`MG_LAMPS_DY`: the lamps and ogres that many metres north.)
+        let dy: f32 = std::env::var("MG_LAMPS_DY").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let lamps: Vec<[f32; 2]> = [26.0 + dy, 14.0 + dy]
+            .iter()
+            .flat_map(|&y| [14.0, 20.0, 26.0].map(|x| [x, y]))
+            .collect();
+        let ogres: Vec<([f32; 2], f32)> = lamps
+            .iter()
+            .map(|l| {
+                let towards = if l[1] > 20.0 + dy { -2.5 } else { 2.5 };
+                ([l[0], l[1] + towards], if towards < 0.0 { 270.0 } else { 90.0 })
+            })
+            .collect();
+        let name = format!(
+            "light_shadow_lamps_6{}",
+            if dy == 0.0 { String::new() } else { format!("_dy{dy}") }
+        );
+        casters_beside(&name, "nw_ogre01", &ogres, &lamps, camera);
+    }
+}
+
+/// The light shadows' reading of [`batch6_light_shadow_casters`] and
+/// [`batch6_light_shadow_ring`]: in a dim tic01 room (no sun or moon
+/// shadows, opacity 100) creatures of `resref` at `ogres` (where, facing)
+/// and lamp posts
+/// (placeables.2da row 73) at `lamps`, the client from `camera` with
+/// Creature Shadow Detail Best and Off and Moonglow's area view beside each
+/// (light shadows on and off: `moonglow_on.png` with the game's shaders);
+/// `darker.png` (the client's) and `darker_moonglow.png` to look at, and
+/// each ogre's shadow read just beyond its feet, away from its nearest
+/// lamp, in both: how much darker Best is than Off there. Returns the
+/// count of them casting (darker by more than 0.04) in the client and in
+/// Moonglow.
+fn casters_beside(
+    name: &str,
+    resref: &str,
+    ogres: &[([f32; 2], f32)],
+    lamps: &[[f32; 2]],
+    camera: (f32, f32, f32),
+) -> (usize, usize) {
+    let casting = std::env::var("MG_CASTING_LIGHTS").ok();
+    let name = &format!("{name}{}", casting.map_or(String::new(), |n| format!("_cast{n}")));
+    let mut shots = Vec::new();
     for mode in [2u8, 0] {
         let light =
             Lighting { ambient: 0x303030, diffuse: 0x303030, main_light: 0, only_tile: None };
-        let mut r = Reading::new(&format!("light_shadow_casters_{n}_{mode}"), "tic01", light, &[]);
+        let mut r = Reading::new(&format!("{name}_{mode}"), "tic01", light, &[]);
         for (label, v) in [("SunShadows", 0u8), ("MoonShadows", 0), ("ShadowOpacity", 100)] {
             r.are.root.set(label, Value::Byte(v));
         }
-        for i in 0..n {
-            let x = 20.0 + 1.2 * (i as f32 - (n as f32 - 1.0) / 2.0);
-            super::batch3::put_creature(&mut r, "nw_ogre01", [x, 22.0, 0.0], 270.0);
+        for &([x, y], facing) in ogres {
+            super::batch3::put_creature(&mut r, resref, [x, y, 0.0], facing);
         }
-        r.place(73, [20.0, 25.0, 0.0], 0.0, &[("Static", Value::Byte(0))]);
+        for &[x, y] in lamps {
+            r.place(73, [x, y, 0.0], 0.0, &[("Static", Value::Byte(0))]);
+        }
         let body = format!("{INVISIBLE}\n{}", super::batch3::WHERE);
-        let (dir, client) =
-            r.shoot(&enter(&body, (90.0, 14.0, 50.0)), &super::batch3::shadow_settings(mode));
+        let on = mode == 2;
+        // (`MG_CASTING_LIGHTS`: the client's `max-casting-lights`, 0 to 3;
+        // not set, its default.)
+        let mut settings = super::batch3::shadow_settings(mode);
+        if let Ok(n) = std::env::var("MG_CASTING_LIGHTS") {
+            settings = settings.replace(
+                "\t[graphics.shadows]\n",
+                &format!("\t[graphics.shadows]\n\t\tmax-casting-lights = {n}\n"),
+            );
+        }
+        let (dir, client, moonglow) =
+            super::batch4::shoot_close_beside(r, &body, &settings, camera, &|v| {
+                v.creature_shadows = on;
+                v.light_shadows = on;
+            });
         print_log(&dir);
-        pictures.push((dir, client));
+        shots.push((dir, client, moonglow.map(|(_, on)| on)));
     }
-    let (best, off) = (&pictures[0].1, &pictures[1].1);
-    let runs = darker_runs(best, off, &pictures[0].0.join("darker.png"), [0.52, 0.62]);
-    eprintln!("{n} ogres: {} shadows south of their feet: {runs:?}", runs.len());
-    eprintln!("{}", pictures[0].0.display());
+    let log =
+        std::fs::read_to_string(shots[0].0.join("user/logs/nwclientLog1.txt")).unwrap_or_default();
+    // (Where the server has each ogre, as the client drew it.)
+    let served: Vec<[f32; 2]> = log
+        .lines()
+        .filter_map(|l| {
+            let rest = l.split("MG_AT ").nth(1)?;
+            let mut words = rest.split_whitespace();
+            let tag = words.next()?;
+            let p: Vec<f32> = words.filter_map(|v| v.parse().ok()).collect();
+            let tag = tag.to_ascii_lowercase();
+            let creature = resref.split('_').next_back().is_some_and(|r| tag.contains(r));
+            (creature && p.len() == 3).then_some([p[0], p[1]])
+        })
+        .collect();
+    let (best, off) = (&shots[0].1, &shots[1].1);
+    darker_runs(best, off, &shots[0].0.join("darker.png"), [0.52, 0.62]);
+    // (The player's place, from the log: Moonglow's camera stood over it.)
+    let pc = log
+        .lines()
+        .find_map(|l| {
+            let p: Vec<f32> = l
+                .split("MG_PC ")
+                .nth(1)?
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            (p.len() == 3).then(|| Vec3::new(p[0], p[1], p[2]))
+        })
+        .unwrap_or(Vec3::new(20.0, 20.0, 0.0));
+    let cam = super::batch4::close_camera(pc, camera);
+    let aspect = best.width as f32 / best.height.max(1) as f32;
+    let to_screen = cam.projection(aspect) * cam.view();
+    // (A floor point's place in the picture, fractions from the top left.)
+    let on_screen = |p: Vec3| {
+        let c = to_screen * p.extend(1.0);
+        [(c.x / c.w + 1.0) * 0.5, (1.0 - c.y / c.w) * 0.5]
+    };
+    let brightness = |img: &Rgba, r: [f32; 4]| {
+        let m = mean(img, r);
+        (m[0] + m[1] + m[2]) / 3.0
+    };
+    let read = |best: &Rgba, off: &Rgba, at: [f32; 2]| -> f32 {
+        let lamp = lamps
+            .iter()
+            .min_by(|a, b| {
+                let d = |l: &[f32; 2]| (l[0] - at[0]).hypot(l[1] - at[1]);
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap();
+        let away = glam::Vec2::new(at[0] - lamp[0], at[1] - lamp[1]).normalize_or_zero();
+        let (mut b, mut o) = (0.0, 0.0);
+        for k in 0..8 {
+            let p = glam::Vec2::from(at) + away * (0.9 + 0.2 * k as f32);
+            let [x, y] = on_screen(p.extend(0.0));
+            if !(0.01..0.99).contains(&x) || !(0.01..0.99).contains(&y) {
+                continue;
+            }
+            let r = [x - 0.004, y - 0.005, x + 0.004, y + 0.005];
+            b += brightness(best, r);
+            o += brightness(off, r);
+        }
+        1.0 - b / o.max(1e-3)
+    };
+    let mut casting = (0, 0);
+    if served.len() != ogres.len() {
+        eprintln!("{name}: the log has {} ogres of {}", served.len(), ogres.len());
+    }
+    let mg = match (&shots[0].2, &shots[1].2) {
+        (Some(b), Some(o)) => {
+            darker_runs(b, o, &shots[0].0.join("darker_moonglow.png"), [0.52, 0.62]);
+            Some((b, o))
+        }
+        _ => None,
+    };
+    // (Each creature where the server has the one nearest its place: the
+    // log lists them in no order of their placing.)
+    let mut left = served.clone();
+    for (i, &(placed, _)) in ogres.iter().enumerate() {
+        let d = |p: &[f32; 2]| (p[0] - placed[0]).hypot(p[1] - placed[1]);
+        let nearest = (0..left.len()).min_by(|&a, &b| d(&left[a]).total_cmp(&d(&left[b])));
+        let at = nearest.map_or(placed, |k| left.swap_remove(k));
+        let client = read(best, off, at);
+        let ours = mg.map(|(b, o)| read(b, o, placed));
+        casting.0 += usize::from(client > 0.04);
+        casting.1 += usize::from(ours.is_some_and(|d| d > 0.04));
+        eprintln!(
+            "{name}: ogre {i:2} at ({:5.2}, {:5.2}) (placed ({:5.2}, {:5.2})): darker by {client:.3} \
+             in the client, {} in Moonglow",
+            at[0],
+            at[1],
+            placed[0],
+            placed[1],
+            ours.map_or("-".into(), |d| format!("{d:.3}"))
+        );
+    }
+    eprintln!(
+        "{name}: {} ogres, {} casting in the client, {} in Moonglow; {}",
+        ogres.len(),
+        casting.0,
+        casting.1,
+        shots[0].0.display()
+    );
+    casting
 }
 
 /// A player's own light at night (the deferred list's "Shadows": Moonglow
@@ -1254,6 +1470,174 @@ fn batch6_player_light_at_night() {
         eprintln!("{what}: darker by {:.3}", super::batch3::darker(best, off, r));
     }
     eprintln!("{}", pictures[0].0.display());
+}
+
+/// The player's own light's shadows (the owner's ruling "player light
+/// shadows: yes"): a ttr01 field at night with no moon shadows (opacity
+/// 100), the player visible, facing north, at (20, 20), four commoners
+/// 3 m north, east, south and west of it, each facing away; the client
+/// with Creature Shadow Detail Best, Off and (`dim_alone` only) Fast,
+/// Moonglow's area view beside it with the player's light at the player's
+/// place (`View::player`). Cases (`MG_B6_CASES`): `dim_alone` (ambient
+/// and diffuse 0x101010: the vision light on), `dim_lamp` (and a lamp post,
+/// placeables.2da row 73, 5 m east of the player: which casts, the
+/// player's light or the lamp), `bright_lamp` (0x606060 each: the vision
+/// light out). Each commoner's shadow is read just beyond its feet away
+/// from the player and, with a lamp, away from the lamp: how much darker
+/// Best (or Fast) is than Off there; `darker.png` to look at.
+///
+/// Predicted (before the client's pictures): every commoner casting
+/// outward from the vision model's other light (`fx_light_clr`'s
+/// `AuroraLight01`: black, `shadow 1`), and with the lamp that light
+/// alone casting, as the client casts from the one light nearest the
+/// player. Seen (2026-11-27, 89.8193.37): neither. Alone, no creature
+/// casts at Best or Fast (darker by 0.001 at most, `darker.png` black
+/// but the creatures' edges); with the lamp, the lamp casts every
+/// creature's shadow, the player's too, in the dim area as in the bright
+/// one (west of the west commoner 0.21, north and south of the others
+/// 0.38 to 0.39; the east one's, 2 m from the lamp, short, under it).
+/// So the player's vision light casts nothing and takes no lamp's place:
+/// Moonglow's player's light, which casts none, draws the same. (The
+/// lamp's shadows darken alike in the dim area and the bright one, whose
+/// picture is 38 against 22 of 255 Off: Moonglow's, by the lamp's share,
+/// 0.48 and 0.11; alike since 2026-11-28, by the floor's distance from the
+/// lamp, [`batch6_lamp_shadow_levels`]: seen again 2026-11-28, 0.42, 0.40
+/// and 0.25 north, south and west in both, the client's 0.39, 0.38 and
+/// 0.21.)
+#[test]
+#[ignore]
+fn batch6_player_light_shadows() {
+    let only = std::env::var("MG_B6_CASES").ok();
+    let wanted = |c: &str| only.as_deref().is_none_or(|o| o.split(',').any(|x| x == c));
+    let start = Vec3::new(20.0, 20.0, 0.0);
+    let lamp = Vec3::new(25.0, 20.0, 0.0);
+    let people: [(Vec3, f32); 4] = [
+        (start + Vec3::new(0.0, 3.0, 0.0), 90.0),
+        (start + Vec3::new(3.0, 0.0, 0.0), 0.0),
+        (start + Vec3::new(0.0, -3.0, 0.0), 270.0),
+        (start + Vec3::new(-3.0, 0.0, 0.0), 180.0),
+    ];
+    let camera = (90.0, 16.0, 10.0);
+    let cases: [(&str, u32, bool, &[u8]); 3] = [
+        ("dim_alone", 0x101010, false, &[2, 0, 1]),
+        ("dim_lamp", 0x101010, true, &[2, 0]),
+        ("bright_lamp", 0x606060, true, &[2, 0]),
+    ];
+    for (case, level, with_lamp, modes) in cases {
+        if !wanted(case) {
+            continue;
+        }
+        let mut shots = Vec::new();
+        for &mode in modes {
+            let light = Lighting { ambient: level, diffuse: level, main_light: 0, only_tile: None };
+            let mut r = Reading::new(&format!("player_shadows_{case}_{mode}"), "ttr01", light, &[]);
+            for (label, v) in
+                [("SunShadows", 0u8), ("MoonShadows", 0), ("ShadowOpacity", 100), ("IsNight", 1)]
+            {
+                r.are.root.set(label, Value::Byte(v));
+            }
+            for &(at, facing) in &people {
+                super::batch3::put_creature(&mut r, "nw_commale", at.to_array(), facing);
+            }
+            if with_lamp {
+                r.place(73, lamp.to_array(), 0.0, &[("Static", Value::Byte(0))]);
+            }
+            let on = mode != 0;
+            let (dir, client, moonglow) = super::batch4::shoot_close_beside_at(
+                r,
+                super::batch3::WHERE,
+                &super::batch3::shadow_settings(mode),
+                camera,
+                &|v, pc| {
+                    (v.creature_shadows, v.light_shadows) = (on, on);
+                    v.player = Some((pc, std::f32::consts::FRAC_PI_2));
+                },
+            );
+            print_log(&dir);
+            shots.push((mode, dir, client, moonglow.map(|(_, on)| on)));
+        }
+        let off = shots.iter().find(|s| s.0 == 0).map(|s| s.2.clone()).unwrap();
+        let off_mg = shots.iter().find(|s| s.0 == 0).and_then(|s| s.3.clone());
+        let log = std::fs::read_to_string(shots[0].1.join("user/logs/nwclientLog1.txt"))
+            .unwrap_or_default();
+        let pc = log
+            .lines()
+            .find_map(|l| {
+                let p: Vec<f32> = l
+                    .split("MG_PC ")
+                    .nth(1)?
+                    .split_whitespace()
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                (p.len() == 3).then(|| Vec3::new(p[0], p[1], p[2]))
+            })
+            .unwrap_or(start);
+        let cam = super::batch4::close_camera(pc, camera);
+        let aspect = off.width as f32 / off.height.max(1) as f32;
+        let to_screen = cam.projection(aspect) * cam.view();
+        let on_screen = |p: Vec3| {
+            let c = to_screen * p.extend(1.0);
+            [(c.x / c.w + 1.0) * 0.5, (1.0 - c.y / c.w) * 0.5]
+        };
+        let around = |p: Vec3| {
+            let [x, y] = on_screen(p);
+            [x - 0.012, y - 0.012, x + 0.012, y + 0.012]
+        };
+        for (mode, dir, client, moonglow) in shots.iter().filter(|s| s.0 != 0) {
+            darker_runs(client, &off, &dir.join("darker.png"), [0.45, 0.55]);
+            if let (Some(m), Some(o)) = (moonglow, &off_mg) {
+                darker_runs(m, o, &dir.join("darker_moonglow.png"), [0.45, 0.55]);
+            }
+            for (i, &(at, _)) in people.iter().enumerate() {
+                let from_player = (at - pc).truncate().normalize_or_zero().extend(0.0);
+                let beyond = at + from_player * 1.2;
+                let ours = |p: Vec3| {
+                    moonglow
+                        .as_ref()
+                        .zip(off_mg.as_ref())
+                        .map(|(m, o)| super::batch3::darker(m, o, around(p)))
+                };
+                let shown = |d: Option<f32>| d.map_or("-".to_string(), |d| format!("{d:.3}"));
+                let (theirs, mine) =
+                    (super::batch3::darker(client, &off, around(beyond)), ours(beyond));
+                let mut line = format!(
+                    "{case} mode {mode}: commoner {i} at ({:.1}, {:.1}): away from the player \
+                     darker by {theirs:.3} in the client, {} in Moonglow",
+                    at.x,
+                    at.y,
+                    shown(mine)
+                );
+                // (Seen: the player's light casts none, in the client or
+                // in Moonglow.)
+                if !with_lamp {
+                    assert!(theirs < 0.04, "{line}: the client's player's light casts");
+                    assert!(mine.is_none_or(|d| d < 0.04), "{line}: Moonglow's casts");
+                }
+                if with_lamp {
+                    let from_lamp = (at - lamp).truncate().normalize_or_zero().extend(0.0);
+                    let beyond = at + from_lamp * 1.2;
+                    let (theirs, mine) =
+                        (super::batch3::darker(client, &off, around(beyond)), ours(beyond));
+                    line += &format!(
+                        "; away from the lamp {theirs:.3} in the client, {} in Moonglow",
+                        shown(mine)
+                    );
+                    // (Seen: the lamp casts the north and south commoners'
+                    // shadows whether the player's light is on or not; the
+                    // player's light takes no lamp's place.)
+                    if i % 2 == 0 {
+                        assert!(theirs > 0.2, "{line}: the client's lamp casts none");
+                        assert!(
+                            mine.is_none_or(|d| d > 0.04),
+                            "{line}: Moonglow's lamp casts none"
+                        );
+                    }
+                }
+                eprintln!("{line}");
+            }
+            eprintln!("{case} mode {mode}: {}", dir.display());
+        }
+    }
 }
 
 /// Creatures whose nodes an animation moves otherwise by number than by
@@ -1453,4 +1837,559 @@ fn batch6_cut_out_lighter() {
         }
         region_means(&dir, &format!("{part}: floor"), [0.40, 0.60, 0.44, 0.64], &names);
     }
+}
+
+/// A case of [`batch6_lamp_shadow_levels`]: the area's ambient and diffuse
+/// (the moon's, by night), the lamp's lightcolor.2da row (the lamp post's
+/// is 6, PaleYellow), its light's `radius` and `shadowradius`
+/// (`fx_placeable01`'s 10 and 15) and the area's ShadowOpacity.
+#[derive(Clone, Copy)]
+struct LampCase {
+    name: &'static str,
+    ambient: u32,
+    diffuse: u32,
+    color: u8,
+    radius: f32,
+    shadow_radius: f32,
+    opacity: u8,
+    /// The light's `verticaldisplacement` (3) and the lamp's
+    /// `LightOffsetZ` (3.87).
+    vertical: f32,
+    height: f32,
+    /// The creatures' blueprint.
+    caster: &'static str,
+}
+
+/// [`batch6_lamp_shadow_levels`]'s cases.
+const LAMP_CASES: [LampCase; 20] = {
+    const fn gray(name: &'static str, level: u32) -> LampCase {
+        LampCase {
+            name,
+            ambient: level,
+            diffuse: level,
+            color: 6,
+            radius: 10.0,
+            shadow_radius: 15.0,
+            opacity: 100,
+            vertical: 3.0,
+            height: 3.87363,
+            caster: "nw_commale",
+        }
+    }
+    let base = gray("x", 0x303030);
+    [
+        gray("gray00", 0x000000),
+        gray("gray10", 0x101010),
+        gray("gray30", 0x303030),
+        gray("gray60", 0x606060),
+        gray("gray90", 0x909090),
+        gray("grayc0", 0xC0C0C0),
+        LampCase { name: "warm", ambient: 0x603010, diffuse: 0x804018, ..base },
+        LampCase { name: "white", color: 2, ..base },
+        LampCase { name: "red", color: 25, ..base },
+        LampCase { name: "radius15", radius: 15.0, ..base },
+        LampCase { name: "shadow30", shadow_radius: 30.0, ..base },
+        LampCase { name: "opacity50", opacity: 50, ..base },
+        LampCase { name: "shadow20", shadow_radius: 20.0, ..base },
+        LampCase { name: "shadow12", shadow_radius: 12.0, ..base },
+        LampCase { name: "vertical0", vertical: 0.0, ..base },
+        LampCase { name: "low", height: 1.5, ..base },
+        // (Predicted before they were run: the findings.)
+        LampCase { name: "fresh_sr25", shadow_radius: 25.0, ..base },
+        LampCase { name: "fresh_tall", height: 6.0, ..base },
+        LampCase {
+            name: "fresh_mix",
+            ambient: 0x202060,
+            diffuse: 0x404080,
+            color: 19,
+            shadow_radius: 18.0,
+            vertical: 1.0,
+            opacity: 70,
+            ..base
+        },
+        LampCase { name: "fresh_ogre", caster: "nw_ogre01", ..base },
+    ]
+};
+
+/// The lamp of [`batch6_lamp_shadow_levels`] and where its commoners stand
+/// about it: (bearing from east, degrees; metres from the lamp).
+pub(super) const LAMP_AT: [f32; 2] = [22.0, 22.0];
+pub(super) const LAMP_RING: [(f32, f32); 8] = [
+    (0.0, 9.0),
+    (45.0, 6.0),
+    (90.0, 3.0),
+    (135.0, 4.5),
+    (180.0, 12.0),
+    (225.0, 10.5),
+    (270.0, 2.0),
+    (315.0, 7.5),
+];
+
+/// How dark a lamp's shadow is across the area's light (the deferred
+/// list's "Shadows": a lamp's shadow is as dark in a bright area as in a
+/// dim one): a rural field (ttr01) by night, no sun or moon shadows, the
+/// player invisible at (20, 20), a lamp post (placeables.2da row 73, or a
+/// copy of it with another `LightColor`) at [`LAMP_AT`] and eight
+/// commoners about it ([`LAMP_RING`]), seen from 25 m nearly overhead
+/// (`SetCameraFacing(90, 25, 10)`, where the shadow plane's fade is 1).
+/// Each case ([`LAMP_CASES`]; `MG_LD_CASES` picks) is three client runs:
+/// `fs_shadowplane` patched to paint its vertex alpha (red) beside two
+/// constants (green 0.5, blue 0.25, from which the picture's gamma is
+/// read back), then Creature Shadow Detail Best and Off unpatched
+/// (`MG_LD_RUNS`: `plane`, `best`, `off`). Each commoner's shadow is read
+/// half its length beyond it: the plane's alpha, how much darker Best is
+/// than Off (the median of its pixels), and Moonglow's (Shaders on) at
+/// Fast and High, light shadows on against off. Each commoner's line is
+/// written to `lamp_dark_table.txt` and every shadow pixel's to
+/// `lamp_dark_<case>.csv` in the test output (`MG_CLIENT_PICTURES` draws
+/// Moonglow's side again from an earlier run's pictures).
+///
+/// Seen (2026-11-28, 89.8193.37): the plane's alpha is the darkness the
+/// picture shows (Best against Off within 0.01 but at the commoner 2 m
+/// out, 0.68 against 0.70, its body over it) and the same, to 0.005, at
+/// every area level (black to 0xC0C0C0), in the warm area, with a white
+/// or a red lamp and with radius 15: 0.70, 0.61, 0.49, 0.38, 0.25, 0.15
+/// and 0.07 for the commoners 2, 3, 4.5, 6, 7.5, 9 and 10.5 m out, the one
+/// 12 m out a sliver. Half as dark at opacity 50; darker and longer with a
+/// `shadowradius` of 20, 25 or 30, lighter with 12; lighter as the light
+/// is higher. By the metre the floor's alpha falls in a line, 1 over the
+/// `shadowradius` a metre, to nothing about where its source is the
+/// `shadowradius` away (the findings, "A light's shadow fades with the
+/// distance along the ground"; the `fresh_` cases were predicted by it
+/// before they were run, within 0.04). Moonglow, by the lamp's share, gave
+/// 0.86 to 1.0 in the black field and under 0.2 from 0x909090. The cases
+/// that override `fx_placeable01` or the lamp's row change Moonglow's as
+/// they do the client's: it reads the loaded light
+/// (`mg_preview::placeable_light`).
+///
+/// Held: over every plane pixel 2.5 m or more out, where a commoner has 40,
+/// the median of Moonglow's darkness less the plane's alpha is within 0.02,
+/// and no more than 5 pixels 0.1 m or more past the fall's end are darkened
+/// where the client's are not, at Fast and at High. (Seen 2026-11-29: within
+/// 0.012 in the 20 cases, and none past the end; by the straight distance
+/// the 12 m commoner's gave 0.05 and more there. A shadow whose alpha is
+/// under 0.02 all over, as that commoner's, could be drawn nowhere and pass:
+/// the others hold it.)
+#[test]
+#[ignore]
+fn batch6_lamp_shadow_levels() {
+    let only = std::env::var("MG_LD_CASES").ok();
+    let runs = std::env::var("MG_LD_RUNS").unwrap_or_else(|_| "plane,best,off".into());
+    let base = base_game();
+    let plane = program(&base, "fs_shadowplane");
+    let painted = patched(
+        &plane,
+        "gl_FragColor = FragmentColor;",
+        "gl_FragColor = vec4(VertexColor.a, 0.5, 0.25, 1.0);",
+    );
+    let lamp_row: Vec<String> = {
+        let t = base.resman.get_named("placeables", ResType::TWODA).unwrap();
+        let t = String::from_utf8_lossy(&t).into_owned();
+        t.lines()
+            .find(|l| l.split_whitespace().next() == Some("73"))
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let camera = (90.0, 25.0, 10.0);
+    let lamp = Vec3::new(LAMP_AT[0], LAMP_AT[1], 0.0);
+    let ring: Vec<Vec3> = LAMP_RING
+        .iter()
+        .map(|&(a, d)| lamp + Vec3::new(a.to_radians().cos(), a.to_radians().sin(), 0.0) * d)
+        .collect();
+    let (mut table, mut failed) = (Vec::new(), Vec::new());
+    for case in LAMP_CASES {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|x| x == case.name)) {
+            continue;
+        }
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut row = 73;
+        if case.color != 6 || case.height != 3.87363 {
+            let (mut t, first) = placeables_with(&base, &[]);
+            let mut r = lamp_row.clone();
+            r[0] = first.to_string();
+            r[4] = case.color.to_string();
+            r[7] = case.height.to_string();
+            t += &(r.join(" ") + "\n");
+            files.push(("placeables.2da".into(), t.into_bytes()));
+            row = first;
+        }
+        if (case.radius, case.shadow_radius, case.vertical) != (10.0, 15.0, 3.0) {
+            files.push(("fx_placeable01.mdl".into(), lamp_light_model(case).into_bytes()));
+        }
+        let light = Lighting {
+            ambient: case.ambient,
+            diffuse: case.diffuse,
+            main_light: 0,
+            only_tile: None,
+        };
+        let mut shots: HashMap<&str, (PathBuf, Rgba)> = HashMap::new();
+        let mut kept = None;
+        for run in ["plane", "best", "off"] {
+            if !runs.split(',').any(|x| x == run) {
+                continue;
+            }
+            let mut overrides = files.clone();
+            if run == "plane" {
+                overrides.push(("fs_shadowplane.shd".into(), painted.clone().into_bytes()));
+            }
+            let mut r = Reading::new(
+                &format!("lamp_dark_{}_{run}", case.name),
+                "ttr01",
+                light,
+                &as_overrides(&overrides),
+            );
+            for (label, v) in [
+                ("SunShadows", 0u8),
+                ("MoonShadows", 0),
+                ("ShadowOpacity", case.opacity),
+                ("IsNight", 1),
+            ] {
+                r.are.root.set(label, Value::Byte(v));
+            }
+            for &at in &ring {
+                let facing = (at - lamp).y.atan2((at - lamp).x).to_degrees();
+                super::batch3::put_creature(&mut r, case.caster, at.to_array(), facing);
+            }
+            r.place(row, lamp.to_array(), 0.0, &[("Static", Value::Byte(0))]);
+            if run == "best" || kept.is_none() {
+                kept = Some((r.are.clone(), r.git.clone(), r.dir.clone()));
+            }
+            let body = format!("{INVISIBLE}\n{}", super::batch3::WHERE);
+            let mode = if run == "off" { 0 } else { 2 };
+            let (dir, shot) = r.shoot(
+                &enter(&super::readings::logged(&body), camera),
+                &super::batch3::shadow_settings(mode),
+            );
+            print_log(&dir);
+            shots.insert(run, (dir, shot));
+        }
+        let Some((are, git, dir)) = kept else { continue };
+        let pc = {
+            let log =
+                std::fs::read_to_string(dir.join("user/logs/nwclientLog1.txt")).unwrap_or_default();
+            log.lines()
+                .find_map(|l| {
+                    let p: Vec<f32> = l
+                        .split("MG_PC ")
+                        .nth(1)?
+                        .split_whitespace()
+                        .filter_map(|v| v.parse().ok())
+                        .collect();
+                    (p.len() == 3).then(|| Vec3::new(p[0], p[1], p[2]))
+                })
+                .unwrap_or(Vec3::new(20.0, 20.0, 0.0))
+        };
+        // Where the server stood the commoners (it may push them).
+        let stood: Vec<Vec3> = {
+            let log =
+                std::fs::read_to_string(dir.join("user/logs/nwclientLog1.txt")).unwrap_or_default();
+            let at: Vec<Vec3> = log
+                .lines()
+                .filter_map(|l| {
+                    let p: Vec<f32> = l
+                        .split("MG_AT ")
+                        .nth(1)?
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|v| v.parse().ok())
+                        .collect();
+                    (p.len() == 3).then(|| Vec3::new(p[0], p[1], p[2]))
+                })
+                .collect();
+            ring.iter()
+                .map(|&p| {
+                    at.iter()
+                        .copied()
+                        .filter(|a| (*a - p).truncate().length() < 1.5)
+                        .min_by(|a, b| (*a - p).length().partial_cmp(&(*b - p).length()).unwrap())
+                        .map_or(p, |a| a.with_z(0.0))
+                })
+                .collect()
+        };
+        let (w, h) = shots.values().next().map(|s| (s.1.width, s.1.height)).unwrap();
+        let cam = super::batch4::close_camera(pc, camera);
+        let to_screen = cam.projection(w as f32 / h.max(1) as f32) * cam.view();
+        let on_screen = |p: Vec3| {
+            let c = to_screen * p.extend(1.0);
+            [(c.x / c.w + 1.0) * 0.5, (1.0 - c.y / c.w) * 0.5]
+        };
+        // Moonglow's pictures: light shadows off, on at Fast, on at High.
+        let moonglow = moonglow_lamp_pictures(&dir, &are, &git, &cam, (w, h));
+        // Every pixel of the shadows: the plane's alpha (red over twice
+        // the green constant, 0.5: the picture is linear in it), how much
+        // darker Best is than Off, and Moonglow's at Fast and High, with
+        // the ground's distance from the lamp under it.
+        let from_screen = to_screen.inverse();
+        let ground = |x: usize, y: usize| {
+            let ndc =
+                [(x as f32 + 0.5) / w as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / h as f32 * 2.0];
+            let at = |z: f32| {
+                let p = from_screen * glam::Vec4::new(ndc[0], ndc[1], z, 1.0);
+                p.truncate() / p.w
+            };
+            let (a, b) = (at(0.2), at(0.8));
+            a + (b - a) * (a.z / (a.z - b.z))
+        };
+        let lamp_px = on_screen(lamp);
+        let bearing = |p: [f32; 2]| {
+            ((lamp_px[1] - p[1]) * h as f32).atan2((p[0] - lamp_px[0]) * w as f32).to_degrees()
+        };
+        let sectors: Vec<f32> = stood.iter().map(|&p| bearing(on_screen(p))).collect();
+        let mut csv = String::from("case,caster,x,y,d,alpha,client,fast,high\n");
+        let mut per: Vec<[Vec<f32>; 4]> = vec![Default::default(); stood.len()];
+        // Moonglow's darkness less the plane's alpha, pixel by pixel, at
+        // Fast and at High, and how many pixels beyond the fall's end it
+        // darkens where the client does not.
+        let mut less: Vec<[Vec<f32>; 2]> = vec![Default::default(); stood.len()];
+        let mut beyond = vec![[0usize; 2]; stood.len()];
+        let mut plane_px = vec![0usize; stood.len()];
+        let plane_img = shots.get("plane").map(|s| &s.1);
+        let pair = shots.get("best").zip(shots.get("off")).map(|(b, o)| (&b.1, &o.1));
+        let lum =
+            |img: &Rgba, i: usize| img.data[i..i + 3].iter().map(|&c| f32::from(c)).sum::<f32>();
+        let dark = |a: &Rgba, b: &Rgba, i: usize| {
+            let o = lum(b, i);
+            (o >= 6.0).then(|| 1.0 - lum(a, i) / o)
+        };
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let fx = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+                let b = bearing(fx);
+                let Some(k) = sectors.iter().position(|s| {
+                    let d = (b - s).rem_euclid(360.0);
+                    d.min(360.0 - d) < 12.0
+                }) else {
+                    continue;
+                };
+                let g = ground(x, y);
+                let d = (g - lamp).truncate().length();
+                if d < (stood[k] - lamp).truncate().length() + 0.2 {
+                    continue;
+                }
+                let alpha = plane_img.and_then(|img| {
+                    let px = &img.data[i..i + 3];
+                    (px[1].abs_diff(128) <= 3 && px[2].abs_diff(64) <= 3)
+                        .then(|| f32::from(px[0]) * 0.5 / f32::from(px[1]))
+                });
+                let client = pair.and_then(|(b, o)| dark(b, o, i));
+                let (fast, high) = moonglow
+                    .as_ref()
+                    .map_or((None, None), |m| (dark(&m.1, &m.0, i), dark(&m.2, &m.0, i)));
+                let shown = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.4}"));
+                let in_shadow = alpha.is_some()
+                    || (plane_img.is_none() && client.is_some_and(|c| c > 0.05))
+                    || fast.is_some_and(|c| c > 0.03)
+                    || high.is_some_and(|c| c > 0.03);
+                if !in_shadow {
+                    continue;
+                }
+                csv += &format!(
+                    "{},{k},{:.3},{:.3},{d:.3},{},{},{},{}\n",
+                    case.name,
+                    g.x,
+                    g.y,
+                    shown(alpha),
+                    shown(client),
+                    shown(fast),
+                    shown(high)
+                );
+                let masked = alpha.is_some() || plane_img.is_none();
+                if masked {
+                    if let Some(a) = alpha {
+                        per[k][0].push(a);
+                    }
+                    if let Some(c) = client.filter(|&c| plane_img.is_some() || c > 0.05) {
+                        per[k][1].push(c);
+                    }
+                    if plane_img.is_some() || client.is_some_and(|c| c > 0.05) {
+                        per[k][2].extend(fast);
+                        per[k][3].extend(high);
+                    }
+                }
+                if let Some(a) = alpha.filter(|_| d > 2.5) {
+                    plane_px[k] += 1;
+                    for (into, mine) in less[k].iter_mut().zip([fast, high]) {
+                        into.extend(mine.map(|v| v - a));
+                    }
+                }
+                // (The commoner to the southwest's shadow lies on lower
+                // ground, where `g` is not the place.)
+                let past = lamp_fan_distance(g - lamp) > lamp_fall_end(&case) + 0.1;
+                if plane_img.is_some() && k != 5 && past && client.or(alpha).unwrap_or(0.0) < 0.01 {
+                    for (n, mine) in beyond[k].iter_mut().zip([fast, high]) {
+                        *n += usize::from(mine.is_some_and(|v| v > 0.03));
+                    }
+                }
+            }
+        }
+        std::fs::write(mg_testkit::test_output().join(format!("lamp_dark_{}.csv", case.name)), csv)
+            .unwrap();
+        let mut held = 0;
+        for (k, (&at, &(bearing, d))) in stood.iter().zip(&LAMP_RING).enumerate() {
+            let m = |v: &mut Vec<f32>| {
+                if v.len() < 4 { "-".to_string() } else { format!("{:.3}", median(v)) }
+            };
+            let [a, c, f, hh] = &mut per[k];
+            let line = format!(
+                "{} commoner {k} (bearing {bearing}, {d} m; stood {:.2} m): plane alpha {} \
+                 ({} px), client darker {}, Moonglow Fast {} High {}; past 2.5 m {} px, \
+                 Moonglow less the plane (median, 95th percentile either way) Fast {} High {}, \
+                 past the fall's end Fast {} px High {} px",
+                case.name,
+                (at - lamp).truncate().length(),
+                m(a),
+                a.len(),
+                m(c),
+                m(f),
+                m(hh),
+                plane_px[k],
+                spread(&less[k][0]),
+                spread(&less[k][1]),
+                beyond[k][0],
+                beyond[k][1],
+            );
+            eprintln!("{line}");
+            // (Seen: the plane's alpha is the picture's darkness; but by the
+            // commoner 2 m out, whose body lies over its short shadow.)
+            let (alpha, client) = (median_of(a), median_of(c));
+            if let (Some(alpha), Some(client), true) = (alpha, client, d > 2.5 && a.len() >= 100)
+                && (alpha - client).abs() >= 0.05
+            {
+                failed.push(format!("{line}: the plane's alpha"));
+            }
+            for ((quality, less), beyond) in
+                ["Fast", "High"].into_iter().zip(&mut less[k]).zip(beyond[k])
+            {
+                // (A shadow drawn nowhere reads 0 at every pixel; no sample
+                // at all is no GPU, or a picture too dark to read.)
+                let n = plane_px[k];
+                if n > 0 && less.len() < n.min(40) {
+                    failed.push(format!(
+                        "{line}: {n} plane px, {} of Moonglow's {quality}",
+                        less.len()
+                    ));
+                } else if n >= 40 {
+                    let off = median(less);
+                    if off.abs() > 0.02 {
+                        failed.push(format!("{line}: Moonglow's {quality} off by {off:+.3}"));
+                    }
+                }
+                if beyond > 5 {
+                    failed.push(format!("{line}: Moonglow's {quality} past the fall's end"));
+                }
+            }
+            if shots.contains_key("plane") {
+                match plane_px[k] {
+                    40.. => held += 1,
+                    n => eprintln!("{} commoner {k}: not held, {n} plane px", case.name),
+                }
+            }
+            table.push(line);
+        }
+        if shots.contains_key("plane") && held < 6 {
+            failed.push(format!("{}: {held} commoners held", case.name));
+        }
+        eprintln!("{}: {held} commoners held: {}", case.name, dir.display());
+    }
+    let out = mg_testkit::test_output().join("lamp_dark_table.txt");
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+    file.write_all((table.join("\n") + "\n").as_bytes()).unwrap();
+    eprintln!("the readings: {}", out.display());
+    assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// Where a case's shadows end along the ground, metres from the lamp toward
+/// a corner of the client's fan. (This and [`lamp_fan_distance`] are the
+/// reading's own arithmetic, so that a fault of `mg_render`'s shows.)
+fn lamp_fall_end(case: &LampCase) -> f32 {
+    let h = case.height + case.vertical;
+    (case.shadow_radius.powi(2) - h * h).max(0.0).sqrt()
+}
+
+/// The distance along the ground of `v` from the lamp over the client's
+/// fan: nine triangles, the middles of their far sides 20 degrees from the
+/// corners, 40 apart.
+fn lamp_fan_distance(v: Vec3) -> f32 {
+    let off = (v.y.atan2(v.x).to_degrees().rem_euclid(40.0) - 20.0).to_radians();
+    v.truncate().length() * off.cos() / 20f32.to_radians().cos()
+}
+
+/// The median of `v` and the 95th percentile of its sizes, "-" for none.
+fn spread(v: &[f32]) -> String {
+    if v.is_empty() {
+        return "-".into();
+    }
+    let mut sizes: Vec<f32> = v.iter().map(|x| x.abs()).collect();
+    sizes.sort_by(f32::total_cmp);
+    format!("{:+.3} ({:.3})", median(&mut v.to_vec()), sizes[(v.len() - 1) * 95 / 100])
+}
+
+/// `fx_placeable01` (the light the game gives a placeable with a
+/// `LightColor`) with `case`'s radius and shadow radius.
+fn lamp_light_model(case: LampCase) -> String {
+    format!(
+        "newmodel fx_placeable01\nsetsupermodel fx_placeable01 NULL\nclassification effect\n\
+         setanimationscale 1\nbeginmodelgeom fx_placeable01\nnode dummy fx_placeable01\n  \
+         parent NULL\n  position 0 0 0\n  orientation 0 0 0 0\nendnode\n\
+         node light AuroraLight01\n  parent fx_placeable01\n  ambientonly 0\n  shadow 1\n  \
+         isdynamic 0\n  affectdynamic 1\n  lightpriority 4\n  fadingLight 1\n  \
+         position 0 0 0\n  orientation 0 0 0 0\n  radius {}\n  color 0 0 0\n  \
+         shadowradius {}\n  verticaldisplacement {}\nendnode\nendmodelgeom fx_placeable01\n\
+         donemodel fx_placeable01\n",
+        case.radius, case.shadow_radius, case.vertical
+    )
+}
+
+/// The median of `v` (sorted in place).
+fn median(v: &mut [f32]) -> f32 {
+    v.sort_by(f32::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The median of `v` where it has 4 values or more.
+fn median_of(v: &mut [f32]) -> Option<f32> {
+    (v.len() >= 4).then(|| median(v))
+}
+
+/// Moonglow's area view (Shaders on) of a reading's area from `camera`:
+/// light shadows off, on at Fast and on at High, kept beside the client's
+/// picture as `moonglow_off.png`, `moonglow_fast.png`, `moonglow_high.png`.
+pub(super) fn moonglow_lamp_pictures(
+    dir: &Path,
+    are: &Gff,
+    git: &Gff,
+    camera: &Camera,
+    (w, h): (u32, u32),
+) -> Option<(Rgba, Rgba, Rgba)> {
+    crate::common::gpu_after_display();
+    let gpu = Gpu::headless()?;
+    let game = GameData::open(&GameInstall::new(
+        mg_testkit::nwn_root().unwrap(),
+        Some(dir.join("user")),
+        "en",
+    ))
+    .unwrap();
+    let tileset = mg_area::tileset(&game, are.root.resref("Tileset").unwrap()).ok();
+    let model = mg_area::AreaModel::read(&game, &are.root, &git.root, tileset.as_ref());
+    let area_scene = mg_area::AreaScene::new(&gpu, &game, &model);
+    let draw = |on: bool, high: bool, name: &str| {
+        let mut v = mg_area::View { fog: false, ..mg_area::View::of(&model) };
+        (v.creature_shadows, v.light_shadows) = (on, on);
+        let scene = area_scene.scene(&model, &v);
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, 4);
+        r.game_shaders = true;
+        r.shadow_volumes = high;
+        let img = r.render_image(&gpu, &game.resman, &scene, camera, w, h);
+        save_png(&img, &dir.join(format!("{name}.png")));
+        img
+    };
+    Some((
+        draw(false, false, "moonglow_off"),
+        draw(true, false, "moonglow_fast"),
+        draw(true, true, "moonglow_high"),
+    ))
 }

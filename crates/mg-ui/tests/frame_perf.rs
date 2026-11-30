@@ -32,9 +32,14 @@
 //! `FRAME_TEXTURE_LIMIT=<pixels>` is Options › Area › Largest textures,
 //! and `FRAME_UNCOMPRESSED=1` uploads TGAs as RGBA8, not compressed as
 //! they are read, and `FRAME_AREAS=<resref,…>` opens those areas instead
-//! of the campaign's middle and largest, and `FRAME_SAMPLES=1` (or `2`) is
-//! Options › Area › Anti-aliasing Off (or 2×). (With another program drawing, the game say,
-//! the GPU's times are as much that program's: close it for those.)
+//! of the campaign's middle and largest, and `FRAME_SAMPLES=1` (or `2`, `8`,
+//! `16`) is Options › Area › Anti-aliasing Off (or 2×, 8×, 16×), and
+//! `FRAME_PARTS_SAMPLES=8,16` times the areas taken apart at those counts too. (With another program drawing, the game say,
+//! the GPU's times are as much that program's: close it for those.) Each
+//! view's figures say the GPU's clock while it was timed (Linux's amdgpu;
+//! "n/a" elsewhere): its times follow it. The areas taken apart are drawn
+//! as the app draws, one frame on the GPU while the next is encoded
+//! ([`GpuWatch`]); `FRAME_BLOCKING=1` waits for each frame instead.
 
 mod render_views;
 #[allow(dead_code)]
@@ -47,6 +52,7 @@ use egui_kittest::kittest::{NodeT as _, Queryable};
 use mg_core::{ResRef, ResType};
 use mg_module::palette::BlueprintKind;
 use mg_resman::{GameInstall, ResKey};
+use mg_testkit::clocks::Clocks;
 use mg_ui::{Action, Moonglow, NoDialogs, Tab};
 
 /// The window's size: the development machine's screen less its taskbar
@@ -147,7 +153,10 @@ const KNOWN_OVER: &[(&str, &str)] = &[
     // of them selected and dragged, 18.7 to 19.1 ms (their boxes made anew
     // each frame, 3 ms, and the Properties panel of 5,000, 2.2 to 2.9).
     // (At load 4 to 5, those at rest are under the budget, 6.3 to 7.0 ms;
-    // at load 12 to 16 they crossed its margin, 9.0 to 11.4.)
+    // at load 12 to 16 they crossed its margin, 9.0 to 11.4.) 2026-11-26,
+    // the boxes drawn in the picture (`Scene::boxes`; load 10 to 15): all
+    // dragged 12.4 to 12.9 ms, +2.1 to 2.3 over one (were 14.9 to 17.2,
+    // +3.5 to 5.5, alternated in the same hour).
     ("area of 5,000 placeables, one selected, dragged", LARGEST),
     ("area of 5,000 placeables, all selected, dragged", TIMING),
 ];
@@ -279,6 +288,8 @@ struct Frames {
     again: Duration,
     /// What asked for the frame after the last.
     causes: Vec<String>,
+    /// The GPU's clock while they ran ([`mg_testkit::clocks`]).
+    clocks: mg_testkit::clocks::Read,
 }
 
 fn frames(
@@ -313,7 +324,13 @@ fn frames(
         passes: 0,
         again: Duration::MAX,
         causes: Vec::new(),
+        clocks: None,
     };
+    // (The harness's device where no 3D view has one: the same GPU.)
+    let clock_file = device.as_ref().and_then(sclk_file).or_else(|| {
+        RENDER_STATE.with(|r| r.borrow().as_ref().and_then(|rs| sclk_file(&rs.device)))
+    });
+    let clocks = Clocks::start(clock_file);
     let inner = rect.shrink2(rect.size() * 0.2);
     for n in 0..count {
         each(h.state_mut(), n);
@@ -336,6 +353,7 @@ fn frames(
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, 60.0 * down),
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::NONE,
                 });
             }
@@ -359,6 +377,7 @@ fn frames(
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -by),
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::NONE,
                 });
             }
@@ -429,8 +448,16 @@ fn frames(
             .map_or(Duration::MAX, |v| v.repaint_delay);
     }
     out.causes = ctx.repaint_causes().iter().map(ToString::to_string).collect();
+    out.clocks = clocks.finish();
     ctx.enable_accesskit();
     out
+}
+
+/// The file that says the core clock of the GPU `device` is on, if the
+/// system has one ([`mg_testkit::clocks`]).
+fn sclk_file(device: &wgpu::Device) -> Option<std::path::PathBuf> {
+    let info = device.adapter_info();
+    mg_testkit::clocks::sclk_file(info.vendor, info.device)
 }
 
 /// What the GPU holds of one kind: its name, MiB and how many.
@@ -651,6 +678,7 @@ fn said(r: &mut Report, what: &str, how: &str, f: &Frames) {
         ms(pick(f.gpu.clone(), 0.5)),
         again(f.again),
     );
+    println!("      {}", mg_testkit::clocks::said(&f.clocks));
     r.took(format!("{what} ({how})"), median);
     if r.detail {
         let each: Vec<String> = f.ui.iter().map(|d| format!("{:.1}", ms(*d))).collect();
@@ -1051,7 +1079,7 @@ fn harness<'a>(mut app: Moonglow, rs: egui_wgpu::RenderState) -> App<'a> {
     }
     // (`FRAME_SHADOW_QUALITY=high`: the area views' shadows as stencil
     // volumes, Options › Area's High.)
-    // (`FRAME_SAMPLES=1` or `2`: Options › Area › Anti-aliasing.)
+    // (`FRAME_SAMPLES=1`, `2`, `8` or `16`: Options › Area › Anti-aliasing.)
     app.settings.anti_aliasing = std::env::var("FRAME_SAMPLES").ok().and_then(|n| n.parse().ok());
     if std::env::var("FRAME_SHADOW_QUALITY").is_ok_and(|q| q.eq_ignore_ascii_case("high")) {
         app.settings.shadow_quality = mg_ui::settings::ShadowQuality::High;
@@ -1563,6 +1591,11 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
     let app = h.state_mut();
     let Some(vp) = app.viewport.as_ref() else { return };
     let gpu = vp.gpu.clone();
+    let offered = vp.sample_counts().to_vec();
+    println!(
+        "  the window's views drew with {} samples a pixel (this GPU takes {offered:?})",
+        vp.renderer.sample_count()
+    );
     let game = app.game.clone().unwrap();
     let ws = app.ws.as_mut().unwrap();
     let are = ws.doc(&ResKey::new(area, ResType::ARE)).unwrap().clone();
@@ -1619,6 +1652,20 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
         ("turned, 4x MSAA", span * 1.45, 0.9, 4, true),
         ("close, 4x MSAA", 25.0, 0.7, 4, true),
     ];
+    // (`FRAME_PARTS_SAMPLES=<n,…>`: the overview, turned and close views at
+    // those counts too, each this GPU takes: Anti-aliasing's 8× and 16×.)
+    for n in std::env::var("FRAME_PARTS_SAMPLES").iter().flat_map(|s| s.split(',')) {
+        let Some(n) = n.trim().parse::<u32>().ok().filter(|n| offered.contains(n)) else {
+            println!("  {n} samples a pixel: not taken by this GPU ({offered:?})");
+            continue;
+        };
+        let name = |view: &str| -> &'static str { format!("{view}, {n}x MSAA").leak() };
+        configs.extend([
+            (name("overview"), span * 1.45, 1.5695, n, true),
+            (name("turned"), span * 1.45, 0.9, n, true),
+            (name("close"), 25.0, 0.7, n, true),
+        ]);
+    }
     if grass {
         configs.extend([
             ("across, 4x MSAA", 50.0, 0.3, 4, true),
@@ -1664,9 +1711,19 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
         let (mut build, mut particles, mut encode, mut drawn) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut encode_cpu = Vec::new();
+        // (The lights' maps drawn again over the timed frames: none at rest.)
+        let mut light_maps = 0;
         let mut counts = (0, 0, 0, 0);
         let mut yaw = -std::f32::consts::FRAC_PI_2;
+        let mut clocks = None;
+        // (The frames after the first four paced as the app paces them:
+        // [`GpuWatch`].)
+        let watch = GpuWatch::start(&gpu.device);
+        let (mut submitted, mut at) = (Vec::<wgpu::SubmissionIndex>::new(), Vec::new());
         for n in 0..count + 4 {
+            if n == 4 {
+                clocks = Some(Clocks::start(sclk_file(&gpu.device)));
+            }
             let dt = (1.0 / FPS) as f32;
             view.time += dt;
             yaw += 0.01;
@@ -1686,7 +1743,15 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            wait();
+            if n < 4 || blocking() {
+                wait();
+            } else {
+                // (One frame drawn while the next is encoded.)
+                let _ = gpu.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submitted[n - 2].clone()),
+                    timeout: Some(Duration::from_secs(10)),
+                });
+            }
             // (The last frame lists what the game's shaders drew: how many
             // with NO_DISCARD 1.)
             if on && n == count + 3 {
@@ -1705,20 +1770,28 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
             renderer.render_targets(&gpu, &game.resman, &frame, &camera, &targets);
             let t3 = Instant::now();
             let c3 = on_cpu();
-            wait();
-            let t4 = Instant::now();
+            // (The frame's submission, or one after it: what it waits for.)
+            let index = gpu.queue.submit([]);
+            watch.submitted(index.clone(), t3);
+            submitted.push(index);
+            if n < 4 || blocking() {
+                wait();
+            }
             if n == 0 {
-                first = t4 - t0;
+                first = Instant::now() - t0;
             }
             // (The first frames load the textures.)
             if n >= 4 {
                 build.push(t1 - t0);
+                light_maps += renderer.drawn.light_maps_drawn;
                 particles.push(t2 - t1);
                 encode.push(t3 - t2);
                 if let (Some(a), Some(b)) = (c2, c3) {
                     encode_cpu.push(b.saturating_sub(a));
                 }
-                drawn.push(t4 - t3);
+                if let Some(c) = &clocks {
+                    at.push(t3 - c.started());
+                }
             }
             counts = (
                 frame.instances.len(),
@@ -1728,6 +1801,10 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
             );
         }
         let (instances, meshes, lights, quads) = counts;
+        wait();
+        let clocks = clocks.and_then(Clocks::finish);
+        drawn.extend(watch.finish().into_iter().skip(4));
+        let when: Vec<(Duration, Duration)> = at.into_iter().zip(drawn.iter().copied()).collect();
         if encode_cpu.is_empty() {
             encode_cpu.push(Duration::ZERO);
         }
@@ -1763,8 +1840,9 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
             "    {what:32} first frame {:6.0} ms, scene {:5.2} ms, particles {:5.2} ms, draws \
              encoded {:5.2} ms (worst {:5.2}; on the processor {:5.2}), GPU {:5.2} ms (the quickest tenth {:5.2}) \
              ({instances} instances, {meshes} meshes, {lights} lights, {quads} particles; {} \
-             meshes in {} draws of {} materials, {} pipelines and {} chunks in turn, {} of the game's, {} \
-             meshes out of sight; {} casting the sun's shadows, {} creatures the lights')",
+             meshes in {} draws of {} materials, {} pipelines and {} chunks in turn ({} in the game's solid draws, {} index chunks), {} of the game's, {} \
+             meshes out of sight; {} casting the sun's shadows, {} creatures the lights', {light_maps} of their \
+             maps drawn again)",
             ms(first),
             ms(pick(build, 0.5)),
             ms(pick(particles, 0.5)),
@@ -1778,12 +1856,161 @@ fn area_parts(h: &mut App<'_>, area: ResRef, count: usize, shaders: &[bool], gra
             did.materials,
             did.pipelines,
             did.chunks,
+            did.solid_chunks,
+            did.index_chunks,
             did.game,
             did.hidden,
             did.sun_casters,
             did.light_shadows,
         );
+        println!("      {}", mg_testkit::clocks::said(&clocks));
+        // (\`FRAME_DETAIL=1\`: each frame's GPU time and the clocks read,
+        // each at its time since the first timed frame, seconds.)
+        if std::env::var_os("FRAME_DETAIL").is_some() {
+            let each: Vec<String> = when
+                .iter()
+                .map(|(at, d)| format!("{:.3}:{:.2}", at.as_secs_f64(), ms(*d)))
+                .collect();
+            println!("      GPU frames: {}", each.join(" "));
+            let read: Vec<String> = clocks
+                .iter()
+                .flatten()
+                .map(|(at, mhz)| format!("{:.3}:{mhz}", at.as_secs_f64()))
+                .collect();
+            println!("      clocks: {}", read.join(" "));
+        }
     }
+}
+
+/// `FRAME_BLOCKING=1`: [`area_parts`] waits for the GPU to finish each
+/// frame before it encodes the next, as it did before 26 November 2026.
+/// The GPU then stood idle while each frame was encoded, and with nothing
+/// else drawing the card's automatic clocks settled near 800 MHz, where
+/// the woods overview took 11.2 ms a frame against 6 at 1,300
+/// (`docs/research/notes_frames.md`, "the woods test's two GPU levels").
+fn blocking() -> bool {
+    std::env::var_os("FRAME_BLOCKING").is_some()
+}
+
+/// When the GPU finished each frame, on a thread of its own, so that the
+/// frames can be paced as the app paces them (eframe submits a frame and
+/// goes on to the next without waiting for the GPU; [`area_parts`] waits
+/// only for the frame before last, one frame drawn while the next is
+/// encoded) and each still says its GPU time: from its submission, or
+/// from the GPU finishing the frame before where it was still drawing
+/// that one, to the GPU finishing it.
+struct GpuWatch {
+    frames: Option<std::sync::mpsc::Sender<(wgpu::SubmissionIndex, Instant)>>,
+    thread: Option<std::thread::JoinHandle<Vec<Duration>>>,
+}
+
+impl GpuWatch {
+    fn start(device: &wgpu::Device) -> GpuWatch {
+        let device = device.clone();
+        let (frames, submitted) = std::sync::mpsc::channel::<(wgpu::SubmissionIndex, Instant)>();
+        let thread = std::thread::spawn(move || {
+            let mut took = Vec::new();
+            let mut before: Option<Instant> = None;
+            for (index, at) in submitted {
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: Some(Duration::from_secs(10)),
+                });
+                let done = Instant::now();
+                took.push(done.saturating_duration_since(before.map_or(at, |b| b.max(at))));
+                before = Some(done);
+            }
+            took
+        });
+        GpuWatch { frames: Some(frames), thread: Some(thread) }
+    }
+
+    /// A frame submitted (`index`, or a submission after it) at `at`.
+    fn submitted(&self, index: wgpu::SubmissionIndex, at: Instant) {
+        if let Some(f) = &self.frames {
+            let _ = f.send((index, at));
+        }
+    }
+
+    /// Each frame's GPU time, in the order submitted, once all are done.
+    fn finish(mut self) -> Vec<Duration> {
+        drop(self.frames.take());
+        self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default()
+    }
+}
+
+/// [`GpuWatch`] gives one time a frame, and a frame queued behind
+/// another is timed from the GPU finishing that one, not from its own
+/// submission: frames submitted at once are not counted twice.
+/// `cargo test --release -p mg-ui --test frame_perf the_watch` (a GPU).
+#[test]
+fn the_watch_times_each_frame_once() {
+    mg_testkit::gpu::hold();
+    let Some(gpu) = mg_render::Gpu::headless() else {
+        println!("skipped: no GPU");
+        return;
+    };
+    let size = wgpu::Extent3d { width: 4096, height: 4096, depth_or_array_layers: 1 };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("the watch's frames"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    // (A frame: the texture cleared forty times, some milliseconds of work.)
+    let frame = || {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for _ in 0..40 {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        gpu.queue.submit([encoder.finish()])
+    };
+    let wait = || {
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    };
+    // (Warmed up: the first submission builds the pipeline's state.)
+    frame();
+    wait();
+    let watch = GpuWatch::start(&gpu.device);
+    let start = Instant::now();
+    // Two frames one after the other, each waited for, then three at once.
+    for _ in 0..2 {
+        let index = frame();
+        watch.submitted(index, Instant::now());
+        wait();
+    }
+    let alone = start.elapsed();
+    let at = Instant::now();
+    for _ in 0..3 {
+        watch.submitted(frame(), Instant::now());
+    }
+    wait();
+    let together = at.elapsed();
+    let took = watch.finish();
+    assert_eq!(took.len(), 5, "{took:?}");
+    assert!(took.iter().all(|t| *t > Duration::ZERO), "{took:?}");
+    assert!(took[..2].iter().sum::<Duration>() <= alone, "{took:?} in {alone:?}");
+    // (Queued, each timed from the one before: the three no longer than
+    // the time they took together, where timing each from its submission
+    // would count the first's time three times.)
+    let queued: Duration = took[2..].iter().sum();
+    assert!(queued <= together + Duration::from_millis(1), "{took:?} in {together:?}");
 }
 
 /// How long this thread has been on the processor (Linux's
@@ -2578,7 +2805,7 @@ fn talk_table(h: &mut App<'_>, r: &mut Report) {
     h.run_steps(5);
     assert_eq!(h.state().right_dock_shows(), Some(mg_ui::Panel::String), "String not shown");
     let seen = |h: &App<'_>| {
-        let id = egui::Id::new(("talk-rows-seen", mg_ui::talk_view::Which::Game));
+        let id = egui::Id::unique(("talk-rows-seen", mg_ui::talk_view::Which::Game));
         h.ctx.data(|d| d.get_temp::<(usize, usize)>(id))
     };
     let lines = h.state().game_talk.as_ref().map_or(0, |g| g.table.len());
@@ -3322,7 +3549,8 @@ fn sound_ranges_frames_at_144() {
 /// taken apart off and on. Needs the game and a GPU; run in release:
 /// `cargo test --release -p mg-ui --test frame_perf game_shaders -- --ignored --nocapture`.
 /// `FRAME_AREA=stock`, `water` ([`water_area`]: water, grass, fires,
-/// a skybox) or `tdod` times only that one.
+/// a skybox), `tdod` or `lamps` ([`lamps_area`]: creatures under lamp
+/// posts at night, not timed unless asked for) times only that one.
 #[test]
 #[ignore]
 fn game_shaders_frames_at_144() {
@@ -3349,6 +3577,19 @@ fn game_shaders_frames_at_144() {
     }
     if wanted("water") {
         let (module, area, tiles) = water_area(&root);
+        let rs = render_state();
+        let mut app = Moonglow::new(
+            Some(GameInstall::new(&root, None, "en")),
+            Box::new(NoDialogs::default()),
+        );
+        app.set_render_state(rs.clone());
+        app.open_module(&module);
+        let mut h = harness(app, rs);
+        shaders_off_and_on(&mut h, &mut r, area, tiles);
+        drop(h);
+    }
+    if only.as_deref() == Some("lamps") {
+        let (module, area, tiles) = lamps_area(&root);
         let rs = render_state();
         let mut app = Moonglow::new(
             Some(GameInstall::new(&root, None, "en")),
@@ -3435,6 +3676,136 @@ fn water_area(root: &std::path::Path) -> (std::path::PathBuf, ResRef, i64) {
     let path = mg_testkit::scratch_dir("frame-water").join("water.mod");
     m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
     println!("Water and fires: {side} by {side} of ttr01, half water, 160 fires");
+    (path, area, i64::from(side) * i64::from(side))
+}
+
+/// Creatures under lamp posts at night, for the lights' shadows' cost:
+/// `FRAME_LAMP_CREATURES` of them (100 by default; ogres and commoners by
+/// turns: a commoner is made of parts, an instance each) round
+/// `FRAME_LAMPS` lamp posts (placeables.2da row 73, whose light casts
+/// shadows; 1 by default, 16 m apart in a square), in rings from 1.5 to
+/// 7.5 m from each (0.6 m apart, every one in its lamp's reach), on 8 by 8
+/// of the rural tileset (`ttr01`), no sun or moon shadows, dark. Or
+/// `FRAME_LAMP_LAYOUT=batch6`: `batch6_light_shadow_casters`'s room (4 by
+/// 4 of `tic01`, eight ogres in a row 3 m south of one lamp post). And
+/// `FRAME_LAMP_PLACEABLES` dynamic armoires (0 by default) on the rings
+/// after the creatures, which cast the lights' shadows too. Time it with
+/// `FRAME_SHADOWS=creatures,lights`. The module, the area and its tiles.
+fn lamps_area(root: &std::path::Path) -> (std::path::PathBuf, ResRef, i64) {
+    use mg_gff::{Gff, Value};
+    use mg_module::ModuleLocation;
+    use mg_module::instances::{Placement, Placing, instance};
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    let game = mg_rules::GameData::open(&GameInstall::new(root, None, "en")).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = new_module(&game, "Lamps", &mut rng).unwrap();
+    let batch6 = std::env::var("FRAME_LAMP_LAYOUT").is_ok_and(|l| l == "batch6");
+    let var =
+        |name: &str, or: usize| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or);
+    let (tileset, side) = if batch6 { ("tic01", 4) } else { ("ttr01", 8) };
+    let spec = AreaSpec {
+        name: "Lamps".into(),
+        tileset: ResRef::from_str(tileset).unwrap(),
+        width: side,
+        height: side,
+    };
+    let area = add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    let key = ResKey::new(area, ResType::ARE);
+    let mut are = m.gff(&key).unwrap().unwrap();
+    for (label, v) in [("SunShadows", 0u8), ("MoonShadows", 0), ("ShadowOpacity", 60)] {
+        are.root.set(label, Value::Byte(v));
+    }
+    // (Night without the cycle, which the tileset's default may set: by
+    // day only the nearest lamp would cast.)
+    are.root.set("IsNight", Value::Byte(1));
+    are.root.set("DayNightCycle", Value::Byte(0));
+    for label in ["SunAmbientColor", "SunDiffuseColor", "MoonAmbientColor", "MoonDiffuseColor"] {
+        are.root.set(label, Value::Dword(0x303030));
+    }
+    m.set_gff(key, &are).unwrap();
+    let centre = side as f32 * 5.0;
+    // (A creature: where it stands, and its facing in degrees.)
+    type Placed = ([f32; 2], f32);
+    let things = var("FRAME_LAMP_PLACEABLES", 0);
+    let (lamps, creatures, armoires): (Vec<[f32; 2]>, Vec<Placed>, Vec<Placed>) = if batch6 {
+        let ogres = (0..8).map(|i| ([20.0 + 1.2 * (i as f32 - 3.5), 22.0], 270.0)).collect();
+        (vec![[20.0, 25.0]], ogres, Vec::new())
+    } else {
+        let count = var("FRAME_LAMPS", 1).max(1);
+        let n = var("FRAME_LAMP_CREATURES", 100);
+        let across = (count as f32).sqrt().ceil() as usize;
+        let lamps: Vec<[f32; 2]> = (0..count)
+            .map(|i| {
+                let (x, y) = ((i % across) as f32, (i / across) as f32);
+                let off = (across as f32 - 1.0) / 2.0;
+                [centre + (x - off) * 16.0, centre + (y - off) * 16.0]
+            })
+            .collect();
+        // (Each lamp's rings filled in turn, out from the lamp.)
+        let mut spots = Vec::new();
+        let mut r = 1.5f32;
+        while spots.len() < (n + things).div_ceil(count) && r <= 7.6 {
+            let k = ((std::f32::consts::TAU * r / 0.6) as usize).max(1);
+            spots.extend((0..k).map(|j| {
+                let turn = (j as f32 + r) / k as f32 * std::f32::consts::TAU;
+                ([r * turn.cos(), r * turn.sin()], turn.to_degrees())
+            }));
+            r += 0.6;
+        }
+        let at = |i: usize| {
+            let (l, s) = (lamps[i % count], spots[(i / count) % spots.len()]);
+            ([l[0] + s.0[0], l[1] + s.0[1]], s.1)
+        };
+        let creatures = (0..n).map(at).collect();
+        let armoires = (n..n + things).map(at).collect();
+        (lamps, creatures, armoires)
+    };
+    let none = |_: ResRef| None;
+    let placing = Placing { game: &game, item: &none };
+    let lamp = Gff::read(&game.resman.get_named("plc_armoire", ResType::UTP).unwrap()).unwrap();
+    let mut placed: Vec<_> = lamps
+        .iter()
+        .map(|&[x, y]| {
+            let mut root = lamp.root.clone();
+            root.set("Appearance", Value::Dword(73));
+            root.set("Static", Value::Byte(0));
+            let at = Placement { position: [x, y, 0.0], rotation: 0.0 };
+            instance(&placing, ResType::UTP, &root, at, &[]).unwrap()
+        })
+        .collect();
+    placed.extend(armoires.iter().map(|&([x, y], facing)| {
+        let mut root = lamp.root.clone();
+        root.set("Static", Value::Byte(0));
+        let at = Placement { position: [x, y, 0.0], rotation: facing.to_radians() };
+        instance(&placing, ResType::UTP, &root, at, &[]).unwrap()
+    }));
+    let kinds = ["nw_ogre01", "nw_commale"];
+    let blueprints: Vec<Gff> = kinds
+        .iter()
+        .map(|k| Gff::read(&game.resman.get_named(k, ResType::UTC).unwrap()).unwrap())
+        .collect();
+    let people: Vec<_> = creatures
+        .iter()
+        .enumerate()
+        .map(|(i, &([x, y], facing))| {
+            let bp = &blueprints[if batch6 { 0 } else { i % kinds.len() }];
+            let at = Placement { position: [x, y, 0.0], rotation: facing.to_radians() };
+            instance(&placing, ResType::UTC, &bp.root, at, &[]).unwrap()
+        })
+        .collect();
+    let git_key = ResKey::new(area, ResType::GIT);
+    let mut git = m.gff(&git_key).unwrap().unwrap();
+    git.root.set("Placeable List", Value::List(placed));
+    git.root.set("Creature List", Value::List(people));
+    m.set_gff(git_key, &git).unwrap();
+    let path = mg_testkit::scratch_dir("frame-lamps").join("lamps.mod");
+    m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+    println!(
+        "Lamps: {side} by {side} of {tileset}, {} creatures and {} armoires round {} lamp posts",
+        creatures.len(),
+        armoires.len(),
+        lamps.len()
+    );
     (path, area, i64::from(side) * i64::from(side))
 }
 
@@ -3756,6 +4127,7 @@ fn read_only_and_options() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, by),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run_steps(2);
@@ -4424,6 +4796,91 @@ fn area_editor_at_scale() {
         close(&mut h, &Tab::Area(area));
     }
 
+    // The Position menu's walkmesh items (Bake Walkmesh to Transform…),
+    // with the project's `[bake]`: 2,000 dynamic placeables selected, each
+    // with a visual transform and a walkmesh, as the menu opens and while
+    // it stays open.
+    let name = "Position menu with [bake]";
+    if wanted(&r, name) {
+        close_areas(&mut h);
+        h.state_mut().open_module(&scale.baking);
+        h.run_steps(5);
+        let area = scale.placed;
+        let rect = open_area(&mut h, area);
+        let two: Vec<_> = (0..2_000).map(|i| (mg_area::ObjectKind::Placeable, i)).collect();
+        let Some((_, grip)) = grip_near(&h, area, rect, |i| i < 2_000) else {
+            panic!("{name}: none of the 2,000 in sight")
+        };
+        h.state_mut().area_views.get_mut(&area).unwrap().selection = two;
+        h.hover_at(grip);
+        h.run_steps(3);
+        let rest = timed(
+            &mut h,
+            &mut r,
+            &format!("{name}, 2,000 selected"),
+            "still",
+            rect,
+            Pointer::Rests(grip),
+        );
+        // (Its worst frame of as many at rest: the control for the
+        // opening's, a frame that draws the area's picture among them.)
+        let control = format!("{name}, 2,000 selected, at rest (the control)");
+        landed(&mut h, &mut lines, &control, Pointer::Rests(grip), 8);
+        // (The area's menu opened, the pointer still on the object, then
+        // onto Position: its items worked out as it opens, then kept while
+        // it stays open.)
+        h.hover_at(grip);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: grip,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        // (The menu's own Position, the last so named: opened as the
+        // pointer comes onto it, in the first frame timed.)
+        let on = h.query_all_by_label("Position").last().map(|n| n.rect().center());
+        if let Some(at) = on {
+            let worked = h.state().bake.menus_worked;
+            let what = format!("{name}, 2,000 selected, the Position menu opened");
+            landed(&mut h, &mut lines, &what, Pointer::Rests(at), 8);
+            assert!(h.state().bake.menus_worked > worked, "{name}: its items not worked out");
+            // (The frames timed without the accessibility tree: one with it.)
+            h.run_steps(1);
+            assert!(
+                h.query_by_label_contains("Bake Walkmesh").is_some(),
+                "{name}: no walkmesh items"
+            );
+            let menu = timed(
+                &mut h,
+                &mut r,
+                &format!("{name}, 2,000 selected, the Position menu open"),
+                "still",
+                rect,
+                Pointer::Rests(at),
+            );
+            h.run_steps(1);
+            assert!(
+                h.query_by_label_contains("Bake Walkmesh").is_some(),
+                "{name}: Position closed"
+            );
+            against(
+                &mut lines,
+                &format!("{name}, 2,000 selected, the Position menu open"),
+                rest,
+                menu,
+            );
+            close_menu(&mut h);
+        }
+        h.state_mut().area_views.get_mut(&area).unwrap().selection.clear();
+        close(&mut h, &Tab::Area(area));
+        h.state_mut().open_module(&scale.path);
+        h.run_steps(5);
+    }
+
     // A18's rest: Update Instances of the 30,000, no area open.
     let name = "Update Instances";
     if wanted(&r, name) {
@@ -4671,6 +5128,11 @@ fn close_menu(h: &mut App<'_>) {
 /// The areas [`area_editor_at_scale`] times, in a module of its own.
 struct Scale {
     path: std::path::PathBuf,
+    /// The same module as a project folder with a `[bake]` (Bake Walkmesh
+    /// to Transform), the first 2,000 of `placed`'s placeables dynamic and
+    /// turned by a visual transform: each one the Position menu's walkmesh
+    /// items look at.
+    baking: std::path::PathBuf,
     /// 32 by 32, 5,000 placeables (`plc_armoire`).
     placed: ResRef,
     /// 32 by 32, nothing placed.
@@ -4739,7 +5201,23 @@ fn scale_module(game: &mg_rules::GameData, dir: &std::path::Path) -> Scale {
     m.set_gff(key, &are).unwrap();
     let path = dir.join("scale.mod");
     m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
-    Scale { path, placed, empty, hills, sloped }
+    let key = ResKey::new(placed, ResType::GIT);
+    let mut git = m.gff(&key).unwrap().unwrap();
+    let turned = mg_area::VisualTransform {
+        scale: glam::Vec3::splat(1.2),
+        rotate: glam::Vec3::new(30.0, 0.0, 0.0),
+        translate: glam::Vec3::ZERO,
+    };
+    for p in git.root.list_mut("Placeable List").unwrap().iter_mut().take(2_000) {
+        p.set("Static", Value::Byte(0));
+        p.set("VisTransformList", mg_area::edit::visual_transform_list(turned));
+    }
+    m.set_gff(key, &git).unwrap();
+    let baking = dir.join("baking");
+    m.save_as(&ModuleLocation::Folder(baking.clone())).unwrap();
+    let rules = "[bake]\nrows = \"50000-50099\"\nhak = \"mg_baked\"\nnames = \"mgbk_\"\n";
+    std::fs::write(baking.join("moonglow.toml"), rules).unwrap();
+    Scale { path, baking, placed, empty, hills, sloped }
 }
 
 /// Places `count` of blueprint `bp` in `area` at random within `span`
@@ -6487,4 +6965,68 @@ fn editors_at_scale() {
         lines.join("\n  ")
     );
     r.end();
+}
+
+/// What the GPU holds with area tabs open (1, 4 and 8 of the campaign's,
+/// those of the commonest size) and with the Appearance Gallery open
+/// (its pictures made): the meshes' chunks an area's scene takes
+/// (`Gpu::meshes_together`), shared by the scenes of one device. Needs
+/// the game and a GPU; run in release with `FRAME_MEMORY=1`: `cargo test
+/// --release -p mg-ui --test frame_perf memory_with_tabs_open -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn memory_with_tabs_open() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let path = root.join("data/nwm").join(CAMPAIGN);
+    let rs = render_state();
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.open_module(&path);
+    let chosen: Vec<ResRef> = {
+        let ws = app.ws.as_mut().unwrap();
+        let keys: Vec<_> = ws.module.keys_of(ResType::ARE).copied().collect();
+        let mut sized: Vec<(i64, ResRef)> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let g = ws.doc(&k).ok()?;
+                Some((g.root.integer("Width")? * g.root.integer("Height")?, k.resref))
+            })
+            .collect();
+        sized.sort();
+        let middle = sized.len() / 2;
+        sized[middle.saturating_sub(4)..(middle + 4).min(sized.len())]
+            .iter()
+            .map(|&(_, r)| r)
+            .collect()
+    };
+    let mut h = harness(app, rs);
+    for tab in h.state().dock.iter_all_tabs().map(|(_, t)| t.clone()).collect::<Vec<_>>() {
+        close(&mut h, &tab);
+    }
+    h.run_steps(3 * FPS as usize);
+    said_memory(&h, "no area open");
+    for (n, &area) in chosen.iter().enumerate() {
+        open(&mut h, Tab::Area(area));
+        h.run_steps(60);
+        if [1, 4, 8].contains(&(n + 1)) {
+            said_memory(&h, &format!("{} area tabs open", n + 1));
+        }
+    }
+    for &area in &chosen {
+        close(&mut h, &Tab::Area(area));
+    }
+    h.run_steps(3 * FPS as usize);
+    said_memory(&h, "the area tabs closed");
+    let background = h.state().background_jobs;
+    h.state_mut().background_jobs = true;
+    open(&mut h, Tab::PlaceableGallery);
+    h.run_steps(600);
+    said_memory(&h, "the Appearance Gallery open");
+    open(&mut h, Tab::Area(chosen[0]));
+    h.run_steps(60);
+    said_memory(&h, "the Gallery and one area tab open");
+    h.state_mut().background_jobs = background;
 }

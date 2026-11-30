@@ -13,6 +13,7 @@ mod edits;
 mod lsp;
 mod merge;
 mod nui;
+mod nwsync_read;
 mod plugins;
 mod search;
 mod serve;
@@ -373,6 +374,14 @@ enum Cmd {
         /// Allow --dir to be your own NWN folder.
         #[arg(long)]
         real_user_dir: bool,
+        /// Take the module's haks and talk table from disk, as though its
+        /// project named no NWSync server ([nwsync] source).
+        #[arg(long)]
+        no_nwsync: bool,
+        /// Give the server no link to your development folder (the found
+        /// user folder's, or --user-dir's).
+        #[arg(long)]
+        no_development: bool,
         /// The port (default: a free one).
         #[arg(long)]
         port: Option<u16>,
@@ -391,6 +400,8 @@ enum Cmd {
         /// A library loaded into the server (LD_PRELOAD; Linux).
         #[arg(long)]
         preload: Option<PathBuf>,
+        #[command(flatten)]
+        nwnx: serve::NwnxArgs,
         /// Mark the log lines containing this text (an event of their own
         /// with --json); may be given more than once.
         #[arg(long)]
@@ -449,12 +460,22 @@ enum Cmd {
         /// The server's user directory (default: a scratch one).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Take the module's haks and talk table from disk, as though its
+        /// project named no NWSync server ([nwsync] source).
+        #[arg(long)]
+        no_nwsync: bool,
+        /// Give the server no link to your development folder (the found
+        /// user folder's, or --user-dir's).
+        #[arg(long)]
+        no_development: bool,
         /// A file of NAME=value lines for the server's environment.
         #[arg(long)]
         env: Vec<PathBuf>,
         /// A library loaded into the server (LD_PRELOAD; Linux).
         #[arg(long)]
         preload: Option<PathBuf>,
+        #[command(flatten)]
+        nwnx: serve::NwnxArgs,
         /// More arguments for nwserver, after `--`.
         #[arg(last = true)]
         server_args: Vec<String>,
@@ -563,11 +584,15 @@ enum Cmd {
     /// module.ifo, a blueprint, a conversation), both made from BASE: a
     /// value one side changed is taken, the same change on both is one,
     /// and two different changes are a conflict, each named by its path
-    /// (the merge fails and nothing is written, unless --prefer takes a
-    /// side). Lists merge by item: an area's placed objects by object
-    /// (added by both: both kept), the area list as a union, variables by
-    /// name and type, feats, classes, spells, haks and journal entries by
-    /// what they are; other lists by place. Each file is a GFF, nasher's JSON,
+    /// (the merge fails and OURS is left as it was, unless --prefer takes
+    /// a side; the edits that make OURS the merge, theirs' side of each
+    /// conflict among them, are written beside the file, --path's or
+    /// OURS's, as NAME.conflicts, for `mg apply`). Lists merge by item: an
+    /// area's placed objects by object (added by both: both kept), the
+    /// area list as a union, variables by name and type, feats, classes,
+    /// spells, haks and journal entries by what they are, a conversation's
+    /// lines both sides added both kept (theirs numbered after ours); other
+    /// lists by place. Each file is a GFF, nasher's JSON,
     /// or NWNT of one, told by its contents. The merge is written over OURS (or -o),
     /// in OURS's form, and a merge that is OURS leaves the file as it was:
     /// git's merge driver (`mg merge-gff %O %A %B --path %P`; the manual's
@@ -679,10 +704,21 @@ enum Cmd {
     /// 2DA, an area, module.ifo).
     #[command(group(
         clap::ArgGroup::new("serving")
-            .args(["dir", "port", "player_password", "dm_password", "admin_password", "env",
-                "preload", "server_args"])
+            .args(["dir", "port", "player_password", "dm_password", "admin_password",
+                "server_args"])
             .multiple(true)
             .requires("serve")
+    ))]
+    // (The server's environment and NWNX: the served module's, or the
+    // tests' server's.)
+    #[command(group(
+        clap::ArgGroup::new("a_server").args(["serve", "test"]).multiple(true)
+    ))]
+    #[command(group(
+        clap::ArgGroup::new("environment")
+            .args(["env", "preload", "nwnx", "no_nwnx"])
+            .multiple(true)
+            .requires("a_server")
     ))]
     Watch {
         project: PathBuf,
@@ -691,7 +727,7 @@ enum Cmd {
         #[arg(long)]
         target: Option<String>,
         /// The development folder to write into (default with --serve:
-        /// the server's own).
+        /// the server's own, which then is not a link to yours).
         #[arg(long)]
         dev_dir: Option<PathBuf>,
         /// Run the module's tests (`test_*` scripts, as `mg test` does,
@@ -713,6 +749,14 @@ enum Cmd {
         /// Run the module in the server too, as `mg serve` does.
         #[arg(long)]
         serve: bool,
+        /// With --serve or --test: the haks and talk table from disk, as
+        /// though the project named no NWSync server ([nwsync] source).
+        #[arg(long)]
+        no_nwsync: bool,
+        /// With --serve or --test: give the server no link to your
+        /// development folder.
+        #[arg(long)]
+        no_development: bool,
         /// With --serve: the server's user directory (default: a scratch
         /// one).
         #[arg(long)]
@@ -724,13 +768,16 @@ enum Cmd {
         // kept when the server is started again.)
         #[command(flatten)]
         passwords: serve::Passwords,
-        /// With --serve: a file of NAME=value lines for the server's
-        /// environment.
+        /// With --serve or --test: a file of NAME=value lines for the
+        /// server's environment.
         #[arg(long)]
         env: Vec<PathBuf>,
-        /// With --serve: a library loaded into the server (LD_PRELOAD).
+        /// With --serve or --test: a library loaded into the server
+        /// (LD_PRELOAD).
         #[arg(long)]
         preload: Option<PathBuf>,
+        #[command(flatten)]
+        nwnx: serve::NwnxArgs,
         /// With --serve: more arguments for nwserver, after `--`.
         #[arg(last = true)]
         server_args: Vec<String>,
@@ -1083,6 +1130,32 @@ enum Cmd {
         /// it.
         #[arg(long)]
         ndb: bool,
+        /// Don't compile the scripts: pack the sources as they are, the
+        /// compiled scripts the project keeps among them too, as `nasher
+        /// pack --noCompile` does. No game install is needed (models kept
+        /// as text that the project file asks compiled go in as text).
+        /// Warns of the scripts that go in without a compiled script.
+        #[arg(long, conflicts_with_all = ["keep_going", "ndb"])]
+        no_compile: bool,
+    },
+    /// Take a module saved in another editor (Aurora) back into its nasher
+    /// project, as `nasher unpack --removeDeleted` does: only files whose
+    /// contents changed are written, new ones go where nasher.cfg's rules
+    /// put them, and the files of resources the module no longer has are
+    /// deleted. Compiled scripts (.ncs, .ndb) are not taken.
+    UpdateProject {
+        /// The module the other editor saved.
+        module: PathBuf,
+        /// The project's folder (with its nasher.cfg).
+        project: PathBuf,
+        /// The module as it was packed. Only what changed between it and
+        /// MODULE is taken; files changed in the project since are kept.
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// The target to unpack into (default: the target that packs a
+        /// module).
+        #[arg(long)]
+        target: Option<String>,
     },
     /// Put a module into a nasher project: its resources as source files
     /// (GFF as JSON), with a nasher.cfg like `nasher init` writes unless the
@@ -1287,6 +1360,13 @@ enum Cmd {
         /// 22 (smallest); 3, the default, is `nwn_nwsync_write`'s.
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
         level: i32,
+        /// Write the manifest's origins file too (manifests/<sha1>.origin,
+        /// as nwn_nwsync_write --write-origins): each hak and file a
+        /// resource came from, by its file's name, with the resources it
+        /// gave, so that a reader knows which of a module's haks the
+        /// manifest holds.
+        #[arg(long)]
+        write_origins: bool,
         /// Then send the repository to the web server: run this command
         /// (default: the project's [nwsync] upload) in the repository's
         /// folder once for each part, the data, then the manifests, then
@@ -1318,6 +1398,71 @@ enum Cmd {
         /// takes a manifest away before the data it names).
         #[arg(long, value_name = "COMMAND")]
         upload: Option<String>,
+    },
+    /// Say what of a module's NWSync content is here: the manifest of the
+    /// server its project names ([nwsync] source), where it was found, and
+    /// how many of its data files the game's NWSync storage has (read
+    /// only), how many Moonglow's cache has and how many neither. Asks
+    /// no server unless --online.
+    NwsyncStatus {
+        #[command(flatten)]
+        source: nwsync_read::Source,
+        /// Ask the server for its latest manifest first (and download it,
+        /// not its data).
+        #[arg(long)]
+        online: bool,
+    },
+    /// Download a module's NWSync content: the server's latest manifest
+    /// (or the one pinned) and the data files neither the game's NWSync
+    /// storage nor Moonglow's cache has, into the cache (never into the
+    /// game's storage), each checked against its SHA-1. What was
+    /// downloaded stays: run it again to go on. Offline, the newest
+    /// manifest here is used, with a warning.
+    NwsyncPull {
+        #[command(flatten)]
+        source: nwsync_read::Source,
+        /// How many data files are downloaded at once.
+        #[arg(long, default_value_t = mg_nwsync::fetch::JOBS)]
+        jobs: usize,
+        /// At most this many data files (a sample, to try a server).
+        #[arg(long, value_name = "N")]
+        sample: Option<usize>,
+    },
+    /// Write a module's haks (and talk table) from its NWSync content, as
+    /// mg serve does for its server: those the server hands out, from the
+    /// game's NWSync storage and Moonglow's cache (mg nwsync-pull first
+    /// for what neither has), each hak as the manifest's origins file
+    /// names its resources, or the resources spread over the module's
+    /// haks where the server publishes none. Kept in the cache: a hak
+    /// written before is not written again. With --out, put in DIR/hak
+    /// and DIR/tlk (hard links where they can be, else copies), for a
+    /// server of your own.
+    NwsyncHaks {
+        #[command(flatten)]
+        source: nwsync_read::Source,
+        /// Put the haks in DIR/hak and the talk table in DIR/tlk (a
+        /// server's user directory, or any folder; not your own NWN
+        /// folder).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Every hak the origins file names, not only the module's.
+        #[arg(long)]
+        all: bool,
+        /// Copies in --out, not hard links.
+        #[arg(long)]
+        copy: bool,
+        /// How many haks are written at once.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+    },
+    /// Take out of Moonglow's NWSync cache what no manifest kept needs:
+    /// data files, written haks, manifests. Kept: the module's manifest
+    /// (where a module is given), the newest each server named, and the
+    /// last used (--keep). The game's NWSync storage is never touched.
+    /// (Not mg nwsync-prune, which prunes a server's repository.)
+    NwsyncCachePrune {
+        #[command(flatten)]
+        args: nwsync_read::PruneArgs,
     },
     /// Import an ERF, or loose files and folders, into a module and save
     /// it. What an ERF was made from (stamped by Moonglow's export) is
@@ -2057,12 +2202,24 @@ pub(crate) fn open_module(path: &Path) -> std::result::Result<Module, mg_module:
             path.display(),
             folder.display()
         );
-        let mut said = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&note) {
-            said.push(note);
-        }
+        said_of_opened(note);
     }
     Ok(m)
+}
+
+/// A note of a module opened, said once with the output however often
+/// it is opened ([`OPENED`]).
+pub(crate) fn said_of_opened(note: String) {
+    let mut said = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&note) {
+        said.push(note);
+    }
+}
+
+/// Whether [`said_of_opened`] has this note (the tests').
+#[cfg(test)]
+pub(crate) fn opened_notes() -> Vec<String> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// A file's extension, lower case.
@@ -2296,7 +2453,7 @@ fn model_info(
     Ok(out)
 }
 
-fn install(cli: &Cli) -> Result<GameInstall> {
+pub(crate) fn install(cli: &Cli) -> Result<GameInstall> {
     let mut gi = match &cli.root {
         Some(r) => GameInstall::new(r, None, "en"),
         None => {
@@ -2318,13 +2475,17 @@ fn install(cli: &Cli) -> Result<GameInstall> {
     Ok(gi)
 }
 
+/// The user directory `mg` was given (`--user-dir`) or finds, without
+/// the game too; none with `--no-user-dir`.
+fn user_folder(cli: &Cli) -> Option<PathBuf> {
+    (cli.user_dir.clone()).or_else(GameInstall::detect_user_dir).filter(|_| !cli.no_user_dir)
+}
+
 /// The codepage the game client reads text in, as the user directory's
 /// `settings.tml` sets it ([`client_codepage`]); the user directory as
 /// `mg` finds it, without the game too.
 fn user_codepage(cli: &Cli) -> Option<Codepage> {
-    (cli.user_dir.clone())
-        .or_else(GameInstall::detect_user_dir)
-        .filter(|_| !cli.no_user_dir)
+    user_folder(cli)
         .and_then(|u| std::fs::read_to_string(u.join("settings.tml")).ok())
         .and_then(|t| client_codepage(&t))
 }
@@ -2508,6 +2669,9 @@ fn remember(out: &mut Output, module: &Path, now: &mg_module::build::Remembered)
 
 fn run(cli: &Cli) -> Result<Output> {
     use serde_json::json;
+    if matches!(cli.cmd, Cmd::Plugin { .. }) {
+        let _ = plugins::USER_DIR.set(user_folder(cli));
+    }
     let out = match &cli.cmd {
         Cmd::Ls { archive, sha256 } => {
             // (Mapped, not read: a hak is gigabytes, and its names are in
@@ -3050,12 +3214,15 @@ fn run(cli: &Cli) -> Result<Output> {
             module,
             dir,
             real_user_dir,
+            no_nwsync,
+            no_development,
             port,
             public,
             name,
             passwords,
             env,
             preload,
+            nwnx,
             marker,
             until,
             timeout,
@@ -3078,6 +3245,11 @@ fn run(cli: &Cli) -> Result<Output> {
                 stdin: true,
                 args: server_args.clone(),
                 project: None,
+                progress: !cli.json,
+                no_nwsync: *no_nwsync,
+                development: serve::Development::players_unless(*no_development),
+                nwnx: nwnx.choice(),
+                live: false,
             };
             let started = std::time::Instant::now();
             let bold = !cli.json && io::stdout().is_terminal();
@@ -3108,7 +3280,7 @@ fn run(cli: &Cli) -> Result<Output> {
             })?;
             let failed = match end {
                 serve::End::Stopped => late && until.is_some() && !reached,
-                serve::End::NotLoaded => true,
+                serve::End::NotLoaded | serve::End::Nwnx => true,
                 serve::End::Exited(code) => code != Some(0) || until.is_some(),
             };
             let said = match end {
@@ -3129,8 +3301,11 @@ fn run(cli: &Cli) -> Result<Output> {
             log,
             include,
             dir,
+            no_nwsync,
+            no_development,
             env,
             preload,
+            nwnx,
             server_args,
         } => {
             if *include {
@@ -3152,12 +3327,16 @@ fn run(cli: &Cli) -> Result<Output> {
                     env: env.clone(),
                     preload: preload.clone(),
                     args: server_args.clone(),
+                    progress: !cli.json,
+                    no_nwsync: *no_nwsync,
+                    development: serve::Development::players_unless(*no_development),
+                    nwnx: nwnx.choice(),
                     ..Default::default()
                 },
             };
             let resman = |m: &Module, notes: &mut Vec<String>| {
                 let mut out = Output::default();
-                let rm = module_resman(&gi, m, &mut out)?;
+                let rm = module_resman_as(&gi, m, &mut out, !*no_nwsync)?;
                 notes.append(&mut out.notes);
                 Ok(rm)
             };
@@ -3767,7 +3946,7 @@ fn run(cli: &Cli) -> Result<Output> {
             out.note(format!("updated {total} objects from {} blueprints", wanted.len()));
             out
         }
-        Cmd::Build { project, target, output, keep_going, ndb } => {
+        Cmd::Build { project, target, output, keep_going, ndb, no_compile } => {
             // A target that packs a talk table: its JSON made into the
             // table, as nasher packs it.
             let package = mg_module::nasher::Package::read(project)?;
@@ -3793,6 +3972,35 @@ fn run(cli: &Cli) -> Result<Output> {
                 for w in &p.warnings {
                     out.note(format!("warning: {w}"));
                 }
+            }
+            if *no_compile {
+                // After ALFA's fork (alfa050moonshaes): the sources packed
+                // as they are, no game install looked up.
+                let bare = m
+                    .keys_of(ResType::NSS)
+                    .filter(|k| !m.contains(&ResKey::new(k.resref, ResType::NCS)))
+                    .count();
+                if bare > 0 {
+                    out.note(format!(
+                        "warning: {bare} scripts go in without a compiled script (--no-compile)"
+                    ));
+                }
+                // (Nor models compiled: those kept as text go in so.)
+                let (path, bytes) = m.target_archive()?.context("not a nasher project")?;
+                let path = output.clone().unwrap_or(path);
+                write_bytes_whole(&path, &bytes)?;
+                let kept = m.keys_of(ResType::NCS).count();
+                out.json = json!({
+                    "compiled": null,
+                    "packed": path_text(&path),
+                    "compiled_scripts_kept": kept,
+                    "scripts_without_compiled": bare,
+                });
+                out.note(format!(
+                    "packed {} (scripts not compiled; {kept} compiled scripts kept)",
+                    path.display()
+                ));
+                return Ok(out);
             }
             let gi = install(cli)?;
             let rm = module_resman(&gi, &m, &mut out)?;
@@ -3860,6 +4068,39 @@ fn run(cli: &Cli) -> Result<Output> {
                 results.len() - failed,
                 results.len(),
                 path.display()
+            ));
+            out
+        }
+        Cmd::UpdateProject { module, project, base, target } => {
+            let (mut p, current) = mg_module::nasher::Project::open(project, target.as_deref())?;
+            let read = |path: &Path| -> Result<mg_module::nasher::Resources> {
+                let m = Module::open(path)?;
+                Ok(m.keys().filter_map(|k| Some((*k, m.shared(k)?.clone()))).collect())
+            };
+            let saved = read(module)?;
+            let base = base.as_deref().map(read).transpose()?;
+            let (report, taken) = p.unpack(&current, &saved, base.as_ref())?;
+            let mut out = Output::new(json!({
+                "taken": taken,
+                "written": report.written.iter().map(|f| path_text(f)).collect::<Vec<_>>(),
+                "removed": report.removed.iter().map(|f| path_text(f)).collect::<Vec<_>>(),
+            }));
+            for w in &p.warnings {
+                out.note(format!("warning: {w}"));
+            }
+            let shown = |f: &Path| f.strip_prefix(project).unwrap_or(f).display().to_string();
+            for f in &report.written {
+                out.note(format!("wrote {}", shown(f)));
+            }
+            for f in &report.removed {
+                out.note(format!("removed {}", shown(f)));
+            }
+            out.note(format!(
+                "unpacked {}: {} changed in the module, {} files written, {} removed",
+                module.display(),
+                taken,
+                report.written.len(),
+                report.removed.len()
             ));
             out
         }
@@ -3947,6 +4188,13 @@ fn run(cli: &Cli) -> Result<Output> {
         Cmd::Find { palette_group: Some(_), .. } => cmd_find_palette(cli)?,
         Cmd::Find { .. } => cmd_find(cli)?,
         Cmd::Nwsync { .. } => cmd_nwsync(cli)?,
+        Cmd::NwsyncStatus { source, online } => nwsync_read::status(cli, source, *online)?,
+        Cmd::NwsyncPull { source, jobs, sample } => nwsync_read::pull(cli, source, *jobs, *sample)?,
+        Cmd::NwsyncHaks { source, out, all, copy, jobs } => {
+            let a = nwsync_read::HakArgs { out: out.clone(), all: *all, copy: *copy, jobs: *jobs };
+            nwsync_read::haks(cli, source, &a)?
+        }
+        Cmd::NwsyncCachePrune { args } => nwsync_read::cache_prune(cli, args)?,
         Cmd::NwsyncPrune { repository, min_age, dry_run, upload } => {
             let p = mg_module::nwsync::prune(repository, *min_age, *dry_run)
                 .map_err(anyhow::Error::msg)?;
@@ -4226,11 +4474,14 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
         r#mod,
         ndb,
         serve,
+        no_nwsync,
+        no_development,
         dir,
         port,
         passwords,
         env,
         preload,
+        nwnx,
         server_args,
     } = &cli.cmd
     else {
@@ -4255,13 +4506,21 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
         (None, Some(server)) => server.join("development"),
         (None, None) => bail!("where to? --dev-dir FOLDER, or --serve"),
     };
+    // (The server's own development folder written into: a link `mg
+    // serve` left there to the player's goes first, never written
+    // through, and the server is given no other.)
+    let absolute = std::path::absolute(&dev_dir).unwrap_or_else(|_| dev_dir.clone());
+    let watched = server_dir.as_ref().is_some_and(|s| absolute == s.join("development"));
+    if let (true, Some(server)) = (watched, &server_dir) {
+        serve::unlink_development(server)?;
+    }
     std::fs::create_dir_all(&dev_dir).with_context(|| path_text(&dev_dir))?;
     let served = server_dir.as_ref().map(|d| d.join("modules").join(format!("{name}.mod")));
     let build_to = served.clone().or(r#mod.clone());
     let say = |v: serde_json::Value, lines: Vec<String>| serve::say(cli.json, &v, &lines);
     let resman = |m: &Module| -> Result<ResMan> {
         let mut notes = Output::default();
-        let mut rm = module_resman(&gi, m, &mut notes)?;
+        let mut rm = module_resman_as(&gi, m, &mut notes, !*no_nwsync)?;
         for note in notes.notes {
             say(json!({ "event": "note", "note": note }), vec![format!("mg: {note}")]);
         }
@@ -4304,11 +4563,21 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
             own_driver: false,
             settle: 0.0,
             timeout: 120.0,
-            serve: serve::Config { name: "Moonglow test run".into(), ..Default::default() },
+            // (The tests' server as `mg test`'s: the project's NWNX, the
+            // --env files and the preload too.)
+            serve: serve::Config {
+                name: "Moonglow test run".into(),
+                env: env.clone(),
+                preload: preload.clone(),
+                no_nwsync: *no_nwsync,
+                development: serve::Development::players_unless(*no_development),
+                nwnx: nwnx.choice(),
+                ..Default::default()
+            },
         };
         let resman = |m: &Module, notes: &mut Vec<String>| {
             let mut out = Output::default();
-            let rm = module_resman(&gi, m, &mut out)?;
+            let rm = module_resman_as(&gi, m, &mut out, !*no_nwsync)?;
             notes.append(&mut out.notes);
             Ok(rm)
         };
@@ -4370,6 +4639,14 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
         args: server_args.clone(),
         // (The project's own talk table, made for the server.)
         project: Some(project.clone()),
+        progress: !cli.json,
+        no_nwsync: *no_nwsync,
+        nwnx: nwnx.choice(),
+        live: true,
+        development: match watched {
+            true => serve::Development::Watched,
+            false => serve::Development::players_unless(*no_development),
+        },
         ..Default::default()
     };
     let mut wrong: Option<anyhow::Error> = None;
@@ -5157,6 +5434,7 @@ fn cmd_nwsync(cli: &Cli) -> Result<Output> {
         force,
         dry_run,
         level,
+        write_origins,
         upload,
     } = &cli.cmd
     else {
@@ -5220,6 +5498,7 @@ fn cmd_nwsync(cli: &Cli) -> Result<Output> {
         force: *force,
         dry_run: *dry_run,
         level: *level,
+        origins: *write_origins,
     };
     let w = mg_module::nwsync::write(repository, &contents, &o, &mut |_, _| {})
         .map_err(anyhow::Error::msg)?;
@@ -5239,6 +5518,8 @@ fn cmd_nwsync(cli: &Cli) -> Result<Output> {
         "bytes": w.bytes,
         "on_disk_bytes": w.on_disk,
         "new_files": w.new_files,
+        "origins": w.origins.map(|_| format!("manifests/{}.origin", w.sha1)),
+        "origin_containers": w.origins,
         "dry_run": *dry_run,
         "uploaded": uploaded,
     });
@@ -5252,6 +5533,14 @@ fn cmd_nwsync(cli: &Cli) -> Result<Output> {
         w.new_files,
         if *dry_run { "; nothing written" } else { "" }
     ));
+    if let Some(n) = w.origins {
+        out.note(format!(
+            "origins: {n} {} named in manifests/{}.origin{}",
+            if n == 1 { "container" } else { "containers" },
+            w.sha1,
+            if *dry_run { " (not written: a dry run)" } else { "" }
+        ));
+    }
     if uploaded.is_empty() {
         out.note(format!(
             "serve {} on a web server, and start nwserver with -nwsyncurl <its address>",
@@ -5580,6 +5869,22 @@ pub(crate) fn said(
 }
 
 /// The resman for a module: the game, the module's haks and the module.
+/// [`module_resman`], without the module's NWSync content where `nwsync`
+/// is false (`--no-nwsync`: as its server does, the haks from disk).
+fn module_resman_as(
+    gi: &GameInstall,
+    m: &Module,
+    out: &mut Output,
+    nwsync: bool,
+) -> Result<ResMan> {
+    if nwsync || m.project_file.nwsync_source.is_none() {
+        return module_resman(gi, m, out);
+    }
+    let mut without = m.clone();
+    without.project_file.nwsync_source = None;
+    module_resman(gi, &without, out)
+}
+
 fn module_resman(gi: &GameInstall, m: &Module, out: &mut Output) -> Result<ResMan> {
     let mut rm = ResMan::for_game(gi)?;
     // (A module whose hak list can't be read, or a hak that can't be

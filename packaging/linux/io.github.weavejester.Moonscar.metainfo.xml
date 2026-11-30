@@ -66,6 +66,58 @@
         below this one are Moonglow's.</p>
       </description>
     </release>
+    <release version="5.9.0" date="2026-11-30">
+      <description>
+        <p>Find in Palette on a placed object's menu; an option that opens a
+        new blueprint's Properties; Remove from List on Recent Modules; fixes
+        to the Appearance Gallery's creatures, to a talk table's long file
+        name and to body parts whose skin is weighted to the body's bones.</p>
+      </description>
+    </release>
+    <release version="5.8.0" date="2026-11-29">
+      <description>
+        <p>Select Sky Box, a gallery of the sky boxes in Area Properties; the
+        Areas list alone above the Outliner; fixes to the Areas list's grip,
+        a Right Dock seam, placeables pictured from behind and the ghosts of
+        shiny water.</p>
+      </description>
+    </release>
+    <release version="5.7.0" date="2026-11-29">
+      <description>
+        <p>Shift Height for an area's tiles, an Outliner that folds out of
+        the way, mg build --no-compile and mg update-project, keyboard keys
+        in the wizards' lists, the music delay in seconds again, Raise/Lower
+        wherever a tileset's palette lists it, and lamp shadows, swinging
+        capes and hair, held items and the sky drawn as the game client
+        draws them.</p>
+      </description>
+    </release>
+    <release version="5.6.0" date="2026-11-28">
+      <description>
+        <p>Floating windows that minimize to the Status Bar, 8x and 16x
+        anti-aliasing, Copy and Paste with the system clipboard, five
+        fixes to the script editor's Find and Reference pane, lamp
+        shadows and tiles' see-through surfaces drawn as the game client
+        draws them, and live animations and visual effects for a game
+        client built on Moonglow's crates.</p>
+      </description>
+    </release>
+    <release version="5.5.0" date="2026-11-28">
+      <description>
+        <p>A module's haks read from its NWSync server instead of hak
+        files, NWNX in the servers Moonglow runs, Test Module running a
+        command of your own or joining with a chosen character, plugin
+        API 0.11 with mg.nwsync.status(), the area view's Player's
+        light, and mg merge-gff keeping the conversation lines two
+        builders added.</p>
+        <p>Add Category takes a free palette ID, selection boxes, see-through
+        surfaces, cut-outs and light shadows are drawn as the game client
+        draws them, the module's Save writes its haks as jobs, servers
+        started by mg get a clean environment and a link to the
+        development folder, and the interface moves to egui 0.37. See the
+        release notes.</p>
+      </description>
+    </release>
     <release version="5.4.0" date="2026-11-26">
       <description>
         <p>Plugin seeds for repeatable terrain (API 0.10), Compile All's

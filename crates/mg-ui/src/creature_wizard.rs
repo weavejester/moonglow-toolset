@@ -40,6 +40,10 @@ pub struct CreatureWizard {
     pub chosen_class: Option<u32>,
     pub gender: u8,
     pub appearance: u16,
+    /// The appearance the wizard was opened with (the Appearance Gallery's
+    /// double click): kept as a race is chosen, until another is picked on
+    /// the Appearance page.
+    pub given_appearance: Option<u16>,
     pub portrait: Option<u16>,
     /// The racial type and gender chosen have no portraits to choose from
     /// (a custom race without any): the wizard goes on without one.
@@ -60,6 +64,9 @@ pub struct CreatureWizard {
     pub tag: String,
     /// Whether the default random name for the chosen race was already seeded.
     pub name_seeded: bool,
+    /// The wizard was opened with a name (the Appearance Gallery's double
+    /// click): no random name is seeded, whichever race is chosen.
+    pub name_given: bool,
 }
 
 impl Default for CreatureWizard {
@@ -71,6 +78,7 @@ impl Default for CreatureWizard {
             chosen_class: None,
             gender: 0,
             appearance: 0,
+            given_appearance: None,
             portrait: None,
             no_portraits: false,
             faction: 1,
@@ -83,6 +91,7 @@ impl Default for CreatureWizard {
             resref: String::new(),
             tag: String::new(),
             name_seeded: false,
+            name_given: false,
         }
     }
 }
@@ -141,7 +150,7 @@ fn portraits_kept(
     let Ok(table) = game.table("portraits") else { return Default::default() };
     let (race, gender, all) = (w.race.unwrap_or(6), w.gender, w.all_portraits);
     let key = (ws.map(mg_edit::Workspace::revision), race, gender, all);
-    let id = egui::Id::new("creature-wizard-portraits");
+    let id = egui::Id::unique("creature-wizard-portraits");
     crate::blueprint::kept_for(ctx, id, &table, &key, || {
         std::sync::Arc::new(portraits(game, ws, race, gender, all))
     })
@@ -154,7 +163,15 @@ fn races(game: &GameData) -> std::sync::Arc<Vec<Choice>> {
 }
 
 impl CreatureWizard {
-    /// Choosing a racial type: its appearance and default class (level 1),
+    /// The wizard as the Wizards menu and the creature palette's New…
+    /// open it: Launch Creature Properties checked where Options ›
+    /// General › Open a new blueprint's Properties is on. The box decides for its run.
+    pub fn opened(settings: &crate::Settings) -> CreatureWizard {
+        CreatureWizard { launch: settings.open_new_blueprints, ..Default::default() }
+    }
+
+    /// Choosing a racial type: its appearance (but one the wizard was
+    /// given stays) and default class (level 1),
     /// a male's portrait to choose again.
     fn choose_race(&mut self, game: &GameData, race: u32) {
         if self.race == Some(race) {
@@ -163,7 +180,8 @@ impl CreatureWizard {
         let t = game.table("racialtypes").ok();
         let int = |c: &str| t.as_ref().and_then(|t| t.get_int(race as usize, c));
         self.race = Some(race);
-        self.appearance = int("Appearance").unwrap_or(0).max(0) as u16;
+        let default = int("Appearance").unwrap_or(0).max(0) as u16;
+        self.appearance = self.given_appearance.unwrap_or(default);
         let class = int("ToolsetDefaultClass").unwrap_or(4).max(0) as u32;
         self.classes = vec![(class, 1)];
         self.portrait = None;
@@ -173,7 +191,7 @@ impl CreatureWizard {
     /// Seeds a default random name once per chosen race when both name
     /// fields are empty, without refilling after the user clears First Name.
     fn seed_name_once(&mut self, game: &GameData, race: u32, rng: &mut fastrand::Rng) {
-        if self.name_seeded {
+        if self.name_seeded || self.name_given {
             return;
         }
         self.name_seeded = true;
@@ -283,7 +301,7 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
                 let ws_key = (ws.identity(), ws.revision());
                 crate::blueprint::kept_for_key(
                     ctx,
-                    egui::Id::new("creature-wizard-taken"),
+                    egui::Id::unique("creature-wizard-taken"),
                     &ws_key,
                     || {
                         std::sync::Arc::new(
@@ -445,17 +463,33 @@ fn class_page(ui: &mut Ui, w: &mut CreatureWizard, names: &[Choice], name: &dyn 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         let well = egui::vec2(list, high);
-        let id = egui::Id::new("cw-classes");
-        crate::widgets::picture_well(ui, id, well, egui::Margin::ZERO, |ui| {
+        let id = egui::Id::unique("cw-classes");
+        // The classes not added, the keys' list (a click on it gives it
+        // the keys, as does the page's opening).
+        let left: Vec<&Choice> =
+            names.iter().filter(|c| !w.classes.iter().any(|(x, _)| *x == c.row as u32)).collect();
+        let texts: Vec<&str> = left.iter().map(|c| c.text.as_str()).collect();
+        let at = left.iter().position(|c| w.chosen_class == Some(c.row as u32));
+        let mut keys = crate::list_keys::ListKeys::begin(
+            ui,
+            egui::Id::unique("cw-class-list"),
+            "Classes",
+            &texts,
+            at,
+            None,
+        )
+        .autofocus(ui);
+        if let Some(c) = keys.to().and_then(|p| left.get(p)) {
+            w.chosen_class = Some(c.row as u32);
+        }
+        let well = crate::widgets::picture_well(ui, id, well, egui::Margin::ZERO, |ui| {
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                 mg_uikit::list_rows(ui);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                for c in names {
+                for c in &left {
                     let k = c.row as u32;
-                    if w.classes.iter().any(|(x, _)| *x == k) {
-                        continue;
-                    }
                     let r = ui.selectable_label(w.chosen_class == Some(k), &c.text);
+                    keys.row(ui, &r, w.chosen_class == Some(k));
                     if r.clicked() {
                         w.chosen_class = Some(k);
                     }
@@ -465,6 +499,7 @@ fn class_page(ui: &mut Ui, w: &mut CreatureWizard, names: &[Choice], name: &dyn 
                 }
             });
         });
+        keys.end(ui, well.inner_rect);
         ui.vertical(|ui| {
             ui.set_width(right);
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -593,7 +628,7 @@ fn look_page(
             ui.add(egui::Label::new(chosen).truncate());
         });
         crate::widgets::SearchField::new(
-            egui::Id::new("creature-wizard-appearance-find"),
+            egui::Id::unique("creature-wizard-appearance-find"),
             &mut w.appearance_find,
         )
         .hint("Find an appearance")
@@ -610,7 +645,7 @@ fn look_page(
     // (Where the one chosen is among those found, once for them.)
     let current = crate::blueprint::kept_for(
         ui.ctx(),
-        egui::Id::new("cw-appearance-at"),
+        egui::Id::unique("cw-appearance-at"),
         &found,
         &w.appearance,
         || found.iter().position(|&idx| usize::from(w.appearance) == appearances[idx].row),
@@ -626,8 +661,8 @@ fn look_page(
     );
     let pad = egui::Margin { left: 8, right: 8, top: 4, bottom: 4 };
     let shown_area =
-        crate::widgets::picture_well(ui, egui::Id::new("cw-appearances"), well, pad, |ui| {
-            let id = egui::Id::new("cw-appearance-pictures");
+        crate::widgets::picture_well(ui, egui::Id::unique("cw-appearances"), well, pad, |ui| {
+            let id = egui::Id::unique("cw-appearance-pictures");
             let keys = !egui::Popup::is_any_open(ui.ctx());
             let grid = mg_uikit::gallery::GalleryGrid::new(id, found.len(), side)
                 .cursor(current)
@@ -658,10 +693,14 @@ fn look_page(
             looks.shown.extend(out.ahead.clone().map(|i| look_of(&appearances[found[i]])));
             out
         });
+    // (Another than the one given was picked: the race gives its own again.)
+    if w.given_appearance.is_some_and(|given| given != w.appearance) {
+        w.given_appearance = None;
+    }
     // (The well's room taken: the page's rows go on under it.)
     // (Opened at the appearance chosen, once each time the page is
     // shown: a pass missed is the page left.)
-    let placed_id = egui::Id::new("cw-appearances-placed");
+    let placed_id = egui::Id::unique("cw-appearances-placed");
     let pass = ui.ctx().cumulative_pass_nr();
     let (last, placed) = ui.data(|d| d.get_temp::<(u64, bool)>(placed_id)).unwrap_or((0, false));
     let fresh = last + 1 < pass;
@@ -669,7 +708,7 @@ fn look_page(
     // the one chosen is ringed in the accent as on the board, and the
     // arrows move it, as Select Portrait's.)
     if fresh {
-        ui.memory_mut(|m| m.request_focus(egui::Id::new("cw-appearance-pictures")));
+        ui.memory_mut(|m| m.request_focus(egui::Id::unique("cw-appearance-pictures")));
     }
     let placed = placed && !fresh;
     let placed = placed
@@ -714,10 +753,10 @@ fn look_page(
         ui.horizontal_top(|ui| {
             // (In a well with its drawn scroll bar, justified rows of
             // 54 by 84 that reach it, as Select Portrait's.)
-            let id = egui::Id::new(("cw-portraits", w.race, w.gender, w.all_portraits));
+            let id = egui::Id::unique(("cw-portraits", w.race, w.gender, w.all_portraits));
             let at = crate::blueprint::kept_for(
                 ui.ctx(),
-                egui::Id::new("cw-portrait-at"),
+                egui::Id::unique("cw-portrait-at"),
                 &list,
                 &w.portrait,
                 || list.iter().position(|(r, _)| Some(*r) == w.portrait),
@@ -819,14 +858,33 @@ fn page(
                 "The Racial Type determines the default abilities, class, and appearance of the \
                  Creature.",
             );
-            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            let races = races(game);
+            let names: Vec<&str> = races.iter().map(|c| c.text.as_str()).collect();
+            let at = races.iter().position(|c| w.race == Some(c.row as u32));
+            let mut keys = crate::list_keys::ListKeys::begin(
+                ui,
+                egui::Id::unique("cw-race-list"),
+                "Racial types",
+                &names,
+                at,
+                None,
+            )
+            .autofocus(ui);
+            if let Some(c) = keys.to().and_then(|p| races.get(p)) {
+                w.choose_race(game, c.row as u32);
+            }
+            let out = egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 mg_uikit::list_rows(ui);
-                for c in races(game).iter() {
-                    if ui.selectable_label(w.race == Some(c.row as u32), &c.text).clicked() {
+                for c in races.iter() {
+                    let on = w.race == Some(c.row as u32);
+                    let r = ui.selectable_label(on, &c.text);
+                    keys.row(ui, &r, on);
+                    if r.clicked() {
                         w.choose_race(game, c.row as u32);
                     }
                 }
             });
+            keys.end(ui, out.inner_rect);
         }
         2 => {
             ui.label("Please choose 1 to 8 classes for this creature and select the level for each class.");
@@ -857,13 +915,36 @@ fn page(
             ui.label(
                 "The Faction determines how this creature reacts to players and other creatures.",
             );
-            mg_uikit::with_rows(ui, |ui| {
-                for (i, name) in mg_module::factions::STANDARD.iter().enumerate().skip(1) {
-                    if ui.selectable_label(usize::from(w.faction) == i, *name).clicked() {
-                        w.faction = i as u16;
-                    }
-                }
-            });
+            // (Standard faction 0, PC, is not offered: its rows from 1.)
+            let names: Vec<&str> = mg_module::factions::STANDARD[1..].to_vec();
+            let at = usize::from(w.faction).checked_sub(1);
+            let mut keys = crate::list_keys::ListKeys::begin(
+                ui,
+                egui::Id::unique("cw-faction-list"),
+                "Factions",
+                &names,
+                at,
+                None,
+            )
+            .autofocus(ui);
+            if let Some(p) = keys.to() {
+                w.faction = p as u16 + 1;
+            }
+            let shown = ui
+                .vertical(|ui| {
+                    mg_uikit::with_rows(ui, |ui| {
+                        for (i, name) in mg_module::factions::STANDARD.iter().enumerate().skip(1) {
+                            let r = ui.selectable_label(usize::from(w.faction) == i, *name);
+                            keys.row(ui, &r, usize::from(w.faction) == i);
+                            if r.clicked() {
+                                w.faction = i as u16;
+                            }
+                        }
+                    });
+                })
+                .response
+                .rect;
+            keys.end(ui, shown);
         }
         5 => {
             // A random name to begin with, as Aurora gives (from the race's
@@ -935,7 +1016,7 @@ fn page(
             let mark = (load_order, loader.ws.map(|ws| (ws.identity(), ws.revision())));
             let nodes = crate::blueprint::kept_for_key(
                 ui.ctx(),
-                egui::Id::new("creature-wizard-categories"),
+                egui::Id::unique("creature-wizard-categories"),
                 &mark,
                 || {
                     std::sync::Arc::new(crate::blueprint_wizard::categories(

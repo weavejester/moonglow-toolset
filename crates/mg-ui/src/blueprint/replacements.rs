@@ -280,6 +280,8 @@ fn small_picture(f: &mut Form<'_>, ui: &mut Ui, name: &str, plt: Option<[u8; 10]
 /// lack, and a row to add any name.
 pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
     let p = Pairs::TEXTURES;
+    // (Select Texture's list begun apart, before it is asked for.)
+    let _ = game_textures(f.app, ui.ctx());
     let offered = offered(f, ui);
     let items = p.items(f);
     let mut claimed = vec![false; items.len()];
@@ -390,6 +392,8 @@ pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
                             {
                                 set_new = Some((row.entry, row.name.clone(), r));
                             }
+                            let what = p.titles.1.to_lowercase();
+                            crate::widgets::name_node(ui, id, &format!("{} {what}", row.name));
                             f.hold_command(ui, id, false, |form, buf| {
                                 if buf == new {
                                     return None;
@@ -478,6 +482,8 @@ struct TexturePick {
     interface: bool,
     /// Scrolled to the one chosen, once.
     placed: bool,
+    /// The textures are still being listed ([`game_textures`]).
+    listing: bool,
 }
 
 #[derive(Clone, Default)]
@@ -582,25 +588,77 @@ fn icon_prefixes(game: &mg_rules::GameData) -> Vec<String> {
     out
 }
 
+/// The game's and the haks' textures, as [`game_textures`] keeps them:
+/// listed for a load order, or being listed apart for it.
+#[derive(Clone)]
+enum GameTextures {
+    Listed(Arc<Textures>),
+    Listing(Arc<std::sync::OnceLock<Arc<Textures>>>),
+}
+
+/// The game's and the haks' DDS and TGA textures, each name once, listed
+/// once for the load order: where the window keeps going
+/// ([`crate::Moonglow::background_jobs`]) on a thread of its own, begun as
+/// a model's Textures page is first drawn (`None` until it is done: a
+/// world's 135,000 took 6 to 7 ms, Select Texture's first opening 12), and
+/// else at once.
+fn game_textures(app: &crate::Moonglow, ctx: &egui::Context) -> Option<Arc<Textures>> {
+    let game = app.game.clone()?;
+    let id = egui::Id::unique("select-texture-names");
+    let kept = ctx.data(|d| d.get_temp::<(u64, GameTextures)>(id));
+    let listing = match kept {
+        Some((was, GameTextures::Listed(listed))) if was == app.load_order => return Some(listed),
+        Some((was, GameTextures::Listing(listing))) if was == app.load_order => listing,
+        _ => {
+            let listing = Arc::new(std::sync::OnceLock::new());
+            let list = {
+                let listing = listing.clone();
+                let ctx = ctx.clone();
+                move || {
+                    let _ = listing.set(list_game_textures(&game));
+                    ctx.request_repaint();
+                }
+            };
+            let apart = app.background_jobs
+                && std::thread::Builder::new()
+                    .name("moonglow textures".into())
+                    .spawn(list.clone())
+                    .is_ok();
+            if !apart {
+                list();
+            }
+            listing
+        }
+    };
+    let state = match listing.get() {
+        Some(listed) => GameTextures::Listed(listed.clone()),
+        None => GameTextures::Listing(listing.clone()),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (app.load_order, state)));
+    listing.get().cloned()
+}
+
+/// [`game_textures`]' list, made.
+fn list_game_textures(game: &mg_rules::GameData) -> Arc<Textures> {
+    // (The layers' names looked through once for both types, each
+    // ResRef sorted and made a name once: listed type by type, a
+    // world's 135,000 textures took 36 ms.)
+    let names = sorted_names(
+        (game.resman.layers().iter())
+            .flat_map(|l| l.container.keys())
+            .filter(|k| k.restype == ResType::DDS || k.restype == ResType::TGA)
+            .map(|k| k.resref),
+    );
+    Arc::new(Textures::of(names, &icon_prefixes(game)))
+}
+
 /// The textures a replacement can draw with: the game's, the haks' and the
-/// module's DDS and TGA textures, each name once. The game's are listed
-/// once for the load order (29,567 of them took 15 ms a click), the
-/// module's each time.
-fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Arc<Textures> {
-    let Some(game) = app.game.clone() else { return Arc::default() };
-    let id = egui::Id::new("select-texture-names");
-    let listed = super::kept_for_load_order(ui, app.load_order, id, || {
-        // (The layers' names looked through once for both types, each
-        // ResRef sorted and made a name once: listed type by type, a
-        // world's 135,000 textures took 36 ms.)
-        let names = sorted_names(
-            (game.resman.layers().iter())
-                .flat_map(|l| l.container.keys())
-                .filter(|k| k.restype == ResType::DDS || k.restype == ResType::TGA)
-                .map(|k| k.resref),
-        );
-        Arc::new(Textures::of(names, &icon_prefixes(&game)))
-    });
+/// module's DDS and TGA textures, each name once ([`game_textures`], and
+/// the module's each time); `None` while the game's are still being
+/// listed.
+fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Option<Arc<Textures>> {
+    let Some(game) = app.game.clone() else { return Some(Arc::default()) };
+    let listed = game_textures(app, ui.ctx())?;
     let own_sig: (usize, u64) = match &app.ws {
         Some(ws) => {
             use std::hash::{Hash, Hasher};
@@ -619,11 +677,11 @@ fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Arc<Textures> {
         None => (0, 0),
     };
     if own_sig.0 == 0 {
-        return listed;
+        return Some(listed);
     }
-    super::kept_for_key(
+    Some(super::kept_for_key(
         ui.ctx(),
-        egui::Id::new("select-texture-names-merged"),
+        egui::Id::unique("select-texture-names-merged"),
         &(app.load_order, own_sig),
         || {
             let Some(ws) = &app.ws else { return listed.clone() };
@@ -641,7 +699,7 @@ fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Arc<Textures> {
             names.extend(own);
             Arc::new(Textures::of(names, &icon_prefixes(&game)))
         },
-    )
+    ))
 }
 
 /// The names of `refs`, lowercase, each once, in order of their bytes.
@@ -671,14 +729,22 @@ fn sorted_names(refs: impl Iterator<Item = mg_core::ResRef>) -> Vec<String> {
 }
 
 fn open_gallery(f: &mut Form<'_>, ui: &Ui, entry: Option<usize>, old: String, current: String) {
-    let textures = texture_names(f.app, ui);
     let chosen = (!current.is_empty()).then(|| current.to_ascii_lowercase());
-    // (The one it is drawn with now is shown, of the interface's or not.)
-    let interface = chosen
-        .as_ref()
-        .is_some_and(|c| textures.names.binary_search(c).is_ok_and(|i| textures.interface[i]));
-    let state = TexturePick { old, entry, chosen, textures, interface, ..Default::default() };
+    let mut state = TexturePick { old, entry, chosen, listing: true, ..Default::default() };
+    state.listed(texture_names(f.app, ui));
     ui.data_mut(|d| d.insert_temp(f.id("texture-gallery"), state));
+}
+
+impl TexturePick {
+    /// The textures to pick from, once they are listed: the one it is
+    /// drawn with now shown, of the interface's or not.
+    fn listed(&mut self, textures: Option<Arc<Textures>>) {
+        let Some(textures) = textures.filter(|_| self.listing) else { return };
+        self.interface = (self.chosen.as_ref())
+            .is_some_and(|c| textures.names.binary_search(c).is_ok_and(|i| textures.interface[i]));
+        self.textures = textures;
+        self.listing = false;
+    }
 }
 
 /// Select Texture, while it is open: Find, the textures as pictures (made
@@ -687,6 +753,9 @@ fn open_gallery(f: &mut Form<'_>, ui: &Ui, entry: Option<usize>, old: String, cu
 fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResRef)> {
     let id = f.id("texture-gallery");
     let mut state: TexturePick = ui.data(|d| d.get_temp(id))?;
+    if state.listing {
+        state.listed(texture_names(f.app, ui));
+    }
     let needle = mg_core::text::Needle::new(&state.filter);
     let textures = state.textures.clone();
     // (The places of those shown, found once for the list, what is typed
@@ -757,8 +826,11 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
                 .find_over()
                 .show(ui);
             crate::appearance_gallery::size_slider(f.app, ui);
-            let all = textures.count(state.interface);
-            ui.weak(format!("{} of {all} textures", shown.len())).on_hover_text(
+            let counted = match state.listing {
+                true => "Listing the textures…".to_owned(),
+                false => format!("{} of {} textures", shown.len(), textures.count(state.interface)),
+            };
+            ui.weak(counted).on_hover_text(
                 "The game's, the haks' and the module's DDS and TGA textures, not PLTs",
             );
             let interface = ui.check_box(&mut state.interface, "Interface textures too");
@@ -951,7 +1023,7 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
 type Open = Vec<(egui::Id, u64)>;
 
 fn open_id() -> egui::Id {
-    egui::Id::new("select-texture-open")
+    egui::Id::unique("select-texture-open")
 }
 
 /// Notes that the Select Texture window `id` is drawn in this pass.
@@ -1083,8 +1155,9 @@ pub(super) fn animations(f: &mut Form<'_>, ui: &mut Ui) {
                     let id = f.id(&format!("{}#pick#{k}", p.field));
                     let unset =
                         if k == 0 { "Choose an animation" } else { "Choose the one to play" };
-                    let list =
-                        crate::widgets::row_choice(id, &choices, *slot).width(180.0).unset(unset);
+                    let list = crate::widgets::row_choice(id, &choices, *slot).width(180.0);
+                    let what = [p.titles.0, p.titles.1][k];
+                    let list = list.unset(unset).name(what);
                     if let Some(r) = list.show(ui) {
                         *slot = Some(r);
                     }

@@ -130,19 +130,33 @@ type MenuSays = (Result<(), String>, Vec<(usize, u32)>);
 /// [`MenuSays`] of the placeables `selected` of `area`. (Each one's
 /// struct read from the GIT, and, with the project's `[bake]`, its
 /// model's walkmesh read and parsed: two thousand trees selected were as
-/// many of both every frame the menu was open.)
+/// many of both every frame the menu was open. Now as it opens, the GIT
+/// looked at in place and each row's walkmesh read once: 2,000 of one
+/// model, each struct copied and its walkmesh read, took 20 ms.)
 fn menu_says(app: &mut Moonglow, area: ResRef, selected: &[usize]) -> MenuSays {
+    let rules = rules(app);
+    let key = mg_resman::ResKey::new(area, mg_core::ResType::GIT);
+    let game = app.game.as_deref();
+    let Some(git) = app.ws.as_mut().and_then(|ws| ws.doc(&key).ok()) else {
+        let gone = rules.and_then(|_| Err("the placeable is gone".to_string()));
+        return (gone, Vec::new());
+    };
+    let list = git.root.list(ObjectKind::Placeable.list()).unwrap_or_default();
     let why_not = (|| -> Result<(), String> {
-        let (_, rows) = rules(app)?;
+        let (_, rows) = rules.as_ref().map_err(Clone::clone)?;
         let what = if selected.len() == 1 { "It isn't baked" } else { "Not every one" };
+        let mut models = std::collections::HashSet::new();
         for &i in selected {
-            let s = placed(app, area, i).ok_or("the placeable is gone")?;
-            bake::transform_of(&s).map_err(|e| format!("{what}: {e}"))?;
+            let s = list.get(i).ok_or("the placeable is gone")?;
+            bake::transform_of(s).map_err(|e| format!("{what}: {e}"))?;
             // (A model with no walkmesh has nothing to bake: the row a baked
             // one copies, its model.)
             let a = s.integer("Appearance").unwrap_or(0) as u32;
             let row = rows.row(a).map_or(a, |r| r.copy_of);
-            let game = app.game.as_deref().ok_or("no game data")?;
+            if !models.insert(row) {
+                continue;
+            }
+            let game = game.ok_or("no game data")?;
             let table = game.table("placeables").map_err(|e| e.to_string())?;
             let model = table
                 .get(row as usize, "ModelName")
@@ -151,11 +165,11 @@ fn menu_says(app: &mut Moonglow, area: ResRef, selected: &[usize]) -> MenuSays {
         }
         Ok(())
     })();
-    let rows = rules(app).map(|(_, r)| r).unwrap_or_default();
+    let rows = rules.map(|(_, r)| r).unwrap_or_default();
     let baked: Vec<(usize, u32)> = selected
         .iter()
         .filter_map(|&i| {
-            let a = placed(app, area, i)?.integer("Appearance")? as u32;
+            let a = list.get(i)?.integer("Appearance")? as u32;
             Some((i, bake::unbaked_row(&rows, a).ok()?))
         })
         .collect();
@@ -702,6 +716,7 @@ mod tests {
         let unused = bake::Unused { rows, models: vec!["mgbk_lone".into()] };
         app.bake.ask = Some(TidyAsk { unused, then: Action::Save });
         let mut h = Harness::builder()
+            .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(|ui, app: &mut Moonglow| save_window(app, ui.ctx()), app);
         h.run();
@@ -719,6 +734,7 @@ mod tests {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -200.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run();

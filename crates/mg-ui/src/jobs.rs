@@ -73,6 +73,10 @@ pub struct Context {
     /// The game data, the module layered in as it was then.
     pub game: Option<Arc<GameData>>,
     pub progress: Arc<Progress>,
+    /// The module's NWSync content as the window knew it then, for a
+    /// plugin's `mg.nwsync.status()` (none where its project names no
+    /// source, or the job needs no module).
+    pub nwsync: Option<mg_module::nwsync_content::State>,
 }
 
 type Made = Box<dyn Any + Send>;
@@ -135,7 +139,7 @@ pub(crate) fn wake(ctx: &egui::Context, at_once: bool) {
 }
 
 /// What a thread that panicked said.
-fn panic_text(panic: &Made) -> String {
+pub(crate) fn panic_text(panic: &Made) -> String {
     mg_render::guard::panic_message(&**panic).unwrap_or_else(|| "it stopped unexpectedly".into())
 }
 
@@ -173,6 +177,27 @@ pub(crate) fn wait(secs: f64) -> Option<Duration> {
 pub(crate) fn repaint_in(ctx: &egui::Context, secs: f64) {
     if let Some(after) = wait(secs) {
         ctx.request_repaint_after(after);
+    }
+}
+
+/// Lets go of `what` on a thread kept for it, not the window's: a model's
+/// buffers and textures, dropped in the frame, took it milliseconds (a
+/// gallery's creature 5 to 9 ms). One thread for all: a thread started
+/// for each frame's took the readers' time, the gallery's pictures in
+/// sight made in 0.55 s instead of 0.3.
+pub(crate) fn let_go(what: impl Send + 'static) {
+    type Gone = Box<dyn Send>;
+    static TO: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Gone>>>> =
+        std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Gone>();
+        let thread = std::thread::Builder::new().name("moonglow let go".into());
+        thread.spawn(move || from.into_iter().for_each(drop)).ok()?;
+        Some(std::sync::Mutex::new(to))
+    });
+    // (No thread for it: let go of here.)
+    if let Some(Ok(to)) = to.as_ref().map(|to| to.lock()) {
+        let _ = to.send(Box::new(what));
     }
 }
 
@@ -217,6 +242,9 @@ impl Moonglow {
         if self.references.reading() {
             return Some("the references being read");
         }
+        if self.nwsync_content.running() {
+            return Some("NWSync content being looked at or downloaded");
+        }
         if self.updates.checking() {
             return Some("an update check");
         }
@@ -236,6 +264,13 @@ impl Moonglow {
         }
         if self.script_tools.reading_symbols() {
             return Some("a script's symbols being read");
+        }
+        // (Textures and the game's programs read and made apart for a
+        // picture: it is drawn again with them, and may ask for more. A
+        // test's `settle` went on before Largest textures' textures were
+        // all read again, under load.)
+        if self.viewport.as_ref().is_some_and(|vp| vp.renderer.still_finishing() > 0) {
+            return Some("textures being read or programs made for a picture");
         }
         None
     }
@@ -295,6 +330,19 @@ impl Moonglow {
         self.start_job_on(title.into(), false, true, false, work, finish);
     }
 
+    /// [`start_job_to_its_end`](Self::start_job_to_its_end) for work on
+    /// the open module (Add Haks' copy, which the module is then told of):
+    /// let go, as [`start_job`](Self::start_job)'s is, where the module is
+    /// closed or another opened before it ends.
+    pub(crate) fn start_module_job_to_its_end<T: Send + 'static>(
+        &mut self,
+        title: impl Into<String>,
+        work: impl FnOnce(&Context) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Moonglow, T) + 'static,
+    ) {
+        self.start_job_on(title.into(), true, true, true, work, finish);
+    }
+
     fn start_job_on<T: Send + 'static>(
         &mut self,
         title: String,
@@ -339,7 +387,8 @@ impl Moonglow {
         crate::trace::note(format!("job starts: {title}"));
         let progress = Arc::new(Progress::default());
         let game = self.game.clone().filter(|_| reads_game);
-        let context = Context { module, game, progress: progress.clone() };
+        let nwsync = self.plugin_nwsync().filter(|_| needs_module);
+        let context = Context { module, game, progress: progress.clone(), nwsync };
         // (The context, and its share of the game data, is dropped when
         // the work returns: before `finish` may change the game data.)
         let thread =
@@ -373,9 +422,20 @@ impl Moonglow {
         }
     }
 
-    /// The job under way as the Status Bar shows it.
+    /// The job under way as the Status Bar shows it; while none runs, a
+    /// Sync of NWSync content under way (no job, as it lets the window be
+    /// worked in: [`crate::nwsync_content_view`]).
     pub(crate) fn job_shown(&self) -> Option<JobShown> {
-        let job = self.job.as_ref()?;
+        let Some(job) = self.job.as_ref() else {
+            // (Test Module's local server, under way.)
+            // (Its stop in the tip: Build › Stop Test Server.)
+            let local = self.local_run.as_ref().map(|(_, status)| JobShown {
+                title: "Test Module".into(),
+                steps: None,
+                note: format!("{status}\nBuild › Stop Test Server stops it"),
+            });
+            return self.nwsync_content.shown().or(local);
+        };
         let p = &job.progress;
         let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
         let steps = (total > 0).then_some((done.min(total), total));
@@ -497,7 +557,7 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
     let (title, progress, started) = (job.title.clone(), job.progress.clone(), job.started);
     let plugin = job.plugin.clone();
     let command = crate::project_commands::running(app);
-    let mut modal = crate::widgets::modal_window(ctx, egui::Id::new("job"));
+    let mut modal = crate::widgets::modal_window(ctx, egui::Id::unique("job"));
     if plugin.is_some() {
         modal = modal.backdrop_color(egui::Color32::TRANSPARENT);
     }

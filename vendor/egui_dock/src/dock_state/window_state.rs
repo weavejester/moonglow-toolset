@@ -31,6 +31,10 @@ pub struct WindowState {
 
     /// True if the window is minimized
     minimized: bool,
+
+    /// Moonglow's patch: true while the window is hidden (not shown at
+    /// all, its tabs kept): [`WindowState::set_hidden`].
+    hidden: bool,
 }
 
 impl Default for WindowState {
@@ -43,6 +47,7 @@ impl Default for WindowState {
             expanded_height: None,
             new: true,
             minimized: false,
+            hidden: false,
         }
     }
 }
@@ -107,6 +112,20 @@ impl WindowState {
         self.expanded_height.take()
     }
 
+    /// Moonglow's patch: hides the window, or shows it again. A hidden
+    /// window is not shown (nor its tabs' contents, nor a place to drop a
+    /// tab); its tabs stay in the dock state.
+    pub fn set_hidden(&mut self, hidden: bool) -> &mut Self {
+        self.hidden = hidden;
+        self
+    }
+
+    /// Moonglow's patch: whether the window is hidden
+    /// ([`WindowState::set_hidden`]).
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
     #[inline(always)]
     pub(crate) fn toggle_minimized(&mut self) {
         self.minimized = !self.minimized;
@@ -117,11 +136,12 @@ impl WindowState {
         self.minimized
     }
 
-    //the 'static in this case means that the `open` field is always `None`
+    // the 'static in this case means that the `open` field is always `None`
     pub(crate) fn create_window(
         &mut self,
         id: Id,
         bounds: Rect,
+        frame_height: f32,
         min_width: Option<f32>,
     ) -> egui::Window<'static> {
         let new = self.new;
@@ -148,6 +168,7 @@ impl WindowState {
         }
         // Reset the height of the window if it is now expanded
         if new && let Some(height) = self.expanded_height() {
+            let height = height + frame_height;
             window_constructor = window_constructor.max_height(height).min_height(height);
         }
         self.new = false;

@@ -11,6 +11,10 @@
 
 use std::sync::Arc;
 
+// (Moonglow's cache folder the tests' own, set before `main`.)
+#[path = "support/own_cache.rs"]
+mod own_cache;
+
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mg_core::ResType;
@@ -284,7 +288,7 @@ fn color_button_paste() {
     let mut h = Harness::builder().with_size(egui::vec2(420.0, 420.0)).wgpu().build_ui_state(
         |ui, rgb: &mut [u8; 3]| {
             mg_uikit::apply(ui.ctx(), theme());
-            mg_ui::color_button::edit_srgb(ui, rgb);
+            mg_ui::color_button::edit_srgb(ui, rgb).accessible_name("Color");
         },
         [158, 151, 211],
     );
@@ -420,6 +424,7 @@ fn picture_viewer_zoom() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 40.0 * 9.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     let (_, scale) = still(&mut h);
@@ -524,6 +529,154 @@ fn window_bar_maximize_and_an_older_hak() {
     h.state_mut().actions.push(mg_ui::Action::ToggleMaximize(mg_ui::Tab::ModuleProperties));
     h.run_steps(8);
     shoot(&mut h, &dir, "window-bar-restore");
+}
+
+/// Build › NWSync Content…: a module folder whose project names an
+/// NWSync server, the game's storage holding its manifest and the first
+/// of its 61 data files, and one of its three haks on disk, newer than the
+/// manifest: as it opens (`nwsync-content`), a Sync through a slow
+/// server of the test's canceled (`nwsync-content-canceled`), a Sync
+/// under way (`nwsync-content-syncing`), after (`nwsync-content-synced`),
+/// and Clean Up Cache's dry run (`nwsync-content-clean-up`).
+#[test]
+#[ignore]
+fn nwsync_content_window() {
+    use mg_core::sha1::sha1;
+    mg_testkit::gpu::hold();
+    // (Moonglow's cache folder the tests' own, never the user's.)
+    assert_eq!(mg_module::build::cache_dir(), Some(own_cache::dir()));
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-nwsync-content");
+    let _ = std::fs::remove_dir_all(dir.join("user"));
+    let _ = std::fs::remove_dir_all(dir.join("cache"));
+    let user = dir.join("user");
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    // (A hak of the builder's, newer than the manifest: used over it.)
+    let mut vfx = mg_erf::ErfWriter::new(*b"HAK ");
+    let table = b"2DA V2.0\n\n   Label\n0  mine\n".to_vec();
+    vfx.add(mg_core::ResRef::from_str("mg_vfx").unwrap(), ResType::TWODA, table).unwrap();
+    std::fs::write(user.join("hak/pw_vfx.hak"), vfx.to_bytes().unwrap()).unwrap();
+    let data: Vec<Vec<u8>> = (0..61)
+        .map(|i| format!("2DA V2.0\n\n   Label\n0  row{i}\n").repeat(400).into_bytes())
+        .collect();
+    let entries: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let k = mg_resman::ResKey::parse(&format!("mg_t{i}"), ResType::TWODA).unwrap();
+            (k, sha1(d), d.len() as u32)
+        })
+        .collect();
+    let manifest = mg_nwsync::manifest::write(&entries);
+    let url = "https://nwsync.example.org";
+    mg_nwsync::fixtures::write_storage(
+        &user.join("nwsync"),
+        &[mg_nwsync::fixtures::Registered {
+            sha1: sha1(&manifest),
+            origin_url: url.into(),
+            created_at: 1,
+            last_used_at: 1,
+            resources: entries.iter().map(|(k, s, _)| (*k, *s)).collect(),
+            cached: Some(manifest.clone()),
+        }],
+        &[vec![(sha1(&data[0]), data[0].clone())]],
+    );
+    let folder = dir.join("module");
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut m = mg_module::Module::new();
+    let mut info = mg_gff::Gff::new(*b"IFO ");
+    let haks: Vec<String> = ["pw_parts", "pw_vfx", "pw_2da"].map(String::from).to_vec();
+    info.root.set("Mod_HakList", mg_module::attach::hak_list(&info.root, &haks));
+    m.set_info(&info).unwrap();
+    m.save_as(&mg_module::ModuleLocation::Folder(folder.clone())).unwrap();
+    std::fs::write(folder.join("moonglow.toml"), format!("[nwsync]\nsource = \"{url}\"\n"))
+        .unwrap();
+    std::fs::create_dir_all(folder.join(".moonglow")).unwrap();
+    let own = format!("[nwsync]\ncache = '{}'\n", dir.join("cache").display());
+    std::fs::write(folder.join(".moonglow/user.toml"), own).unwrap();
+    // (A data file no manifest needs, two days old: Clean Up's to remove.)
+    let cache = mg_nwsync::Cache::new(dir.join("cache"));
+    let orphan = vec![7u8; 3 << 20];
+    cache.put(&sha1(&orphan), &orphan).unwrap();
+    let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(cache.data_path(&sha1(&orphan)))
+        .and_then(|f| f.set_modified(two_days))
+        .unwrap();
+    let mut app = Moonglow::new(
+        Some(GameInstall::new(&root, Some(user), "en")),
+        Box::new(NoDialogs::default()),
+    );
+    let hex = mg_nwsync::sha1_hex(&sha1(&manifest));
+    let served = data.clone();
+    app.nwsync_content.fetch = Some(mg_nwsync::fetch::from_fn(move |u: &str| {
+        if u.ends_with("/latest") {
+            return Ok(Some(hex.clone().into_bytes()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        Ok(served
+            .iter()
+            .find(|d| u.ends_with(&mg_nwsync::sha1_hex(&sha1(d))))
+            .map(|d| mg_erf::compressedbuf::compress(d, *b"NSYC").unwrap()))
+    }));
+    app.open_module(&folder);
+    app.palette_dock = false;
+    app.background_jobs = true;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 640.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run_steps(3);
+    h.get_by_label("Build").click();
+    h.run_steps(2);
+    h.get_by_label("NWSync Content…").click();
+    let deadline = std::time::Duration::from_secs(60);
+    // (Until the window's thread is done and its result taken.)
+    let wait = |h: &mut Harness<'_, Moonglow>| {
+        let started = std::time::Instant::now();
+        while h.state().nwsync_content.running() {
+            assert!(started.elapsed() < deadline, "the window's thread never ended");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.run_steps(2);
+    };
+    // (Until the window's bar says at least `least` data files are done.)
+    let downloaded = |h: &mut Harness<'_, Moonglow>, least: usize| {
+        let started = std::time::Instant::now();
+        loop {
+            h.run_steps(1);
+            let done = h
+                .query_by(|n| n.label().is_some_and(|l| l.contains(" data files, ")))
+                .and_then(|n| n.accesskit_node().label())
+                .and_then(|l| l.split(' ').next().and_then(|n| n.parse::<usize>().ok()));
+            if done.is_some_and(|n| n >= least) {
+                return;
+            }
+            assert!(started.elapsed() < deadline, "never {least} downloaded: {done:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    wait(&mut h);
+    shoot(&mut h, &dir, "nwsync-content");
+    h.get_by_label("Sync").click();
+    downloaded(&mut h, 8);
+    h.get_all_by_label("Cancel").last().unwrap().click();
+    wait(&mut h);
+    wait(&mut h);
+    shoot(&mut h, &dir, "nwsync-content-canceled");
+    h.get_by_label("Sync").click();
+    downloaded(&mut h, 12);
+    shoot(&mut h, &dir, "nwsync-content-syncing");
+    wait(&mut h);
+    wait(&mut h);
+    shoot(&mut h, &dir, "nwsync-content-synced");
+    h.get_by_label("Clean Up Cache…").click();
+    h.run_steps(1);
+    wait(&mut h);
+    shoot(&mut h, &dir, "nwsync-content-clean-up");
+    eprintln!("{}", dir.join("nwsync-content-synced.png").display());
 }
 
 /// Build › Publish to NWSync… (`target/test-output/screens-nwsync/`):
@@ -1179,6 +1332,7 @@ fn read_only_script_and_text() {
                 unit: egui::MouseWheelUnit::Point,
                 delta,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run_steps(20);
@@ -1252,6 +1406,7 @@ fn table_read_only_and_column_widths() {
             unit: egui::MouseWheelUnit::Point,
             delta,
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(60);
@@ -1729,6 +1884,39 @@ fn welcome_recent_modules() {
     eprintln!("{}", dir.join("welcome-recent.png").display());
 }
 
+/// Remove from List: a Welcome row's menu, and File › Recent Modules'
+/// last row, its submenu open (GitHub issue 56).
+#[test]
+#[ignore]
+fn recent_modules_remove() {
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::scratch_dir("screens-recent-remove");
+    let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+    for name in ["tdm/", "Keep.mod", "castle.mod"] {
+        app.settings.remember(&std::path::Path::new("/srv/nwn/modules").join(name));
+    }
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run_steps(5);
+    h.get_by_label_contains("Keep.mod in ").click_secondary();
+    h.run_steps(5);
+    shoot(&mut h, &dir, "recent-remove-welcome");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    for name in ["File", "Recent Modules", "Remove from List"] {
+        // (The menu's entry before the page's heading of its name. Where the
+        // entry is not there, the menu as it is.)
+        if let Some(n) = h.query_all_by_label(name).next() {
+            n.click();
+        }
+        h.run_steps(5);
+    }
+    shoot(&mut h, &dir, "recent-remove-menu");
+    eprintln!("{}", dir.display());
+}
+
 /// Export's question about an archive that is there: Append and
 /// Overwrite, each said, and Always do this (Carcerian's ask, 2026-11-06).
 #[test]
@@ -1803,6 +1991,15 @@ fn options_pages_whole() {
             shoot(&mut h, &dir, &file);
         }
     }
+    // Test Module with every field shown: a command of one's own, joining.
+    let draft = h.state_mut().options.as_mut().unwrap();
+    draft.page = P::TestModule;
+    draft.test_starts = mg_ui::settings::TestStarts::Command;
+    draft.test_command =
+        "wsl.exe -d Ubuntu -- bash -lc \"~/start-nwnx-server.sh '{module_path}'\"".into();
+    draft.test_joins = true;
+    h.run();
+    shoot(&mut h, &dir, "test-module");
     eprintln!("{}", dir.display());
 }
 
@@ -3083,6 +3280,7 @@ fn whole_item_icons() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -29.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(3);
@@ -3199,13 +3397,16 @@ fn armor_part_pictures() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -100.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         settle(&mut h);
     }
     let named = |n: &str| wide.map_or(n.to_string(), |w| format!("{n}-{w}"));
     shoot(&mut h, &dir, &named("armor-parts-torso"));
-    h.get_all_by_label("Right shoulder").last().unwrap().click();
+    // (The gallery's Right Shoulder toggle: a click on the list's label,
+    // as this was, did nothing, and the torsos were pictured again.)
+    h.get_by_label("Right Shoulder").click();
     settle(&mut h);
     shoot(&mut h, &dir, &named("armor-parts-shoulder"));
 }
@@ -4283,6 +4484,7 @@ fn store_scrolled() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, dy),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(20);
@@ -4594,6 +4796,80 @@ fn script_reference_layouts() {
             shoot(&mut h, &dir, "script-reference-floating-600");
         }
     }
+}
+
+/// A builder's reports on 5.5.0: a script's window with its Reference
+/// dragged to its least (the names cut short), its Replace Text window
+/// after a search that found nothing (the footer's red note), the
+/// header's Reference Pane switch at 600, and the pane hidden.
+#[test]
+#[ignore]
+fn script_reports_5_5_0() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::scratch_dir("screens-script-5-5-0");
+    let mut m = mg_module::Module::new();
+    let mut info = mg_gff::Gff::new(*b"IFO ");
+    info.root.set("Mod_Name", mg_gff::Value::String(b"x".to_vec()));
+    m.set_info(&info).unwrap();
+    let key = ResKey::parse("hello", ResType::NSS).unwrap();
+    m.set(key, b"void main()\n{\n    ActionMoveToObject(OBJECT_SELF);\n}\n".to_vec());
+    let path = dir.join("s.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    let script = mg_ui::Tab::Script(key);
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.open_module(&path);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(script.clone()));
+    h.run_steps(5);
+    place(&mut h, &script, (60.0, 60.0), (900.0, 600.0));
+    h.run_steps(8);
+    // (Reference's edge dragged far to the right: to its least.)
+    let edge = {
+        let body = h.get_by_label(mg_ui::SCRIPT_REFERENCE);
+        body.get_by_role(egui::accesskit::Role::TextInput).rect().left() - 8.0
+    };
+    let from = egui::pos2(edge, 400.0);
+    let to = from + egui::vec2(500.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.run();
+    h.event(button(from, true));
+    h.run();
+    for i in 1..=10 {
+        h.event(egui::Event::PointerMoved(from.lerp(to, i as f32 / 10.0)));
+        h.run();
+    }
+    h.event(button(to, false));
+    h.run_steps(5);
+    shoot(&mut h, &dir, "script-reference-least");
+    // Replace Text, a search of nothing.
+    h.state_mut().script_tools.jump = Some((key, 0));
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::R);
+    h.run_steps(3);
+    h.state_mut().script_tools.search.find = "nowhere".into();
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run_steps(5);
+    shoot(&mut h, &dir, "script-replace-not-found");
+    h.state_mut().script_tools.search.open = false;
+    place(&mut h, &script, (60.0, 60.0), (600.0, 600.0));
+    h.run_steps(8);
+    shoot(&mut h, &dir, "script-header-600");
+    h.state_mut().settings.hide_script_reference = true;
+    h.run_steps(5);
+    shoot(&mut h, &dir, "script-reference-hidden");
 }
 
 /// M4's U12 review: the script's header with OK and Cancel at its end, As
@@ -5210,7 +5486,7 @@ fn script_selection() {
     let from = text.find("    int").unwrap();
     let to = text.find("\n\n").unwrap() + 1;
     for (name, range) in [("lines", (from, to)), ("part", (from + 4, from + 13))] {
-        let id = egui::Id::new(("script", key));
+        let id = egui::Id::unique(("script", key));
         let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(range.0),
@@ -5314,6 +5590,8 @@ fn creature_wizard() {
         .wgpu()
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
     h.run();
+    // (The new module's Area Wizard, as Aurora opens it, closed.)
+    h.state_mut().wizard = None;
     h.state_mut().creature_wizard = Some(Default::default());
     h.run();
     for page in 0..8 {
@@ -5354,6 +5632,8 @@ fn item_wizard_magical() {
         .wgpu()
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
     h.run();
+    // (The new module's Area Wizard, as Aurora opens it, closed.)
+    h.state_mut().wizard = None;
     h.state_mut().blueprint_wizard = Some(mg_ui::blueprint_wizard::BlueprintWizard::new(
         mg_module::palette::BlueprintKind::Item,
     ));
@@ -5501,10 +5781,10 @@ fn hak_editor_and_attach() {
         .with_size(egui::vec2(1280.0, 800.0))
         .wgpu()
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
-    h.run();
+    settle(&mut h);
     mg_ui::hak_view::open_hak(h.state_mut());
     h.state_mut().haks[0].hak.add_files(&[added]);
-    h.run();
+    settle(&mut h);
     shoot(&mut h, &dir, "hak-editor");
     // Its resources viewed: a picture, a table (`hak-editor-view-*`).
     for t in [mg_core::ResType::TGA, mg_core::ResType::DDS, mg_core::ResType::TWODA] {
@@ -5512,11 +5792,11 @@ fn hak_editor_and_attach() {
         let Some(item) = items.iter().find(|i| i.key.restype == t) else { continue };
         let name = item.key.to_string();
         h.state_mut().haks[0].filter = name.clone();
-        h.run();
+        settle(&mut h);
         h.get_by_label(&name).click_secondary();
-        h.run();
+        settle(&mut h);
         h.get_all_by_label("View").last().unwrap().click();
-        h.run();
+        settle(&mut h);
         shoot(&mut h, &dir, &format!("hak-editor-view-{t}"));
     }
     h.state_mut().haks[0].filter.clear();
@@ -5525,12 +5805,12 @@ fn hak_editor_and_attach() {
     h.state_mut().haks.clear();
     // (Chess opens on its start area: Module Properties is opened.)
     h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::ModuleProperties));
-    h.run();
+    settle(&mut h);
     use egui_kittest::kittest::Queryable;
     h.get_by_label("Custom Content").click();
-    h.run();
+    settle(&mut h);
     h.get_by_label("Add Haks and Talk Table…").click();
-    h.run();
+    settle(&mut h);
     shoot(&mut h, &dir, "attach");
 }
 
@@ -7314,7 +7594,7 @@ fn tile_textures() {
         }
         h.run_steps(2);
         popup_item(&h, "Tile Properties").click();
-        h.run_steps(5);
+        settle(&mut h);
         // (The Right Dock's Tile Properties panel, as wide as the dock.)
         h.get_by_label_contains("Textures of ").click();
         h.run_steps(20);
@@ -9410,12 +9690,9 @@ fn armor_part_none() {
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
     h.run_steps(4);
     shoot(&mut h, &dir, &format!("{shot}-appearance"));
-    let label = h.get_by_label("Left bicep").rect();
-    h.get_all_by_role(egui::accesskit::Role::ComboBox)
-        .find(|n| {
-            let r = n.rect();
-            r.min.x > label.max.x && (r.center().y - label.center().y).abs() < 6.0
-        })
+    // (The list is named by its label.)
+    h.get_all_by_label("Left bicep")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
         .expect("the left bicep's list")
         .click();
     h.run_steps(3);
@@ -9803,6 +10080,7 @@ fn module_tree_long_names() {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(-400.0, 0.0),
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
     });
@@ -9811,6 +10089,7 @@ fn module_tree_long_names() {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(400.0, 0.0),
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
     });
@@ -10201,6 +10480,7 @@ fn main_window_log_and_tree() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 200.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -10382,7 +10662,7 @@ fn script_selection_menu() {
         .wgpu()
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
     h.run_steps(3);
-    let id = egui::Id::new(("script", key));
+    let id = egui::Id::unique(("script", key));
     let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
     let (from, to) = (text.find("  if").unwrap(), text.find("    n++").unwrap() + 2);
     let range =
@@ -10651,14 +10931,15 @@ fn setup_store_project_blueprint_far_down() {
 /// Hak Pak Conflict Analysis on The Domains of Dread's module and haks
 /// (`~/Projects/tdod-module/build`, where it is on this machine), the
 /// Bottom Dock's tab (a window before M4's U28), then What the Module
-/// Uses: each hak's resources by what the module reaches.
+/// Uses: each hak's resources by what the module reaches. Skipped where
+/// `MG_TDOD` does not name that project.
 #[test]
 #[ignore]
 fn hak_conflicts_and_what_the_module_uses() {
-    let Some(home) = std::env::var_os("HOME") else { return };
-    let build = std::path::Path::new(&home).join("Projects/tdod-module/build");
+    let Some(project) = mg_testkit::builder_project() else { return };
+    let build = project.join("build");
     if !build.join("tdod.mod").is_file() {
-        eprintln!("skipped: no TDoD build on this machine");
+        eprintln!("skipped: MG_TDOD has no build/tdod.mod");
         return;
     }
     mg_testkit::gpu::hold();
@@ -11096,13 +11377,8 @@ fn grouped_context_menus() {
     };
     // (A submenu opens with the pointer on it, as a builder's.)
     let open = |h: &mut Harness<'_, Moonglow>, name: &str| {
-        // (The menu's: a popup is a layer of its own, with the fewest containers
-        // above it; the toolbars name some of the same words.)
-        let depth = |n: &egui_kittest::Node<'_>| {
-            std::iter::successors(n.accesskit_node().parent(), |p| p.parent()).count()
-        };
-        let all: Vec<_> = h.get_all_by_label(name).collect();
-        let at = all.into_iter().rev().min_by_key(depth).expect(name).rect().center();
+        // (The menu's: the toolbars name some of the same words.)
+        let at = popup_item(h, name).rect().center();
         h.hover_at(at);
         h.run_steps(4);
     };
@@ -11281,7 +11557,7 @@ fn script_editor_large() {
         .wgpu()
         .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
     h.run_steps(3);
-    let id = egui::Id::new(("script", key));
+    let id = egui::Id::unique(("script", key));
     let select = |h: &mut Harness<'_, Moonglow>, from: usize, to: usize| {
         let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
         let c = egui::text::CCursorRange::two(
@@ -11507,6 +11783,7 @@ fn theme_read_only_focus_and_tabs() {
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -120.0),
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
             phase: egui::TouchPhase::Move,
         });
@@ -12124,7 +12401,7 @@ fn shell_doc_tabs() {
         // The script typed in: its dot too.
         let key = ResKey::parse("m1q3_formosa_9", ResType::NSS).unwrap();
         h.state_mut().script_tools.jump = Some((key, 0));
-        let editor = egui::Id::new(("script", key));
+        let editor = egui::Id::unique(("script", key));
         let started = std::time::Instant::now();
         while !h.ctx.memory(|m| m.has_focus(editor)) {
             assert!(started.elapsed().as_secs() < 10, "the script's editor never had the keys");
@@ -12307,6 +12584,7 @@ fn resources_chicken(h: &mut Harness<'_, Moonglow>, size: egui::Vec2, width: Opt
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -300.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -12473,6 +12751,7 @@ fn shell_tree_well_heights() {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -200.0),
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::NONE,
                 });
                 h.run_steps(2);
@@ -12596,6 +12875,7 @@ fn shell_tree_narrowed() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(-100.0, 0.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -14138,13 +14418,15 @@ fn w1_tree_rows_least() {
 /// area's shaders, a preview's model): an area keeps the window
 /// repainting, so not a settle.
 /// The item `name` of the open right-click menu (the header's toggle of
-/// the same name aside): the popup's, with the fewest containers above it.
+/// the same name aside): the last of those in a menu.
 fn popup_item<'t>(h: &'t Harness<'_, Moonglow>, name: &'t str) -> egui_kittest::Node<'t> {
-    let depth = |n: &egui_kittest::Node<'_>| {
-        std::iter::successors(n.accesskit_node().parent(), |p| p.parent()).count()
+    // (In a menu: egui 0.37 hangs a menu under the widget it opened from,
+    // so not by its depth, and a toolbar names some of the same words.)
+    let in_menu = |n: &egui_kittest::Node<'_>| {
+        std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
+            .any(|p| p.role() == egui::accesskit::Role::Menu)
     };
-    let all: Vec<_> = h.get_all_by_label(name).collect();
-    all.into_iter().rev().min_by_key(depth).unwrap_or_else(|| panic!("no menu item {name}"))
+    h.get_all_by_label(name).rfind(in_menu).unwrap_or_else(|| panic!("no menu item {name}"))
 }
 
 fn pictures_shown(h: &mut Harness<'_, Moonglow>) {
@@ -14340,7 +14622,7 @@ fn board_script_pitch() {
             mg_ui::script_tools::line_start(&text, 17),
             mg_ui::script_tools::line_start(&text, 20),
         );
-        let id = egui::Id::new(("script", key));
+        let id = egui::Id::unique(("script", key));
         let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(text[..from].chars().count()),
@@ -14712,6 +14994,34 @@ fn board_talk() {
     frames_until(&mut h, "its references found", |h| h.state().under_way().is_none());
     h.run_steps(10);
     shoot(&mut h, &board_dir(), "board_talk");
+}
+
+/// The talk table's File at the Right Dock's least width, its file at a
+/// builder's long paths: folders of everyday names, one folder's name wider
+/// than the panel, and a file's. `talk-path-<n>`.
+#[test]
+#[ignore]
+fn talk_long_path() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let mut h = board_window(&root, egui::vec2(1600.0, 900.0));
+    board_own_talk(&mut h);
+    board_front(&mut h, &mg_ui::Tab::TalkTable);
+    right_dock_width(&mut h, 280.0);
+    h.state_mut().talk_view.go_to_line(7);
+    let paths = [
+        "/home/builder/Documents/Neverwinter Nights/tlk/mg_mine.tlk",
+        "/home/builder/Projects/persistent-world-development-2026-winter-branch/tlk/mg_mine.tlk",
+        "/home/builder/tlk/the_grand_persistent_world_custom_talk_table.tlk",
+    ];
+    for (n, path) in paths.iter().enumerate() {
+        let source = mg_module::talk::Source::File(path.into());
+        h.state_mut().talk.as_mut().unwrap().source = source;
+        h.run_steps(8);
+        h.get_all_by_label("File").last().unwrap().scroll_to_me();
+        h.run_steps(8);
+        shoot(&mut h, &board_dir(), &format!("talk-path-{n}"));
+    }
 }
 
 /// The game's `dialog.tlk` shown in the Talk Table tab, as the Resources
@@ -15413,6 +15723,7 @@ fn choose_victim(h: &mut Harness<'_, Moonglow>, advanced: bool) {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -6.0 * 22.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(10);
@@ -15601,6 +15912,7 @@ fn board_options() {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Page,
         delta: egui::vec2(0.0, 20.0),
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
     });
@@ -15729,6 +16041,7 @@ fn gff_scrolled_to(h: &mut Harness<'_, Moonglow>, name: &str) {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, top - to),
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
     });
@@ -16357,6 +16670,7 @@ fn board_pickers() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -(row.top() - 140.0)),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         pictures_made(&mut h);
@@ -16453,6 +16767,7 @@ fn gallery_as_the_board(h: &mut Harness<'_, Moonglow>, hover: Option<&str>, held
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -30.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -16534,6 +16849,7 @@ fn gallery_as_the_board(h: &mut Harness<'_, Moonglow>, hover: Option<&str>, held
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -10.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run_steps(2);
@@ -16662,6 +16978,7 @@ fn board_gallery_tiles() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -20.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         });
         h.run_steps(2);
@@ -16760,13 +17077,26 @@ fn u26_gallery_views() {
             };
             h.query_all_by_label_contains("Barrel").find(tile).map(|n| n.rect())
         };
+        let grid_top = |h: &Harness<'_, Moonglow>| {
+            (h.query_all_by(|n| {
+                n.role() == egui::accesskit::Role::List
+                    && n.label().as_deref() == Some("Placeables")
+            }))
+            .next()
+            .map(|n| n.rect().top())
+        };
         let start = std::time::Instant::now();
         let down_now = std::cell::Cell::new(false);
         while in_sight(h).is_none() {
             assert!(
-                start.elapsed().as_secs() < 20,
-                "no barrel's picture in sight: {:?} {screen:?}",
-                h.query_all_by_label_contains("Barrel").map(|n| n.rect()).collect::<Vec<_>>()
+                start.elapsed().as_secs() < 30,
+                "no barrel's picture in sight: {:?} {screen:?}, the grid {:?}, down {}",
+                h.query_all_by_label_contains("Barrel").map(|n| n.rect()).collect::<Vec<_>>(),
+                h.query_all_by(|n| n.role() == egui::accesskit::Role::List
+                    && n.label().as_deref() == Some("Placeables"))
+                    .map(|n| n.rect())
+                    .collect::<Vec<_>>(),
+                down_now.get()
             );
             let grid = h
                 .query_all_by(|n| {
@@ -16788,10 +17118,20 @@ fn u26_gallery_views() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, if down { -150.0 } else { 600.0 }),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
-            pictures_shown(h);
+            // (Until the grid has moved, not a count of frames: a fixed
+            // wait each step once ran the walk past the deadline. At an
+            // end it does not move: a second without it is that.)
+            let was = grid_top(h);
+            let moved = std::time::Instant::now();
+            while grid_top(h) == was && moved.elapsed().as_secs() < 1 {
+                h.step();
+            }
+            settle(h);
         }
+        pictures_shown(h);
         // (The Preview shows it, another row than before the click: the
         // Appearance panel is the dock's other tab, behind.)
         let rows = |h: &Harness<'_, Moonglow>| -> std::collections::BTreeSet<u32> {
@@ -17193,7 +17533,7 @@ fn menus_color_picker_at_a_larger_text() {
             ui.set_style(style.clone());
             let usual = ui.ctx().global_style();
             ui.ctx().set_global_style(style);
-            mg_ui::color_button::edit_srgb(ui, rgb);
+            mg_ui::color_button::edit_srgb(ui, rgb).accessible_name("Color");
             ui.ctx().set_global_style(usual);
         },
         [158, 151, 211],
@@ -17598,7 +17938,7 @@ fn w7_names() {
     for (w, hgt, at) in [(1600.0, 900.0, "1600"), (420.0, 320.0, "least")] {
         let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
         app.settings.verify_skip =
-            vec!["tilesets".into(), "references:override".into(), "tdod_tiles01.hak".into()];
+            vec!["tilesets".into(), "references:override".into(), "my_tiles01.hak".into()];
         app.open_module(&path);
         let mut h = Harness::builder()
             .with_size(egui::vec2(w, hgt))
@@ -17740,26 +18080,31 @@ fn w8_wide_previews() {
     shoot(&mut h, &dir, "w8-own-changed-least");
 }
 
-/// [`w8_wide_previews`] on The Domains of Dread's wide placeables (its
-/// haks in `MOONGLOW_HAKS`, in its module's order, linked into a scratch
-/// user folder; skipped without): carts, a wagon, a bench, a ship's
-/// wreck. Into `screens/w8-tdod/` (the owner's content: never committed).
+/// [`w8_wide_previews`] on a builder's own wide placeables: the blueprints
+/// `MG_W8_PLACEABLES` names (ResRefs, separated as `PATH` is; skipped
+/// without, before anything is opened), of the project `MG_TDOD` names,
+/// its haks in `MOONGLOW_HAKS`, in its module's order, linked into a
+/// scratch user folder (skipped without). Into `screens/w8-builder/` (a
+/// builder's content: never committed).
 #[test]
 #[ignore]
-fn w8_tdod_previews() {
+fn w8_builder_previews() {
     use mg_module::ModuleLocation;
     use mg_module::new::{AreaSpec, add_area, new_module};
+    let named = std::env::var_os("MG_W8_PLACEABLES").unwrap_or_default();
+    let names: Vec<String> = std::env::split_paths(&named)
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        eprintln!("skipped: no placeables named (MG_W8_PLACEABLES)");
+        return;
+    }
+    let Some(project) = mg_testkit::builder_project() else { return };
     mg_testkit::gpu::hold();
     let root = mg_testkit::corpus!();
-    let Some(haks_dir) = (mg_testkit::builder_hak_dirs().into_iter())
-        .find(|d| d.join("tdod_blueprints.hak").is_file())
-    else {
-        eprintln!("skipped: no tdod_blueprints.hak in MOONGLOW_HAKS");
-        return;
-    };
-    let ifo = haks_dir.join("../../src/module.ifo.json");
-    let Ok(ifo) = std::fs::read(&ifo) else {
-        eprintln!("skipped: no TDoD module.ifo.json beside its haks");
+    let Ok(ifo) = std::fs::read(project.join("src/module.ifo.json")) else {
+        eprintln!("skipped: MG_TDOD has no src/module.ifo.json");
         return;
     };
     let ifo: serde_json::Value = serde_json::from_slice(&ifo).unwrap();
@@ -17769,9 +18114,15 @@ fn w8_tdod_previews() {
         .iter()
         .map(|h| h["Mod_Hak"]["value"].as_str().unwrap().to_owned())
         .collect();
-    let dir = mg_testkit::output_dir("screens").join("w8-tdod");
+    let Some(haks_dir) = (mg_testkit::builder_hak_dirs().into_iter())
+        .find(|d| haks.first().is_some_and(|h| d.join(format!("{h}.hak")).is_file()))
+    else {
+        eprintln!("skipped: the project's haks are not in MOONGLOW_HAKS");
+        return;
+    };
+    let dir = mg_testkit::output_dir("screens").join("w8-builder");
     std::fs::create_dir_all(&dir).unwrap();
-    let scratch = mg_testkit::scratch_dir("screens-w8-tdod");
+    let scratch = mg_testkit::scratch_dir("screens-w8-builder");
     let user = scratch.join("user");
     std::fs::create_dir_all(user.join("hak")).unwrap();
     for name in &haks {
@@ -17815,17 +18166,12 @@ fn w8_tdod_previews() {
     h.run_steps(5);
     show_palette(h.state_mut());
     pictures_shown(&mut h);
-    let keys: Vec<(String, ResKey)> = [
-        "dd_bca_cart1",
-        "dd_bca_cart2",
-        "dd_bca_cartsacks",
-        "dd_bg3_wagon506",
-        "dd_bg3_bench626",
-        "dd_bg3_shipwr570",
-    ]
-    .iter()
-    .map(|n| (n.to_string(), ResKey::parse(n, ResType::UTP).unwrap()))
-    .collect();
+    let keys: Vec<(String, ResKey)> = (names.into_iter())
+        .map(|n| {
+            let key = ResKey::parse(&n, ResType::UTP).unwrap();
+            (n, key)
+        })
+        .collect();
     w8_shots(&mut h, &dir, &keys, false);
 }
 
@@ -18295,4 +18641,303 @@ fn export_changed_resources() {
     h.state_mut().actions.push(mg_ui::Action::ExportChangedDialog);
     settle(&mut h);
     shoot(&mut h, &dir, "export-changed-resources");
+}
+
+/// Floating windows minimized to the Status Bar (docs/manual/02-main-window.md):
+/// Chapter 1's `map_m1q1a` at 1600 by 900, a script and a creature's
+/// Properties floating over it (`minimize-before`); both minimized, their
+/// chips after the hints, before the counts (`minimize-after`); at 1000 wide the hints given way
+/// (`minimize-1000`); at 560 the chips' icons alone (`minimize-560`).
+#[test]
+#[ignore]
+fn minimized_windows() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let path = root.join("data/nwm/Chapter1.nwm");
+    let module = mg_module::Module::open(&path).unwrap();
+    let script = *module.keys_of(ResType::NSS).min().unwrap();
+    let creature = *module.keys_of(ResType::UTC).min().unwrap();
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.settings.hide_log = true;
+    app.open_module(&path);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 900.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run_steps(3);
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(30);
+    let tabs = [mg_ui::Tab::Script(script), mg_ui::Tab::Blueprint(creature)];
+    for tab in &tabs {
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(tab.clone()));
+        h.run_steps(20);
+    }
+    shoot(&mut h, &dir, "minimize-before");
+    for tab in &tabs {
+        h.state_mut().actions.push(mg_ui::Action::MinimizeWindow(tab.clone(), true));
+        h.run_steps(10);
+    }
+    assert_eq!(h.state().minimized_windows().len(), 2);
+    shoot(&mut h, &dir, "minimize-after");
+    // (The hints give way first, then the chips' words.)
+    h.set_size(egui::vec2(1000.0, 900.0));
+    h.run_steps(20);
+    shoot(&mut h, &dir, "minimize-1000");
+    h.set_size(egui::vec2(560.0, 900.0));
+    h.run_steps(20);
+    shoot(&mut h, &dir, "minimize-560");
+}
+
+/// The Left Dock beside an area with the Outliner shown and folded to its
+/// header by its chevron (Taro49's report, the owner's ruling of
+/// 2026-11-28, option B), Chapter1's 113 areas in the tree: the window
+/// whole (`window_<name>.png`) and the dock cropped (`dock_<name>.png`)
+/// in `screens/outliner-fold/`.
+#[test]
+#[ignore]
+fn shell_outliner_folded() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("outliner-fold");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let size = egui::vec2(1600.0, 1000.0);
+    let mut h = shell_with_area(&root, size);
+    unfold_left_dock(&mut h);
+    for (name, chevron) in [("shown", None), ("folded", Some(mg_ui::FOLD_OUTLINER))] {
+        if let Some(chevron) = chevron {
+            h.get_by_label(mg_ui::OUTLINER).get_by_label(chevron).click();
+            frames_until(&mut h, "the Outliner folded", |h| {
+                h.query_by_label(mg_ui::UNFOLD_OUTLINER).is_some()
+            });
+        }
+        h.hover_at(egui::pos2(800.0, 500.0));
+        h.run_steps(10);
+        shoot(&mut h, &dir, &format!("window_{name}"));
+        let dock = h.state().left_dock_rect().expect("the Left Dock");
+        let image = h.render().expect("render");
+        let ppp = image.width() as f32 / size.x;
+        let (x, y) = ((dock.left() * ppp) as u32, (dock.top() * ppp) as u32);
+        let (w, hh) = ((dock.width() * ppp) as u32, (dock.height() * ppp) as u32);
+        let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+        crop.save(picture_dir(&dir).join(format!("dock_{name}.png"))).unwrap();
+    }
+}
+
+/// The groups under the Areas group hidden by a double click on the grip
+/// at the areas' foot (the owner's ruling on 5.7.0's fixes), with an
+/// area open and the Outliner under the Module panel: before, hidden (the
+/// grip a bar just over the Outliner), and shown again by a double click
+/// there. The dock cropped in `screens/areas-alone/`.
+#[test]
+#[ignore]
+fn areas_alone_by_double_click() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("areas-alone");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let size = egui::vec2(1600.0, 1000.0);
+    let mut h = shell_with_area(&root, size);
+    unfold_left_dock(&mut h);
+    h.run_steps(10);
+    let dock_shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+        let dock = h.state().left_dock_rect().expect("the Left Dock");
+        let image = h.render().expect("render");
+        let ppp = image.width() as f32 / size.x;
+        let (x, y) = ((dock.left() * ppp) as u32, (dock.top() * ppp) as u32);
+        let (w, hh) = ((dock.width() * ppp) as u32, (dock.height() * ppp) as u32);
+        let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+        crop.save(picture_dir(&dir).join(format!("{name}.png"))).unwrap();
+    };
+    let double_click = |h: &mut Harness<'_, Moonglow>| {
+        let at = h.get_by_label("Resize the Areas Group").rect().center();
+        h.hover_at(at);
+        h.run_steps(1);
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 1.0);
+        h.run_steps(1);
+        h.input_mut().time = None;
+        for pressed in [true, false, true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(10);
+    };
+    dock_shot(&mut h, "01-shown");
+    double_click(&mut h);
+    assert!(h.state().settings.areas_alone, "hidden");
+    dock_shot(&mut h, "02-hidden");
+    double_click(&mut h);
+    assert!(!h.state().settings.areas_alone, "shown");
+    dock_shot(&mut h, "03-shown-again");
+}
+
+/// The owner's report on 5.7.0: the Areas group's grip in the Module
+/// panel over the Outliner (Chapter1's 113 areas) dragged far down, held
+/// and let go; the Outliner folded with that height kept and the tree
+/// scrolled to its end over a group's row; the grip dragged with the
+/// Outliner folded, and the Outliner unfolded again; and the seam between
+/// the Module panel and the Outliner dragged far down and up. The dock
+/// cropped in `screens/areas-grip/`.
+#[test]
+#[ignore]
+fn areas_grip_dragged() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("areas-grip");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let size = egui::vec2(1600.0, 1000.0);
+    let mut h = shell_with_area(&root, size);
+    unfold_left_dock(&mut h);
+    h.run_steps(10);
+    let dock_shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+        let dock = h.state().left_dock_rect().expect("the Left Dock");
+        let image = h.render().expect("render");
+        let ppp = image.width() as f32 / size.x;
+        let (x, y) = ((dock.left() * ppp) as u32, (dock.top() * ppp) as u32);
+        let (w, hh) = ((dock.width() * ppp) as u32, (dock.height() * ppp) as u32);
+        let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+        crop.save(picture_dir(&dir).join(format!("{name}.png"))).unwrap();
+    };
+    // (Pressed at `from`, moved `by` in 20-point steps, shot while held
+    // as `held`, let go and shot as `gone`.)
+    let drag =
+        |h: &mut Harness<'_, Moonglow>, from: egui::Pos2, by: f32, held: &str, gone: &str| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            h.event(egui::Event::PointerMoved(from));
+            h.run_steps(2);
+            h.event(button(from, true));
+            h.run_steps(2);
+            let mut at = from;
+            for _ in 0..(by.abs() / 20.0) as usize {
+                at.y += 20.0 * by.signum();
+                h.event(egui::Event::PointerMoved(at));
+                h.run_steps(2);
+            }
+            dock_shot(h, held);
+            h.event(button(at, false));
+            h.run_steps(10);
+            dock_shot(h, gone);
+        };
+    let grip = |h: &Harness<'_, Moonglow>| h.get_by_label("Resize the Areas Group").rect().center();
+    dock_shot(&mut h, "01-start");
+    let at = grip(&h);
+    drag(&mut h, at, 1200.0, "02-held-1200-down", "03-let-go");
+    eprintln!("areas height after the drag: {:?}", h.state().settings.areas_height);
+    // The Outliner folded, the height kept; the tree scrolled to its end
+    // over a group's row.
+    h.get_by_label(mg_ui::OUTLINER).get_by_label(mg_ui::FOLD_OUTLINER).click();
+    frames_until(&mut h, "the Outliner folded", |h| {
+        h.query_by_label(mg_ui::UNFOLD_OUTLINER).is_some()
+    });
+    h.run_steps(5);
+    dock_shot(&mut h, "04-folded");
+    // (A group's row under the areas: a row under the grip, else near the
+    // dock's foot, over the Outliner's header.)
+    let over = match h.query_by_label("Resize the Areas Group") {
+        Some(g) => g.rect().center() + egui::vec2(0.0, 30.0),
+        None => h.get_by_label(mg_ui::OUTLINER).rect().left_top() + egui::vec2(60.0, -40.0),
+    };
+    h.hover_at(over);
+    for _ in 0..40 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -200.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+    }
+    h.run_steps(5);
+    dock_shot(&mut h, "05-folded-tree-scrolled");
+    // The grip dragged with the Outliner folded, then unfolded.
+    if let Some(g) = h.query_by_label("Resize the Areas Group") {
+        let at = g.rect().center();
+        drag(&mut h, at, 1200.0, "06-folded-held", "07-folded-let-go");
+    } else {
+        eprintln!("no grip with the Outliner folded");
+    }
+    h.get_by_label(mg_ui::UNFOLD_OUTLINER).click();
+    frames_until(&mut h, "the Outliner back", |h| h.query_by_label(mg_ui::FOLD_OUTLINER).is_some());
+    h.run_steps(5);
+    dock_shot(&mut h, "08-unfolded");
+    // The seam between the Module panel and the Outliner (reading b).
+    let seam = h.get_by_label(mg_ui::OUTLINER).rect().top() - 2.0;
+    let x = h.state().left_dock_rect().unwrap().center().x;
+    drag(&mut h, egui::pos2(x, seam), 1200.0, "09-seam-held-down", "10-seam-down");
+    let seam = h.get_by_label(mg_ui::OUTLINER).rect().top() - 2.0;
+    drag(&mut h, egui::pos2(x, seam), -1200.0, "11-seam-held-up", "12-seam-up");
+}
+
+/// The owner's report on 5.7.0: the Right Dock beside an area (the Palette
+/// over Preview and Properties) as the selection changes: a creature, none,
+/// a placeable, none again; cropped in `screens/palette-half/`.
+#[test]
+#[ignore]
+fn palette_lower_half_selection() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("palette-half");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    for (wide, size) in [(false, egui::vec2(1600.0, 1000.0)), (true, egui::vec2(3440.0, 1440.0))] {
+        let mut h = shell_with_area(&root, size);
+        let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            let name = format!("{}{name}", if wide { "wide-" } else { "" });
+            let name = name.as_str();
+            let dock = h.state().right_dock_rect().expect("the Right Dock");
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / size.x;
+            let (x, y) = ((dock.left() * ppp) as u32, (dock.top() * ppp) as u32);
+            let (w, hh) = ((dock.width() * ppp) as u32, (dock.height() * ppp) as u32);
+            let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+            crop.save(picture_dir(&dir).join(format!("{name}.png"))).unwrap();
+        };
+        use mg_area::ObjectKind;
+        // (A blueprint chosen in the Placeables palette, the gallery as the
+        // owner has it, the Preview in front, then the area's selection.)
+        h.state_mut().settings.palette_gallery = true;
+        h.state_mut().palette.kind = mg_module::palette::BlueprintKind::Placeable;
+        h.run_steps(10);
+        shot(&mut h, "0a-placeables");
+        h.state_mut().palette.selected = Some(ResKey::parse("plc_bench", ResType::UTP).unwrap());
+        h.run_steps(10);
+        shot(&mut h, "0b-bench-chosen");
+        h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Preview));
+        h.run_steps(10);
+        shot(&mut h, "0c-preview");
+        h.state_mut().palette.selected = None;
+        h.run_steps(10);
+        shot(&mut h, "0d-bench-let-go");
+        h.state_mut().palette.selected = Some(ResKey::parse("plc_bench", ResType::UTP).unwrap());
+        h.run_steps(10);
+        for (name, selection) in [
+            ("1-creature", vec![(ObjectKind::Creature, 0)]),
+            ("2-none", vec![]),
+            ("3-placeable", vec![(ObjectKind::Placeable, 0)]),
+            ("4-none", vec![]),
+            ("5-placeable", vec![(ObjectKind::Placeable, 0)]),
+        ] {
+            h.state_mut().area_views.get_mut(&area).unwrap().selection = selection;
+            h.run_steps(10);
+            shot(&mut h, name);
+        }
+    }
 }

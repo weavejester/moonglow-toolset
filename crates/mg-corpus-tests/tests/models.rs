@@ -45,6 +45,9 @@ fn check(m: &Model) -> Option<String> {
                 if s.bones.iter().any(|&b| b >= m.nodes.len()) {
                     return Some(format!("{}: bone past the nodes", n.name));
                 }
+                if s.named.as_ref().is_some_and(|b| b.weights.len() != count) {
+                    return Some(format!("{}: named weights for {count}", n.name));
+                }
                 let used = s.weights.iter().flatten().filter(|(_, w)| *w > 0.0);
                 if used.clone().any(|(b, _)| *b as usize >= s.bones.len()) {
                     return Some(format!("{}: weight on an unknown bone", n.name));
@@ -144,6 +147,27 @@ fn index_lists_longer_than_the_faces_are_drawn() {
     let ground = model.nodes[model.node("floor01_123").unwrap()].mesh().unwrap();
     assert!(ground.drawn.is_empty());
     assert_eq!(ground.triangles().count(), ground.faces.len());
+}
+
+/// A placeable's `LightColor` light, `fx_placeable01`, as the game ships
+/// it: radius 10, lifted 3, its shadows reaching 15 (a light node's
+/// `shadowradius` read), which mg-preview's `placeable_light` reads from
+/// the model as the game loads it (an override's own: the findings, "A
+/// light's shadow fades with the distance along the ground") and takes
+/// where it can't.
+#[test]
+fn the_placeables_light_is_as_moonglow_takes_it() {
+    let root = corpus!();
+    let rm = ResMan::for_game(&GameInstall::new(&root, None, "en")).unwrap();
+    let model = Model::read(&rm.get_named("fx_placeable01", ResType::MDL).unwrap()).unwrap();
+    let pose = mg_render::rest_pose(&model);
+    let lamps = mg_render::anim::lamps_layers(&model, &[], 0.0, &pose);
+    assert_eq!(lamps.len(), 1);
+    let l = &lamps[0];
+    assert_eq!((l.radius, l.lift, l.shadow_radius, l.shadow), (10.0, 3.0, 15.0, true));
+    // (Read as the game loads it, the shipped model is the shipped light.)
+    let game = mg_rules::GameData::new(rm, mg_tlk::Tlk::new(mg_core::Language::ENGLISH));
+    assert_eq!(mg_preview::placeable_light(&game), mg_preview::PreviewLight::SHIPPED);
 }
 
 /// Every walkmesh reads with its nodes under the object's root, and the

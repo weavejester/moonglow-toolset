@@ -182,9 +182,13 @@ pub(crate) enum Key {
     ModuleDay,
     ModuleMonth,
     ModuleYear,
-    /// `scriptableVec1` to `scriptableVec16` (0 to 15), which a script
-    /// sets for a player (`SetShaderUniformVec`): the scene's
-    /// ([`crate::scene::Environment::scriptable`]).
+    /// `scriptableFloat1` to `scriptableFloat16` (0 to 15), which a
+    /// script sets for a player (`SetShaderUniformFloat`): the scene's
+    /// ([`crate::scene::Environment::script`]).
+    ScriptableFloat(usize),
+    /// `scriptableInt1` to `scriptableInt16` (`SetShaderUniformInt`).
+    ScriptableInt(usize),
+    /// `scriptableVec1` to `scriptableVec16` (`SetShaderUniformVec`).
     ScriptableVec(usize),
     // The camera, and the player at its focus.
     CameraPosition,
@@ -286,10 +290,7 @@ pub(crate) fn key(name: &str) -> Key {
             Some(n) if n.parse::<u8>().is_ok_and(|n| n <= 15) => {
                 TextureBound(n.parse().unwrap_or_default())
             }
-            _ => match name.strip_prefix("scriptableVec").and_then(|n| n.parse::<usize>().ok()) {
-                Some(n @ 1..=16) => ScriptableVec(n - 1),
-                _ => Param(name.to_string()),
-            },
+            _ => scriptable(name).unwrap_or_else(|| Param(name.to_string())),
         },
     }
 }
@@ -628,7 +629,9 @@ fn value<'a>(key: &Key, f: &FrameValues, d: &DrawValues<'a>, mv: &mut Option<Mat
         ModuleDay => Val::I(f.environment.clock.day as i32),
         ModuleMonth => Val::I(f.environment.clock.month as i32),
         ModuleYear => Val::I(f.environment.clock.year as i32),
-        ScriptableVec(n) => Val::V(f.environment.scriptable[*n]),
+        ScriptableFloat(n) => Val::F(f.environment.script.float(*n)),
+        ScriptableInt(n) => Val::I(f.environment.script.int(*n)),
+        ScriptableVec(n) => Val::V(f.environment.script.vec(*n)),
         CameraPosition => Val::V(v3(f.eye, 0.0)),
         CameraFocus => Val::V(v3(f.target, 0.0)),
         CameraPitch => Val::F(f.derived.pitch),
@@ -866,6 +869,23 @@ pub(crate) fn unit(name: &str) -> Unit {
     }
 }
 
+/// The script uniform `name` is (`scriptableFloat1`, `scriptableInt1`,
+/// `scriptableVec1` to their 16th, as the game's `inc_scriptable`
+/// declares them), if it is one.
+fn scriptable(name: &str) -> Option<Key> {
+    let rest = name.strip_prefix("scriptable")?;
+    let (kind, n): (fn(usize) -> Key, &str) = if let Some(n) = rest.strip_prefix("Float") {
+        (Key::ScriptableFloat, n)
+    } else if let Some(n) = rest.strip_prefix("Int") {
+        (Key::ScriptableInt, n)
+    } else {
+        (Key::ScriptableVec, rest.strip_prefix("Vec")?)
+    };
+    // (No sign or leading zero: `scriptableFloat01` is no uniform of the game's.)
+    let n: usize = n.parse().ok().filter(|_| !n.starts_with(['0', '+']))?;
+    (1..=crate::scene::SCRIPT_UNIFORMS).contains(&n).then(|| kind(n - 1))
+}
+
 /// Which of a program's parts a uniform goes to
 /// ([`Program::split_uniforms`]): the draw's own (its transforms and
 /// material, an MTR's parameters), its lights' (shared by the draws the
@@ -897,9 +917,9 @@ pub fn part(m: &Member) -> Part {
 /// The engine's uniforms the contract leaves zero (`staticLighting`, as
 /// Moonglow has no baked light, and as the client has it for every mesh
 /// at fragment lighting; the target, keyhole and wind sources' values,
-/// and the scriptable floats and ints: [`Key::ScriptableVec`] alone has a
-/// source): the same for every draw, so the frame's, not looked
-/// up as an MTR's parameter for each.
+/// and a `scriptable…` name past the game's 16, which [`scriptable`]
+/// leaves out): the same for every draw, so the frame's, not looked up as
+/// an MTR's parameter for each.
 fn unfilled(name: &str) -> bool {
     matches!(
         name,
@@ -1099,7 +1119,8 @@ pub(crate) enum GamePass {
     /// written, the fragments below [`crate::renderer::SOLID_ALPHA`]
     /// discarded.
     Solid,
-    /// The rest of it: blended over everything solid, hiding nothing.
+    /// The rest of it: blended over everything solid, its depth written
+    /// (as the client writes a soft texel's: `soft::reading_soft_depth`).
     Fringe,
     /// A mesh of mesh `alpha` under 1, whole: blended, its depth written,
     /// in its model's order (as the client draws it).
@@ -1171,6 +1192,7 @@ impl GamePass {
             self,
             GamePass::Opaque
                 | GamePass::Solid
+                | GamePass::Fringe
                 | GamePass::Ordered
                 | GamePass::Particles(B::PunchThrough)
         )
@@ -1194,6 +1216,37 @@ pub(crate) struct PipelineKey {
     pub(crate) tangents: bool,
     pub(crate) twosided: bool,
     pub(crate) pass: GamePass,
+}
+
+/// A pipeline as it is made: its key, and a hash of each of its programs
+/// as assembled (its own file, the includes and the preamble; or why it
+/// can't be). Two load orders' copies of a program of one name differ;
+/// the same text read from two is one pipeline, made once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Made {
+    pub(crate) key: PipelineKey,
+    vs: u64,
+    fs: u64,
+}
+
+impl Made {
+    fn of(
+        key: &PipelineKey,
+        vs: &Result<mg_shader::Assembled, String>,
+        fs: &Result<mg_shader::Assembled, String>,
+    ) -> Made {
+        Made { key: key.clone(), vs: text_hash(vs), fs: text_hash(fs) }
+    }
+}
+
+/// A hash of a program's assembled text (or of why it can't be).
+fn text_hash(a: &Result<mg_shader::Assembled, String>) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    match a {
+        Ok(a) => hasher.hash_one((0u8, &a.text)),
+        Err(why) => hasher.hash_one((1u8, why)),
+    }
 }
 
 impl PipelineKey {
@@ -1598,10 +1651,18 @@ fn blocks_buffer(gpu: &Gpu, label: &str, size: u64) -> wgpu::Buffer {
 #[derive(Debug)]
 pub(crate) struct GameShaders {
     preamble: Preamble,
-    /// Each pair's pipeline, made by the worker (`None`: it can't be).
-    pipelines: HashMap<PipelineKey, Option<Arc<GamePipeline>>>,
+    /// Each pair's pipeline, made by the worker (`None`: it can't be), by
+    /// its key and its programs' text: two sources' copies of a program
+    /// of one name are two pipelines, and the same text from two sources
+    /// one ([`Made`]).
+    pipelines: HashMap<Made, Option<Arc<GamePipeline>>>,
     /// Those asked of the worker and not yet made.
-    pending: std::collections::HashSet<PipelineKey>,
+    pending: std::collections::HashSet<Made>,
+    /// What each source's keys were assembled to, by source
+    /// ([`crate::Assets::source`]; 0, the one of all that give none):
+    /// a key is assembled once a source, not each time it is looked for.
+    /// Let go of with the source ([`GameShaders::forget_source`]).
+    by_source: HashMap<u64, HashMap<PipelineKey, Made>>,
     worker: Option<WorkerLink>,
     /// Bumped as the programs are forgotten: what the worker made of the
     /// ones before is dropped.
@@ -1630,7 +1691,8 @@ pub(crate) struct GameShaders {
     /// uploaded.
     regions: Vec<[Region; 4]>,
     /// Each program pair's values' number ([`GamePipeline::values`]).
-    value_ids: HashMap<(String, String, bool, bool), u32>,
+    /// (By the programs' text: [`Made`].)
+    value_ids: HashMap<(u64, u64, bool, bool), u32>,
     /// The places of the lights' values written this frame, by pipeline's
     /// values, stage and set (its number plus one: the particles', with
     /// none, `u32::MAX`, at 0); `u32::MAX` where not written.
@@ -1785,7 +1847,7 @@ fn assembled(
 /// A pipeline to make.
 struct Job {
     era: u64,
-    key: PipelineKey,
+    key: Made,
     /// Asked for ahead of a draw ([`GameShaders::prepare`]): a failure
     /// is not reported (the draw that needs it asks again and reports it).
     quiet: bool,
@@ -1838,7 +1900,7 @@ struct Built {
 /// What the worker made of a job.
 struct Done {
     era: u64,
-    key: PipelineKey,
+    key: Made,
     quiet: bool,
     built: Result<Built, String>,
     stats: ShaderStats,
@@ -1881,8 +1943,9 @@ impl std::fmt::Debug for WorkerLink {
 struct Worker {
     gpu: Gpu,
     era: u64,
-    /// By name, stage and `NO_DISCARD`.
-    programs: HashMap<(String, Stage, bool), Result<Arc<Program>, String>>,
+    /// By their text (a hash of it), stage and `NO_DISCARD`: two sources'
+    /// copies of a program of one name are two.
+    programs: HashMap<(u64, Stage, bool), Result<Arc<Program>, String>>,
     stats: ShaderStats,
 }
 
@@ -1942,8 +2005,8 @@ impl Worker {
         no_discard: bool,
         cache: Option<&ProgramCache>,
     ) -> Result<Arc<Program>, String> {
+        let key = (text_hash(a), stage, no_discard);
         let a = a.as_ref().map_err(Clone::clone)?;
-        let key = (a.name.to_ascii_lowercase(), stage, no_discard);
         if let Some(p) = self.programs.get(&key) {
             return p.clone();
         }
@@ -1967,7 +2030,7 @@ impl Worker {
     }
 
     fn build(&mut self, job: &Job) -> Result<Built, String> {
-        let key = &job.key;
+        let key = &job.key.key;
         let w = self;
         let at = |name: &str, e: String| format!("{name}: {e}");
         let cache = job.cache.as_ref();
@@ -2325,6 +2388,7 @@ impl GameShaders {
             preamble: Preamble { keyholing: false, ..Preamble::default() },
             pipelines: HashMap::new(),
             pending: std::collections::HashSet::new(),
+            by_source: HashMap::new(),
             worker: None,
             era: 0,
             cache: None,
@@ -2375,6 +2439,7 @@ impl GameShaders {
         self.era += 1;
         self.pending.clear();
         self.pipelines.clear();
+        self.by_source.clear();
         self.groups.clear();
         self.stage0_groups.clear();
         self.draw_groups.clear();
@@ -2424,17 +2489,36 @@ impl GameShaders {
         wait: bool,
     ) -> Ready {
         let ready = |p: &Option<Arc<GamePipeline>>| p.clone().map_or(Ready::No, Ready::Yes);
-        if let Some(p) = self.pipelines.get(key) {
+        let source = assets.source().map_or(0, mg_resman::Identity::id);
+        // (Assembled before for this source: made, or being made; one
+        // asked for ahead and dropped, failing, is asked for again.)
+        if let Some(made) = self.by_source.get(&source).and_then(|m| m.get(key)) {
+            if let Some(p) = self.pipelines.get(made) {
+                return ready(p);
+            }
+            if self.pending.contains(made) {
+                if !wait {
+                    return Ready::Pending;
+                }
+                let made = made.clone();
+                return self.wait_for(&made);
+            }
+        }
+        let preamble = Preamble { no_discard: key.no_discard, ..self.preamble.clone() };
+        let vs = assembled(assets, &preamble, &key.vs, Stage::Vertex);
+        let fs = assembled(assets, &preamble, &key.fs, Stage::Fragment);
+        let made = Made::of(key, &vs, &fs);
+        self.by_source.entry(source).or_default().insert(key.clone(), made.clone());
+        if let Some(p) = self.pipelines.get(&made) {
             return ready(p);
         }
-        if !self.pending.contains(key) {
-            let preamble = Preamble { no_discard: key.no_discard, ..self.preamble.clone() };
+        if !self.pending.contains(&made) {
             let job = Job {
                 era: self.era,
-                key: key.clone(),
+                key: made.clone(),
                 quiet: false,
-                vs: assembled(assets, &preamble, &key.vs, Stage::Vertex),
-                fs: assembled(assets, &preamble, &key.fs, Stage::Fragment),
+                vs,
+                fs,
                 format,
                 samples,
                 cache: self.cache.clone(),
@@ -2444,34 +2528,50 @@ impl GameShaders {
                 return Ready::No;
             }
         }
-        if wait {
-            while self.pending.contains(key) {
-                let Some(done) = self.worker.as_ref().and_then(|w| w.done.recv().ok()) else {
-                    self.worker = None;
-                    self.pending.clear();
-                    self.fail(
-                        &format!("{}/{}", key.vs, key.fs),
-                        "the compiling thread stopped".into(),
-                    );
-                    self.pipelines.insert(key.clone(), None);
-                    return Ready::No;
-                };
-                self.finish(done);
-            }
-            return self.pipelines.get(key).map_or(Ready::No, ready);
+        if wait { self.wait_for(&made) } else { Ready::Pending }
+    }
+
+    /// Waits for the worker to make `made`'s pipeline.
+    fn wait_for(&mut self, made: &Made) -> Ready {
+        while self.pending.contains(made) {
+            let Some(done) = self.worker.as_ref().and_then(|w| w.done.recv().ok()) else {
+                self.worker = None;
+                self.pending.clear();
+                let key = &made.key;
+                self.fail(&format!("{}/{}", key.vs, key.fs), "the compiling thread stopped".into());
+                self.pipelines.insert(made.clone(), None);
+                return Ready::No;
+            };
+            self.finish(done);
         }
-        Ready::Pending
+        self.pipelines.get(made).and_then(Clone::clone).map_or(Ready::No, Ready::Yes)
+    }
+
+    /// Lets go of what was kept of `source`'s programs (the source let go
+    /// of): what its keys were assembled to, and the pipelines no other
+    /// source's keys are.
+    pub(crate) fn forget_source(&mut self, source: u64) {
+        if self.by_source.remove(&source).is_none() {
+            return;
+        }
+        let used: std::collections::HashSet<&Made> =
+            self.by_source.values().flat_map(HashMap::values).collect();
+        let gone: Vec<Made> =
+            self.pipelines.keys().filter(|m| !used.contains(m)).cloned().collect();
+        for m in gone {
+            self.pipelines.remove(&m);
+        }
     }
 
     /// Gives the worker `job` (started the first time): whether it took it.
     /// A pipeline that can't be asked for is reported (unless the job is
     /// quiet) and, but for a quiet one, kept as one that can't be made.
     fn send(&mut self, gpu: &Gpu, job: Job) -> bool {
-        let (key, quiet) = (job.key.clone(), job.quiet);
+        let (made, quiet) = (job.key.clone(), job.quiet);
         let failed = |s: &mut Self, why: &str| {
             if !quiet {
-                s.fail(&format!("{}/{}", key.vs, key.fs), why.into());
-                s.pipelines.insert(key.clone(), None);
+                s.fail(&format!("{}/{}", made.key.vs, made.key.fs), why.into());
+                s.pipelines.insert(made.clone(), None);
             }
             false
         };
@@ -2494,7 +2594,7 @@ impl GameShaders {
             self.worker = None;
             return failed(self, "the compiling thread stopped");
         }
-        self.pending.insert(key);
+        self.pending.insert(made);
         true
     }
 
@@ -2512,18 +2612,22 @@ impl GameShaders {
         format: wgpu::TextureFormat,
         samples: u32,
     ) -> bool {
-        if self.pipelines.contains_key(key) || self.pending.contains(key) {
-            return false;
-        }
         let preamble = Preamble { no_discard: key.no_discard, ..self.preamble.clone() };
         let vs = assembled(assets, &preamble, &key.vs, Stage::Vertex);
         let fs = assembled(assets, &preamble, &key.fs, Stage::Fragment);
         if vs.is_err() || fs.is_err() {
             return false;
         }
+        let made = Made::of(key, &vs, &fs);
+        // (Kept as the source's: what it asks for ahead stays while it does.)
+        let source = assets.source().map_or(0, mg_resman::Identity::id);
+        self.by_source.entry(source).or_default().insert(key.clone(), made.clone());
+        if self.pipelines.contains_key(&made) || self.pending.contains(&made) {
+            return false;
+        }
         let job = Job {
             era: self.era,
-            key: key.clone(),
+            key: made,
             quiet: true,
             vs,
             fs,
@@ -2539,11 +2643,13 @@ impl GameShaders {
     /// there are), as their keys, the earliest made first.
     pub(crate) fn made_after(&self, mark: u32) -> Vec<&PipelineKey> {
         let mut made: Vec<(u32, &PipelineKey)> = (self.pipelines.iter())
-            .filter_map(|(k, p)| Some((p.as_ref()?.id, k)))
+            .filter_map(|(m, p)| Some((p.as_ref()?.id, &m.key)))
             .filter(|(id, _)| *id > mark)
             .collect();
         made.sort_unstable_by_key(|(id, _)| *id);
-        made.into_iter().map(|(_, k)| k).collect()
+        // (A key made from two sources' texts: once, the first.)
+        let mut seen = std::collections::HashSet::new();
+        made.into_iter().map(|(_, k)| k).filter(|k| seen.insert(*k)).collect()
     }
 
     /// The newest pipeline's number ([`GamePipeline::id`]: given once,
@@ -2612,7 +2718,7 @@ impl GameShaders {
                 let value_ids = &mut self.value_ids;
                 let next_values_id = &mut self.next_values_id;
                 let values = *value_ids
-                    .entry((key.vs.clone(), key.fs.clone(), key.no_discard, key.skinned))
+                    .entry((key.vs, key.fs, key.key.no_discard, key.key.skinned))
                     .or_insert_with(|| {
                         *next_values_id += 1;
                         *next_values_id
@@ -2635,7 +2741,7 @@ impl GameShaders {
                 }))
             }
             Err(why) => {
-                self.fail(&format!("{}/{}", key.vs, key.fs), why);
+                self.fail(&format!("{}/{}", key.key.vs, key.key.fs), why);
                 None
             }
         };
@@ -2797,9 +2903,16 @@ impl GameShaders {
             self.storage_gen += 1;
             self.storage_group = None;
         }
-        for r in self.regions.iter().flatten().filter(|r| !r.bytes.is_empty()) {
-            let at = u64::from(r.base) * u64::from(r.stride.max(16));
-            gpu.queue.write_buffer(&self.data, at, &r.bytes);
+        // (The regions written in one staging buffer, not one each: a
+        // dense area has dozens, and each write makes its own. The gaps
+        // between them no draw reads.)
+        if let Some(mut view) = wgpu::BufferSize::new(end)
+            .and_then(|size| gpu.queue.write_buffer_with(&self.data, 0, size))
+        {
+            for r in self.regions.iter().flatten().filter(|r| !r.bytes.is_empty()) {
+                let at = (u64::from(r.base) * u64::from(r.stride.max(16))) as usize;
+                view.slice(at..at + r.bytes.len()).copy_from_slice(&r.bytes);
+            }
         }
         for d in solid.iter_mut().chain(blended.iter_mut()) {
             d.instance = self.order.len() as u32;
@@ -2842,9 +2955,13 @@ impl GameShaders {
         if !self.bones.bytes.is_empty() {
             gpu.queue.write_buffer(&self.bones.buffer, 0, &self.bones.bytes);
         }
-        for &(at, size) in &self.written {
-            let bytes = &self.frames.bytes[at as usize..(at + size) as usize];
-            gpu.queue.write_buffer(&self.frames.buffer, u64::from(at), bytes);
+        // (The frame blocks written this frame in one write, from the
+        // first to the last: those between are as the buffer holds them.)
+        let first = self.written.iter().map(|&(at, _)| at).min();
+        let last = self.written.iter().map(|&(at, size)| at + size).max();
+        if let (Some(first), Some(last)) = (first, last) {
+            let bytes = &self.frames.bytes[first as usize..last as usize];
+            gpu.queue.write_buffer(&self.frames.buffer, u64::from(first), bytes);
         }
     }
 
@@ -3439,6 +3556,40 @@ pub(crate) fn program_pair(
 mod tests {
     use std::collections::BTreeMap;
 
+    /// The game's script uniforms by `inc_scriptable`'s names, 1 to 16 the
+    /// places 0 to 15, written once a frame; other names alike are an
+    /// MTR's parameters, or zero as the frame's.
+    #[test]
+    fn the_script_uniforms_are_keyed_by_inc_scriptable_s_names() {
+        use super::Key;
+        let k = |n: &str| super::key(n);
+        assert_eq!(k("scriptableFloat1"), Key::ScriptableFloat(0));
+        assert_eq!(k("scriptableFloat16"), Key::ScriptableFloat(15));
+        assert_eq!(k("scriptableInt1"), Key::ScriptableInt(0));
+        assert_eq!(k("scriptableInt9"), Key::ScriptableInt(8));
+        assert_eq!(k("scriptableVec1"), Key::ScriptableVec(0));
+        assert_eq!(k("scriptableVec16"), Key::ScriptableVec(15));
+        for not in ["scriptableFloat0", "scriptableFloat17", "scriptableInt01", "scriptableVec+2"]
+            .into_iter()
+            .chain(["scriptableVec", "scriptableBool1", "scriptablefloat1"])
+        {
+            assert_eq!(k(not), Key::Param(not.to_string()), "{not}");
+            assert!(super::unfilled(not), "{not}: zero, the frame's");
+        }
+        for name in ["scriptableFloat3", "scriptableInt3", "scriptableVec3"] {
+            let m = mg_shader::Member {
+                name: name.into(),
+                offset: 0,
+                ty: mg_shader::ValueType::Float,
+                count: None,
+                stride: 4,
+                size: 4,
+                members: Vec::new(),
+            };
+            assert_eq!(super::part(&m), mg_shader::Part::Frame, "{name}");
+        }
+    }
+
     /// The quick hasher spreads keys that differ in their high bits alone
     /// over a table's buckets (which go by the low bits): the meshes'
     /// balls of an area, their floats' bits on a grid of tiles, landed in
@@ -3556,18 +3707,19 @@ mod tests {
         assert_eq!(GamePass::Opaque.write_mask(), wgpu::ColorWrites::COLOR);
     }
 
-    /// The meshes drawn over the solid scene without laying their depth
-    /// (additive, a see-through mesh's soft part) are drawn nearer the eye
-    /// by the same bias as Moonglow's own shader draws them, so that one
-    /// lying on a mesh drawn by the other shader doesn't fight with it; a
-    /// pass that lays its depth has none.
+    /// The meshes drawn over the solid scene (additive, a see-through
+    /// mesh's soft part) are drawn nearer the eye by the same bias as
+    /// Moonglow's own shader draws them, so that one lying on a mesh drawn
+    /// by the other shader doesn't fight with it; the additive ones lay no
+    /// depth, the soft part lays its own (as the client's soft texels do);
+    /// the other passes that lay their depth have no bias.
     #[test]
     fn overlays_are_biased_towards_the_eye_as_moonglow_s_own() {
         use crate::particles::ParticleBlend as B;
         let bias = crate::renderer::OVERLAY_DEPTH_BIAS;
         assert!(bias.constant < 0 && bias.slope_scale < 0.0, "towards the eye: {bias:?}");
         for pass in [GamePass::Additive, GamePass::Fringe] {
-            assert!(!pass.depth_write(), "{pass:?}");
+            assert_eq!(pass.depth_write(), pass == GamePass::Fringe, "{pass:?}");
             assert_eq!(pass.depth_bias(), bias, "{pass:?}");
         }
         for pass in [GamePass::Opaque, GamePass::Solid, GamePass::Particles(B::PunchThrough)] {
@@ -4107,12 +4259,13 @@ void main ()
             twosided: false,
             pass: GamePass::Opaque,
         };
+        let (vs, fs) = (Err("none".into()), Err("none".into()));
         let job = Job {
             era: 0,
-            key,
+            key: Made::of(&key, &vs, &fs),
             quiet: true,
-            vs: Err("none".into()),
-            fs: Err("none".into()),
+            vs,
+            fs,
             format: wgpu::TextureFormat::Rgba8Unorm,
             samples: 1,
             cache: None,

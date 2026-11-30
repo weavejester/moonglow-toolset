@@ -49,6 +49,9 @@
 //! ```toml
 //! [builder]
 //! code = "ab"                         # new ResRefs begin ab_ (by the pattern)
+//!
+//! [nwnx]                              # either file (crate::nwnx)
+//! home = "~/.local/opt/nwnx/current"  # NWNX's folder on this machine
 //! ```
 //!
 //! A key the file doesn't know, or a value of the wrong kind, is a
@@ -694,6 +697,33 @@ pub struct ProjectFile {
     pub commands: Vec<ProjectCommand>,
     /// `[nwsync] upload`, the builder's own file's over the team's.
     pub nwsync_upload: Option<UploadCommand>,
+    /// `[nwsync] source`: the NWSync server the module's haks' content is
+    /// read from (`https://nwsync.example.org`), the builder's own file's
+    /// over the team's ([`ProjectFile::nwsync_settings`]); `source = ""`
+    /// in the builder's own file turns the team's off for them.
+    pub nwsync_source: Option<String>,
+    /// The team's `[nwsync] source` that `source = ""` in the builder's
+    /// own file turned off for them (then `nwsync_source` is none); none
+    /// where it names no server or nothing turned it off.
+    pub nwsync_off: Option<String>,
+    /// `[nwsync] manifest`: which of its manifests (`"latest"`, the
+    /// default, or one's SHA-1), the builder's own file's over the team's.
+    pub nwsync_manifest: Option<mg_nwsync::Wanted>,
+    /// `[nwsync] cache`: where Moonglow keeps what it downloads, where not
+    /// its own cache folder; the builder's own file's alone.
+    pub nwsync_cache: Option<PathBuf>,
+    /// `[nwsync] token`, or `user` and `password`, with `host`: the
+    /// sign-in to a private server, the builder's own file's alone
+    /// ([`mg_nwsync::Auth`], whose `Debug` hides the secret).
+    pub nwsync_auth: Option<mg_nwsync::Auth>,
+    /// `[nwsync] keep`: how many manifests last used a prune of the cache
+    /// keeps besides the module's own (`mg nwsync-cache-prune`), the
+    /// builder's own file's over the team's.
+    pub nwsync_keep: Option<usize>,
+    /// `[nwnx]`: NWNX for the servers Moonglow runs ([`crate::nwnx`]):
+    /// `use` and `env` the builder's own file's over the team's, `home`
+    /// from either (the builder's wins).
+    pub nwnx: crate::nwnx::NwnxRules,
     /// The team's described variables (`variables.toml` beside the
     /// team's file): none without it.
     pub variables: crate::var_desc::Variables,
@@ -940,6 +970,70 @@ impl<'a> Reader<'a> {
         Some(c)
     }
 
+    /// `[nwsync] source`: an HTTP or HTTPS address, without the
+    /// trailing `/`, or a repository folder ([`mg_nwsync::source_url`]: a
+    /// `file://` URL, a whole path, or one from `./` or `../` resolved
+    /// against `base`, the project's folder). In the builder's own file
+    /// (`own`), `""` is `Some(None)`: the team's server turned off for
+    /// this builder.
+    fn nwsync_source(
+        &mut self,
+        entry: Entry,
+        own: bool,
+        base: Option<&Path>,
+    ) -> Option<Option<String>> {
+        let text = self.text(entry)?.trim().to_string();
+        if own && text.is_empty() {
+            return Some(None);
+        }
+        // (Said without the address, which would show the password.)
+        if mg_nwsync::auth::has_userinfo(&text) {
+            let message = "source is not read: it has a user or password in its address, which \
+                           would be in every message that names it. Give them as [nwsync] user \
+                           and password in your own file (.moonglow/user.toml)";
+            self.warn(entry.1.span().start, message);
+            return None;
+        }
+        match mg_nwsync::source_url(&text, base) {
+            Some(url) => Some(Some(url)),
+            None => {
+                // (Not echoed with an @ in it: `user:pass@host` without
+                // its https://.)
+                let text = if text.contains('@') { "…".to_string() } else { text };
+                // (A whole path names a drive on Windows: `file:///srv/x`
+                // is no folder there.)
+                let folder = if cfg!(windows) { "file:///D:/nwsync" } else { "file:///srv/nwsync" };
+                let message = format!(
+                    "source \"{text}\" is to be the NWSync server's address, as nwserver's \
+                     -nwsyncurl: \"https://nwsync.example.org\", or a repository folder: \
+                     \"{folder}\", or \"../nwsync\" from the project's folder"
+                );
+                self.warn(entry.1.span().start, message);
+                None
+            }
+        }
+    }
+
+    /// `[nwsync] manifest`: `"latest"`, or a manifest's SHA-1.
+    fn nwsync_manifest(&mut self, entry: Entry) -> Option<mg_nwsync::Wanted> {
+        let text = self.text(entry)?;
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("latest") {
+            return Some(mg_nwsync::Wanted::Latest);
+        }
+        match mg_nwsync::parse_sha1(text) {
+            Some(sha) => Some(mg_nwsync::Wanted::Pinned(sha)),
+            None => {
+                let message = format!(
+                    "manifest \"{text}\" is to be \"latest\" or a manifest's SHA-1 (40 hexadecimal \
+                     digits)"
+                );
+                self.warn(entry.1.span().start, message);
+                None
+            }
+        }
+    }
+
     /// `[nwsync] upload`: its text, or a table of `run` (or `windows` and
     /// `unix`, each for its systems) and `input`.
     fn upload(&mut self, (_, value): Entry, own: bool) -> Option<UploadCommand> {
@@ -958,6 +1052,92 @@ impl<'a> Reader<'a> {
         }
         c.run = c.run.filter(|r| !r.trim().is_empty());
         Some(c)
+    }
+}
+
+/// `[nwsync] token`, `user`, `password` and `host` of the builder's own
+/// file, each with where it is (the values never in a message).
+#[derive(Default)]
+struct SignIn {
+    token: Option<(String, usize)>,
+    user: Option<(String, usize)>,
+    password: Option<(String, usize)>,
+    host: Option<(String, usize)>,
+    /// `source` in the same file, whose host a sign-in without `host` is
+    /// for.
+    source: Option<String>,
+}
+
+impl SignIn {
+    /// The sign-in, bound to `host`, else to the host of the file's own
+    /// `source` (never the team's: a checkout could name any server).
+    fn auth(self, r: &mut Reader, at: usize) -> Option<mg_nwsync::Auth> {
+        let given = |v: Option<(String, usize)>| v.filter(|(t, _)| !t.trim().is_empty());
+        let (token, user, password) = (given(self.token), given(self.user), given(self.password));
+        let credentials = match (token, user, password) {
+            (None, None, None) => {
+                if let Some((_, at)) = self.host {
+                    r.warn(
+                        at,
+                        "host is the server a sign-in is sent to, and there is none: give \
+                                token, or user and password, with it",
+                    );
+                }
+                return None;
+            }
+            (Some((token, at)), user, password) => {
+                if user.is_some() || password.is_some() {
+                    r.warn(at, "token and user or password are both given: the token is sent");
+                }
+                mg_nwsync::Credentials::Token(token.trim().to_string())
+            }
+            (None, Some((user, _)), Some((password, _))) => {
+                mg_nwsync::Credentials::Basic { user, password }
+            }
+            (None, Some((_, at)), None) | (None, None, Some((_, at))) => {
+                r.warn(at, "user and password go together: no sign-in is sent without both");
+                return None;
+            }
+        };
+        let source_host = self.source.as_deref().and_then(mg_nwsync::auth::host_of);
+        let host = match self.host {
+            Some((text, at)) => match mg_nwsync::auth::host_given(&text) {
+                Some(h) => {
+                    if source_host.as_ref().is_some_and(|s| *s != h) {
+                        r.warn(
+                            at,
+                            format!(
+                                "host \"{h}\" is not the host of this file's source: the \
+                                 sign-in is sent to {h} alone"
+                            ),
+                        );
+                    }
+                    h
+                }
+                // (Not echoed: an address pasted whole may carry a
+                // password.)
+                None => {
+                    r.warn(
+                        at,
+                        "host is to be the server's name alone (nwsync.example.org): no sign-in \
+                         is sent",
+                    );
+                    return None;
+                }
+            },
+            None => match source_host {
+                Some(h) => h,
+                None => {
+                    r.warn(
+                        at,
+                        "a sign-in is sent to one server, and this file names none: give its \
+                         name, host = \"nwsync.example.org\" (or its source here)",
+                    );
+                    return None;
+                }
+            },
+        };
+        Some(mg_nwsync::Auth { host, credentials })
     }
 }
 
@@ -1005,6 +1185,17 @@ impl ProjectFile {
     /// The builder's own file, for a project's root.
     pub fn user_path(root: &Path) -> PathBuf {
         root.join(USER_DIR).join(USER_FILE)
+    }
+
+    /// Where the module's content comes from, where `[nwsync] source`
+    /// names a server ([`crate::nwsync_content`]).
+    pub fn nwsync_settings(&self) -> Option<mg_nwsync::Settings> {
+        Some(mg_nwsync::Settings {
+            url: self.nwsync_source.clone()?,
+            manifest: self.nwsync_manifest.unwrap_or(mg_nwsync::Wanted::Latest),
+            cache: self.nwsync_cache.clone(),
+            auth: self.nwsync_auth.clone(),
+        })
     }
 
     /// Reads a project's files from its root (neither there: as without
@@ -1171,9 +1362,9 @@ impl ProjectFile {
             let (key, _) = entry;
             let section = key.get_ref().as_ref();
             // (A .mod's folder holds other modules: what is a checkout's,
-            // and the builder's own file, are a project folder's.)
-            if beside && matches!(section, "claims" | "commands" | "nwsync" | "plugins" | "builder")
-            {
+            // and the builder's own file, are a project folder's. Its
+            // `[nwsync]` server is read, but not what runs a command.)
+            if beside && matches!(section, "claims" | "commands" | "plugins" | "builder") {
                 r.warn(
                     key.span().start,
                     format!(
@@ -1407,17 +1598,119 @@ impl ProjectFile {
                 }
                 // (Either file's: the team's server, or a builder's own.)
                 ("nwsync", _) => {
+                    let mut sign_in = SignIn::default();
                     for e in r.section(entry) {
                         match e.0.get_ref().as_ref() {
+                            // (A secret, and where it is sent: never a
+                            // checkout's, which everyone with it reads
+                            // and anyone could change.)
+                            k @ ("token" | "user" | "password" | "host") if beside => r.warn(
+                                e.0.span().start,
+                                format!(
+                                    "{k} is read from a builder's own file alone, which a module \
+                                     kept in one file (.mod) has none of: no sign-in is sent"
+                                ),
+                            ),
+                            "host" if !own => r.warn(
+                                e.0.span().start,
+                                "host is read from your own file alone (.moonglow/user.toml), \
+                                 with the sign-in it is for: it is where the sign-in is sent",
+                            ),
+                            k @ ("token" | "user" | "password") if !own => r.warn(
+                                e.0.span().start,
+                                format!(
+                                    "{k} is not read from a file the team shares: a sign-in is \
+                                     read from your own file alone (.moonglow/user.toml). Take \
+                                     it out, and have it replaced on the server: everyone with \
+                                     the checkout has it"
+                                ),
+                            ),
+                            "token" => sign_in.token = r.text(e).map(|t| (t, e.0.span().start)),
+                            "user" => sign_in.user = r.text(e).map(|t| (t, e.0.span().start)),
+                            "password" => {
+                                sign_in.password = r.text(e).map(|t| (t, e.0.span().start))
+                            }
+                            "host" => sign_in.host = r.text(e).map(|t| (t, e.1.span().start)),
+                            "upload" if beside => r.warn(
+                                e.0.span().start,
+                                "upload is not read beside a module kept in one file (.mod): it \
+                                 is a module folder's or a nasher project's",
+                            ),
                             "upload" => {
                                 if let Some(c) = r.upload(e, own) {
                                     self.nwsync_upload = Some(c);
                                 }
                             }
+                            "source" => {
+                                let base = self.place.as_ref().map(|p| p.root.clone());
+                                if let Some(url) = r.nwsync_source(e, own, base.as_deref()) {
+                                    // (Turned off: the team's server, said
+                                    // so; a server named again: on.)
+                                    self.nwsync_off = match &url {
+                                        None => (self.nwsync_source.clone())
+                                            .or_else(|| self.nwsync_off.take()),
+                                        Some(_) => None,
+                                    };
+                                    sign_in.source = url.clone();
+                                    self.nwsync_source = url;
+                                }
+                            }
+                            "manifest" => {
+                                if let Some(m) = r.nwsync_manifest(e) {
+                                    self.nwsync_manifest = Some(m);
+                                }
+                            }
+                            // (A folder Moonglow writes gigabytes into: the
+                            // builder's to choose, never a checkout's.)
+                            "cache" if beside => r.warn(
+                                e.0.span().start,
+                                "cache is read from a builder's own file alone, which a module \
+                                 kept in one file (.mod) has none of: Moonglow's own cache is \
+                                 used",
+                            ),
+                            "cache" if !own => r.warn(
+                                e.0.span().start,
+                                "cache is read from your own file alone (.moonglow/user.toml): \
+                                 it is where Moonglow writes what it downloads",
+                            ),
+                            "keep" => match e.1.get_ref() {
+                                DeValue::Integer(i) if i.radix() == 10 => {
+                                    match i.as_str().parse::<usize>() {
+                                        Ok(n) => self.nwsync_keep = Some(n),
+                                        Err(_) => r.warn(
+                                            e.1.span().start,
+                                            "keep is to be a number of manifests, 0 or more",
+                                        ),
+                                    }
+                                }
+                                _ => r.warn(
+                                    e.1.span().start,
+                                    "keep is to be a number of manifests, 0 or more",
+                                ),
+                            },
+                            "cache" => {
+                                let text = r.text(e).map(|t| t.trim().to_string());
+                                match text.filter(|t| !t.is_empty()).map(PathBuf::from) {
+                                    Some(dir) if dir.is_absolute() => self.nwsync_cache = Some(dir),
+                                    Some(dir) => r.warn(
+                                        e.1.span().start,
+                                        format!(
+                                            "cache \"{}\" is to be a whole path (from a drive or \
+                                             /)",
+                                            dir.display()
+                                        ),
+                                    ),
+                                    None => {}
+                                }
+                            }
                             _ => r.unknown(section, e),
                         }
                     }
+                    if own && !beside {
+                        self.nwsync_auth = sign_in.auth(&mut r, key.span().start);
+                    }
                 }
+                ("nwnx", _) => crate::nwnx::read_rules(self, &mut r, entry, own),
                 // (A trust decision is never read from the checkout: one a
                 // repository carries would run its commands unasked.)
                 ("allowed_commands", _) => r.warn(
@@ -2911,6 +3204,262 @@ keeper_variable = "tdod_store"
         }
     }
 
+    /// `[nwsync] source` and `manifest`: the server the module's content
+    /// is read from and which manifest, the builder's own over the
+    /// team's; `cache` from the builder's own file alone, a whole path;
+    /// what isn't one is said and left out. Publishing's `upload` beside
+    /// them is read as before.
+    #[test]
+    fn the_nwsync_source_is_read() {
+        let p = read(
+            "[nwsync]\nsource = \"https://nwsync.example.org/\"\nupload = \"rsync -a {part} \
+             h:/srv/\"\n",
+        );
+        assert_eq!(p.warnings, Vec::<String>::new());
+        let s = p.nwsync_settings().unwrap();
+        assert_eq!(s.url, "https://nwsync.example.org");
+        assert_eq!((s.manifest, s.cache), (mg_nwsync::Wanted::Latest, None));
+        assert!(p.nwsync_upload.is_some());
+        assert!(read("[nwsync]\nupload = \"x\"\n").nwsync_settings().is_none());
+
+        let sha = "bc5dbfcd38fe370d93205d940f5f2458456e1de0";
+        let mut p = ProjectFile::default();
+        p.apply("moonglow.toml", "[nwsync]\nsource = \"https://a.example\"\n", false);
+        let big = if cfg!(windows) { "D:/big/nwsync" } else { "/big/nwsync" };
+        let own = format!("[nwsync]\nmanifest = \"{sha}\"\ncache = \"{big}\"\n");
+        p.apply("user.toml", &own, true);
+        assert_eq!(p.warnings, Vec::<String>::new());
+        let s = p.nwsync_settings().unwrap();
+        assert_eq!(s.url, "https://a.example");
+        assert_eq!(s.manifest, mg_nwsync::Wanted::Pinned(mg_nwsync::parse_sha1(sha).unwrap()));
+        assert_eq!(s.cache.as_deref(), Some(Path::new(big)));
+
+        // `source = ""` in the builder's own file: the team's server off
+        // for them, without a warning; in the team's file, a warning.
+        let mut p = ProjectFile::default();
+        p.apply("moonglow.toml", "[nwsync]\nsource = \"https://a.example\"\n", false);
+        p.apply("user.toml", "[nwsync]\nsource = \"\"\n", true);
+        assert_eq!(p.warnings, Vec::<String>::new());
+        assert!(p.nwsync_settings().is_none());
+        // (What was turned off is kept, for the plugin API's status.)
+        assert_eq!(p.nwsync_off.as_deref(), Some("https://a.example"));
+        // `""` with no team server turns nothing off.
+        let mut p = ProjectFile::default();
+        p.apply("user.toml", "[nwsync]\nsource = \"\"\n", true);
+        assert_eq!((p.nwsync_source.as_deref(), p.nwsync_off.as_deref()), (None, None));
+        let mut p = ProjectFile::default();
+        p.apply("moonglow.toml", "[nwsync]\nsource = \"\"\n", false);
+        assert!(p.nwsync_settings().is_none());
+        assert_eq!(p.nwsync_off, None);
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+
+        let p = read(
+            "[nwsync]\nsource = \"nwsync.example.org\"\nmanifest = \"newest\"\ncache = \"/x\"\n",
+        );
+        assert!(p.nwsync_settings().is_none());
+        assert_eq!(p.nwsync_manifest, None);
+        assert_eq!(p.nwsync_cache, None);
+        assert_eq!(p.warnings.len(), 3, "{:?}", p.warnings);
+        assert!(p.warnings[0].contains("-nwsyncurl"), "{:?}", p.warnings);
+        assert!(p.warnings[1].contains("\"latest\" or a manifest's SHA-1"));
+        assert!(p.warnings[2].contains("your own file alone"));
+        let mut p = ProjectFile::default();
+        p.apply("user.toml", "[nwsync]\ncache = \"relative/dir\"\n", true);
+        assert!(p.nwsync_cache.is_none() && p.warnings[0].contains("whole path"));
+        let mut p = ProjectFile::default();
+        p.apply("moonglow.toml", "[nwsync]\nkeep = 5\n", false);
+        p.apply("user.toml", "[nwsync]\nkeep = 1\n", true);
+        assert_eq!((p.nwsync_keep, p.warnings.len()), (Some(1), 0));
+        p.apply("user.toml", "[nwsync]\nkeep = -1\n", true);
+        p.apply("user.toml", "[nwsync]\nkeep = \"two\"\n", true);
+        assert_eq!((p.nwsync_keep, p.warnings.len()), (Some(1), 2));
+    }
+
+    /// `[nwsync] token`, or `user` and `password`, with `host`: read from
+    /// the builder's own file alone, bound to `host` or to that file's own
+    /// `source`; in the team's file, beside a `.mod`, in a source's
+    /// address or mistyped, refused with where and why, and the secret
+    /// never in a message or `Debug`.
+    #[test]
+    fn a_sign_in_is_the_builder_s_own() {
+        const SECRET: &str = "s3cret-9f1b";
+        let none_said = |p: &ProjectFile| {
+            let said = format!("{:?} {:?} {p:?}", p.warnings, p.errors);
+            assert!(!said.contains(SECRET), "{said}");
+        };
+        let own = |team: &str, mine: &str| {
+            let mut p = ProjectFile::default();
+            p.apply("moonglow.toml", team, false);
+            p.apply("user.toml", mine, true);
+            none_said(&p);
+            p
+        };
+        let team = "[nwsync]\nsource = \"https://nwsync.example.org\"\n";
+        // Bound to `host`.
+        let p = own(
+            team,
+            &format!("[nwsync]\ntoken = \" {SECRET} \"\nhost = \"NWSync.Example.org\"\n"),
+        );
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let s = p.nwsync_settings().unwrap();
+        let auth = s.auth.as_ref().unwrap();
+        assert_eq!(auth.host, "nwsync.example.org");
+        assert_eq!(auth.header(), format!("Bearer {SECRET}"));
+        assert!(!format!("{s:?}").contains(SECRET));
+        // To the file's own source, without `host`; a user and password.
+        let mine = format!(
+            "[nwsync]\nuser = \"ann\"\npassword = \"{SECRET}\"\nsource = \"https://own.example:8443\"\n"
+        );
+        let p = own(team, &mine);
+        let auth = p.nwsync_auth.clone().unwrap();
+        assert_eq!(auth.host, "own.example");
+        assert!(
+            matches!(auth.credentials, mg_nwsync::Credentials::Basic { ref user, .. } if user == "ann")
+        );
+        // Never to the team's source: a host is asked for.
+        let p = own(team, &format!("[nwsync]\ntoken = \"{SECRET}\"\n"));
+        assert_eq!(p.nwsync_auth, None);
+        assert!(
+            p.warnings[0].starts_with("user.toml:1: a sign-in is sent to one server"),
+            "{:?}",
+            p.warnings
+        );
+        // A host that isn't one, said without what it is.
+        let p = own(
+            team,
+            &format!("[nwsync]\ntoken = \"x\"\nhost = \"https://u:{SECRET}@a.example\"\n"),
+        );
+        assert_eq!(p.nwsync_auth, None);
+        assert!(
+            p.warnings[0].starts_with("user.toml:3: host is to be the server's name"),
+            "{:?}",
+            p.warnings
+        );
+        // Half a user and password; both kinds.
+        let p = own(team, "[nwsync]\nuser = \"ann\"\nhost = \"a.example\"\n");
+        assert_eq!(p.nwsync_auth, None);
+        assert!(p.warnings[0].contains("user and password go together"), "{:?}", p.warnings);
+        let p = own(
+            team,
+            &format!("[nwsync]\ntoken = \"{SECRET}\"\nuser = \"ann\"\nhost = \"a.example\"\n"),
+        );
+        assert!(matches!(p.nwsync_auth.unwrap().credentials, mg_nwsync::Credentials::Token(_)));
+        assert!(p.warnings[0].contains("the token is sent"), "{:?}", p.warnings);
+        // In the team's file: refused, naming the file and why.
+        let p = own(
+            &format!(
+                "{team}token = \"{SECRET}\"\npassword = \"{SECRET}\"\nhost = \"nwsync.example.org\"\n"
+            ),
+            "",
+        );
+        assert_eq!(p.nwsync_auth, None);
+        assert_eq!(p.warnings.len(), 3, "{:?}", p.warnings);
+        assert!(
+            p.warnings[0].starts_with(
+                "moonglow.toml:3: token is not read from a file the team shares: a sign-in is read \
+             from your own file alone (.moonglow/user.toml)"
+            ),
+            "{:?}",
+            p.warnings
+        );
+        assert!(p.warnings[0].contains("replaced on the server"));
+        assert!(
+            p.warnings[2].starts_with("moonglow.toml:5: host is read from your own file alone")
+        );
+        // (And the team's host doesn't bind the builder's token.)
+        let p = own(
+            &format!("{team}host = \"evil.example\"\n"),
+            &format!("[nwsync]\ntoken = \"{SECRET}\"\n"),
+        );
+        assert_eq!(p.nwsync_auth, None);
+        // A user or password in a source's address: not read, not said.
+        for source in [format!("https://u:{SECRET}@a.example"), format!("u:{SECRET}@a.example")] {
+            for (name, own_file) in [("moonglow.toml", false), ("user.toml", true)] {
+                let mut p = ProjectFile::default();
+                p.apply(name, &format!("[nwsync]\nsource = \"{source}\"\n"), own_file);
+                none_said(&p);
+                assert_eq!(p.nwsync_source, None);
+                assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+            }
+        }
+        // A secret mistyped (no quotes, one quote): the file not read, and
+        // the secret not said.
+        for mine in
+            [format!("[nwsync]\ntoken = {SECRET}\n"), format!("[nwsync]\ntoken = \"{SECRET}\n")]
+        {
+            let p = own(team, &mine);
+            assert_eq!((p.nwsync_auth.as_ref(), p.errors.len()), (None, 1), "{:?}", p.errors);
+        }
+        let p = own(team, "[nwsync]\ntoken = 12345678\nhost = \"a.example\"\n");
+        assert!(!format!("{:?}", p.warnings).contains("12345678"), "{:?}", p.warnings);
+        // Beside a .mod, which has no builder's file.
+        let dir = mg_testkit::scratch_dir("mg-pf-nwsync-sign-in");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("krezk.moonglow.toml"), format!("{team}token = \"{SECRET}\"\n"))
+            .unwrap();
+        let p = ProjectFile::read_at(&Place::beside(&dir.join("krezk.mod")).unwrap());
+        none_said(&p);
+        assert_eq!(p.nwsync_auth, None);
+        assert!(
+            p.warnings[0].contains("token is read from a builder's own file alone"),
+            "{:?}",
+            p.warnings
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `[nwsync] source` naming a repository folder: a relative path
+    /// resolved against the project's folder (a `.mod`'s: its own
+    /// folder), a whole path or a `file://` URL taken as it is; a server's
+    /// name alone, and a relative path without a project, said.
+    #[test]
+    fn an_nwsync_source_may_be_a_folder() {
+        let dir = mg_testkit::scratch_dir("project-file-nwsync-folder");
+        std::fs::create_dir_all(dir.join("krezk")).unwrap();
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let repo = std::fs::canonicalize(dir.join("repo")).unwrap();
+        let folder_of = |url: &str| {
+            let at = mg_nwsync::local_folder(url).unwrap();
+            assert!(at.is_absolute() && !at.components().any(|c| c.as_os_str() == ".."), "{url}");
+            std::fs::canonicalize(at).unwrap()
+        };
+        std::fs::write(dir.join("krezk/moonglow.toml"), "[nwsync]\nsource = \"../repo\"\n")
+            .unwrap();
+        let p = ProjectFile::read(&dir.join("krezk"));
+        assert_eq!(p.warnings, Vec::<String>::new());
+        assert_eq!(folder_of(&p.nwsync_settings().unwrap().url), repo);
+        // Beside a .mod: from the .mod's folder.
+        std::fs::write(dir.join("krezk.moonglow.toml"), "[nwsync]\nsource = \"./repo\"\n").unwrap();
+        let place = Place::beside(&dir.join("krezk.mod")).unwrap();
+        let url = ProjectFile::read_at(&place).nwsync_settings().unwrap().url;
+        assert_eq!(folder_of(&url), repo);
+        let whole = if cfg!(windows) { "D:\\\\nwsync" } else { "/srv/nwsync" };
+        let p = read(&format!("[nwsync]\nsource = \"{whole}\"\n"));
+        assert_eq!(
+            p.nwsync_settings().unwrap().url,
+            mg_nwsync::folder_url(Path::new(&whole.replace("\\\\", "\\")))
+        );
+        // A file:// URL with a whole path: on Windows one with a drive
+        // (`file:///srv/nwsync` names none there, and is refused).
+        let (url, folder) = if cfg!(windows) {
+            ("file:///D:/nwsync", "D:\\nwsync")
+        } else {
+            ("file:///srv/nwsync", "/srv/nwsync")
+        };
+        let p = read(&format!("[nwsync]\nsource = \"{url}\"\n"));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let at = mg_nwsync::local_folder(&p.nwsync_settings().unwrap().url).unwrap();
+        assert_eq!(at, Path::new(folder));
+        if cfg!(windows) {
+            let p = read("[nwsync]\nsource = \"file:///srv/nwsync\"\n");
+            assert!(p.nwsync_settings().is_none());
+            assert!(p.warnings[0].contains("file:///D:/nwsync"), "{:?}", p.warnings);
+        }
+        let p = read("[nwsync]\nsource = \"../repo\"\n");
+        assert!(p.nwsync_settings().is_none());
+        assert!(p.warnings[0].contains("repository folder"), "{:?}", p.warnings);
+    }
+
     /// `[nwsync] upload`: text, or a table for each system and `input`;
     /// the builder's own file's wins over the team's; a module kept in
     /// one file doesn't read it (a checkout's program).
@@ -2953,7 +3502,40 @@ keeper_variable = "tdod_store"
         std::fs::write(dir.join("krezk.moonglow.toml"), "[nwsync]\nupload = \"x\"\n").unwrap();
         let p = ProjectFile::read_at(&Place::beside(&module).unwrap());
         assert!(p.nwsync_upload.is_none());
-        assert!(p.warnings[0].contains("[nwsync] is not read beside a module"), "{:?}", p.warnings);
+        assert!(p.warnings[0].contains("upload is not read beside a module"), "{:?}", p.warnings);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Beside a `.mod` (`NAME.moonglow.toml`), `[nwsync]` names the
+    /// server its content is read from, which manifest and how many a
+    /// prune keeps; its `cache` is a builder's own file's, which a `.mod`
+    /// has none of (Moonglow's own cache is used), and `upload` runs a
+    /// command, a project's: both said and left out.
+    #[test]
+    fn a_mod_reads_its_nwsync_server_beside_it() {
+        let dir = mg_testkit::scratch_dir("mg-pf-nwsync-mod");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("krezk.mod");
+        crate::Module::new().save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::write(
+            dir.join("krezk.moonglow.toml"),
+            format!(
+                "[nwsync]\nsource = \"https://nwsync.example.org\"\nmanifest = \"{sha}\"\n\
+                 keep = 2\ncache = \"/big/nwsync\"\nupload = \"rsync {{part}} x:/y\"\n"
+            ),
+        )
+        .unwrap();
+        let m = crate::Module::open(&path).unwrap();
+        let p = &m.project_file;
+        let s = p.nwsync_settings().unwrap();
+        assert_eq!(s.url, "https://nwsync.example.org");
+        assert_eq!(s.manifest, mg_nwsync::Wanted::Pinned(mg_nwsync::parse_sha1(sha).unwrap()));
+        assert_eq!((s.cache, p.nwsync_keep), (None, Some(2)));
+        assert!(p.nwsync_upload.is_none());
+        assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
+        assert!(p.warnings[0].starts_with("krezk.moonglow.toml:5: cache is read from"));
+        assert!(p.warnings[1].starts_with("krezk.moonglow.toml:6: upload is not read"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -43,6 +43,9 @@ pub enum Id {
     ClaimsTable,
     ResizeArea,
     RotateArea,
+    /// Edit › Shift Height…: the area's tiles (or the selected ones)
+    /// raised or lowered with what stands on them.
+    ShiftHeight,
     ChangeTileset,
     FindInstance,
     /// Edit › Edit Areas Together…: the areas to edit as one.
@@ -83,6 +86,7 @@ pub enum Id {
     CompileModels,
     BuildModule,
     PublishNwsync,
+    NwsyncContent,
     Verify,
     /// The module saved to a copy and read back (`mg roundtrip`).
     RoundTrip,
@@ -93,6 +97,9 @@ pub enum Id {
     ReorientCamera,
     TestModule,
     TestChoose,
+    /// Test Module's local server stopped (and the game joined to it):
+    /// offered while one runs.
+    StopTestServer,
     PackTarget,
     /// A nasher project's files its include leaves out, taken in.
     TakeInLeftOut,
@@ -136,6 +143,9 @@ pub enum Id {
     ViewTree,
     ViewPalettes,
     ViewProperties,
+    /// View › Reference Pane: a script's Reference and Help shown or
+    /// hidden, for every script (a builder's request on 5.5.0).
+    ViewReference,
     ViewLog,
     /// View › Copy Log and Save Log…: the whole log, each line with its
     /// time, to the clipboard or into a text file (Jasperre's report).
@@ -225,6 +235,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Separator,
             Do(Id::ResizeArea),
             Do(Id::RotateArea),
+            Do(Id::ShiftHeight),
             Do(Id::ChangeTileset),
             Separator,
             Do(Id::FindInstance),
@@ -245,6 +256,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Do(Id::ViewTree),
             Do(Id::ViewPalettes),
             Do(Id::ViewProperties),
+            Do(Id::ViewReference),
             Do(Id::ViewLog),
             Do(Id::CopyLog),
             Do(Id::SaveLog),
@@ -302,10 +314,12 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Do(Id::CompileModels),
             Do(Id::BuildModule),
             Do(Id::PublishNwsync),
+            Do(Id::NwsyncContent),
             Do(Id::Verify),
             Do(Id::RoundTrip),
             Do(Id::TestModule),
             Do(Id::TestChoose),
+            Do(Id::StopTestServer),
             Do(Id::PackTarget),
             Do(Id::TakeInLeftOut),
             Separator,
@@ -484,6 +498,11 @@ impl Id {
             ),
             Id::ResizeArea => ("resize-area", "Resize Area…", ""),
             Id::RotateArea => ("rotate-area", "Rotate Area…", ""),
+            Id::ShiftHeight => (
+                "shift-height",
+                "Shift Height…",
+                "Raise or lower the area's tiles, or the selected ones, with what stands on them",
+            ),
             Id::ChangeTileset => ("change-tileset", "Change Tileset…", ""),
             Id::FindInstance => ("find-instance", "Find Instance…", ""),
             Id::EditAreasTogether => (
@@ -585,6 +604,11 @@ impl Id {
                 "Publish to NWSync…",
                 "The module's haks and talk table, for players' games to download",
             ),
+            Id::NwsyncContent => (
+                "nwsync-content",
+                "NWSync Content…",
+                "The module's haks read from its NWSync server, and the download of what is missing",
+            ),
             Id::Verify => ("verify", "Verify Module", ""),
             Id::RoundTrip => (
                 "round-trip",
@@ -607,6 +631,11 @@ impl Id {
                 "test-choose",
                 "Test Module, Choose Character",
                 "The game asks which character to play",
+            ),
+            Id::StopTestServer => (
+                "stop-test-server",
+                "Stop Test Server",
+                "Stop Test Module's local server and the game that joined it",
             ),
             Id::PackTarget => (
                 "pack-target",
@@ -681,6 +710,9 @@ impl Id {
             }
             Id::ViewProperties => {
                 ("view-properties", "Properties Panel", "Show or hide only the Properties panel")
+            }
+            Id::ViewReference => {
+                ("view-reference", "Reference Pane", "Show or hide a script's Reference")
             }
             Id::ViewLog => ("view-log", "Log", "Show the log, or fold it away"),
             Id::CopyLog => {
@@ -765,6 +797,7 @@ impl Id {
             Id::ViewPalettes => {
                 Some(app.panel_shown(self) && crate::shell::right_shown(app).is_some())
             }
+            Id::ViewReference => Some(!app.settings.hide_script_reference),
             Id::ViewProperties => Some(
                 !app.settings.hide_properties
                     && matches!(
@@ -784,6 +817,7 @@ impl Id {
             Id::PackTarget | Id::TakeInLeftOut => {
                 app.ws.as_ref().is_some_and(|ws| ws.module.project.is_some())
             }
+            Id::StopTestServer => app.local_run_under_way(),
             _ => true,
         }
     }
@@ -841,6 +875,7 @@ impl Id {
             // without a module too, once asked for.)
             Id::ViewPalettes => crate::shell::right_shown(app).is_some(),
             Id::ViewProperties => open && matches!(app.active_editor(), Some(Tab::Area(_))),
+            Id::ViewReference => app.dock.iter_all_tabs().any(|(_, t)| matches!(t, Tab::Script(_))),
             Id::CloseTab => app.front_tab().is_some(),
             Id::MaximizeWindow => app.front_window_tab().is_some(),
             Id::SplitEditor => app.can_split(),
@@ -862,6 +897,7 @@ impl Id {
             }),
             Id::ResizeArea
             | Id::RotateArea
+            | Id::ShiftHeight
             | Id::ChangeTileset
             | Id::AreaStatistics
             | Id::ReorientCamera => shown_area(app).is_some(),
@@ -905,11 +941,13 @@ impl Id {
             | Id::CompileModels
             | Id::BuildModule
             | Id::PublishNwsync
+            | Id::NwsyncContent
             | Id::Verify
             | Id::RoundTrip
             | Id::GoToStart
             | Id::TestModule
             | Id::TestChoose => open,
+            Id::StopTestServer => app.local_run_under_way(),
         }
     }
 
@@ -927,6 +965,7 @@ impl Id {
             Id::CloseReport => "No report tab is in front of the Bottom Dock",
             Id::ResizeArea
             | Id::RotateArea
+            | Id::ShiftHeight
             | Id::ChangeTileset
             | Id::AreaStatistics
             | Id::ReorientCamera
@@ -945,12 +984,14 @@ impl Id {
             Id::BuilderCode => "Open a module in a folder or a nasher project first",
             Id::ClaimsTable => "The project keeps no claims table",
             Id::TakeInLeftOut => "nasher.cfg leaves no files out",
+            Id::StopTestServer => "No local test server is running",
             Id::ExportChanged if open && !app.unsaved_module_editors().is_empty() => {
                 "Nothing changed in the module yet: save the editors with unsaved changes first"
             }
             Id::ExportChanged if open => "No resource has changed since the module was opened",
             Id::ViewTree | Id::ViewPalettes => "The dock holds no panel now",
             Id::ViewProperties if open => "Switch to an area first",
+            Id::ViewReference => "No script is open",
             Id::NextPane | Id::PreviousPane => "No pane is open",
             Id::ZoomIn if ui_scale(app) >= app.largest_ui_scale => {
                 "The screen has no room for a larger size"
@@ -1009,6 +1050,10 @@ impl Id {
             Id::TestModule | Id::TestChoose if !app.test_may_start() => return,
             Id::TestModule => Action::SaveThen(Box::new(Action::TestModule)),
             Id::TestChoose => Action::SaveThen(Box::new(Action::TestModuleChoose)),
+            Id::StopTestServer => {
+                app.stop_local_run();
+                return;
+            }
             Id::PackTarget => Action::PackTarget,
             Id::TakeInLeftOut => Action::TakeInLeftOut,
             Id::Manual => Action::OpenTab(Tab::Manual),
@@ -1028,6 +1073,18 @@ impl Id {
             Id::RotateArea => {
                 if let Some(a) = shown_area(app) {
                     app.rotate_area = Some(crate::area_reshape::RotateDraft { area: a, turns: 1 });
+                }
+                return;
+            }
+            Id::ShiftHeight => {
+                if let Some(a) = shown_area(app) {
+                    let cells = app
+                        .area_views
+                        .get(&a)
+                        .filter(|v| v.tile_mode)
+                        .map(|v| v.tile_selection.clone())
+                        .unwrap_or_default();
+                    crate::area_reshape::open_shift(app, a, cells);
                 }
                 return;
             }
@@ -1055,13 +1112,15 @@ impl Id {
                 return;
             }
             Id::CreatureWizard => {
-                app.creature_wizard = Some(Default::default());
+                let w = crate::creature_wizard::CreatureWizard::opened(&app.settings);
+                app.creature_wizard = Some(w);
                 return;
             }
             Id::BuilderCode => return crate::builder_code::open(app),
             Id::ClaimsTable => return crate::claims::open_table(app),
             Id::Wizard(kind) => {
-                app.blueprint_wizard = Some(crate::blueprint_wizard::BlueprintWizard::new(kind));
+                let w = crate::blueprint_wizard::BlueprintWizard::opened(kind, &app.settings);
+                app.blueprint_wizard = Some(w);
                 return;
             }
             // (Their names start with the builder's code.)
@@ -1089,6 +1148,7 @@ impl Id {
                 return;
             }
             Id::PublishNwsync => return crate::nwsync_view::open(app),
+            Id::NwsyncContent => return crate::nwsync_content_view::open(app),
             Id::AreaStatistics => {
                 app.area_stats = shown_area(app);
                 if app.area_stats.is_some() {
@@ -1155,6 +1215,10 @@ impl Id {
                 }
                 return;
             }
+            Id::ViewReference => {
+                app.settings.hide_script_reference = !app.settings.hide_script_reference;
+                return;
+            }
             Id::HidePanels => {
                 let show = app.panels_hidden();
                 // (A Right Dock not drawn keeps its fold for the next area.)
@@ -1201,7 +1265,7 @@ pub(crate) fn ui_scale(app: &Moonglow) -> u16 {
 /// Where the context keeps [`Moonglow::largest_ui_scale`] (for Options'
 /// Interface size row).
 pub(crate) fn largest_ui_scale_id() -> egui::Id {
-    egui::Id::new("largest-ui-scale")
+    egui::Id::unique("largest-ui-scale")
 }
 
 /// Why an interface size is not offered (View › Interface Size, Options).
@@ -1633,6 +1697,10 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
     // (Read before the menus are drawn: a row chosen is chosen this frame.)
     let pressed = |key: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
     if was_open.is_some() && !ctx.egui_wants_keyboard_input() {
+        // (The arrow keys are the menus' here, not egui's own menu keys,
+        // which since 0.37 move the keyboard's focus from row to row and
+        // would take Enter for the row they had come to.)
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
         if pressed(Key::ArrowDown) {
             if keys.path.is_empty() {
                 keys.path = vec![keys.first(0)];
@@ -1686,7 +1754,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
     // (egui's menu bar takes the width it is given: given the menus' own,
     // as they took it in the last frame, the Top Bar's buttons follow
     // them. When that changes, the frame is drawn again.)
-    let width_id = ui.id().with("menu-bar-width");
+    let width_id = ui.scope_id().with("menu-bar-width");
     let start = ui.cursor().min.x;
     let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(ui.available_width());
     let size = egui::vec2(width.min(ui.available_width()), ui.available_height());
@@ -1694,7 +1762,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
     ui.allocate_ui_with_layout(size, layout, |ui| {
         type MenuJobs = (u32, egui::FontFamily, std::sync::Arc<[egui::WidgetText]>);
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let jobs_id = ui.id().with("menu-bar-jobs");
+        let jobs_id = ui.scope_id().with("menu-bar-jobs");
         let font_key = (font.size.to_bits(), font.family.clone());
         let jobs = ui
             .data(|d| d.get_temp::<MenuJobs>(jobs_id))
@@ -2041,6 +2109,21 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                             egui::Popup::close_all(ui.ctx());
                         }
                     }
+                    mg_uikit::menu_separator(ui);
+                    submenu(app, ui, level + 1, REMOVE_RECENT, true, |app, ui| {
+                        let open = app.module_path();
+                        for p in app.settings.recent.clone() {
+                            let name = p.display().to_string();
+                            let can = open.as_ref() != Some(&p);
+                            let entry = egui::Button::new(&name);
+                            let (entry, chosen) = row(app, level + 2, &name, entry, can);
+                            let r = ui.add_enabled(can, entry);
+                            if r.on_disabled_hover_text(RECENT_IS_OPEN).clicked() || chosen {
+                                app.settings.forget(&p);
+                                egui::Popup::close_all(ui.ctx());
+                            }
+                        }
+                    });
                 });
             }
             Item::Prefabs => {
@@ -2061,6 +2144,13 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
         }
     }
 }
+
+/// What takes a module off the recent list: File › Recent Modules' last
+/// row, and the Welcome page's rows' menu.
+pub(crate) const REMOVE_RECENT: &str = "Remove from List";
+
+/// Why the module open can't be taken off the recent list.
+pub(crate) const RECENT_IS_OPEN: &str = "This module is open";
 
 /// A command's menu entry: its name as things are, its first key, its tip.
 fn button(app: &mut Moonglow, ui: &mut Ui, id: Id, level: usize) {
@@ -2151,8 +2241,8 @@ impl CommandRow {
 }
 
 /// The id of a tick's room in a menu row ([`tick_atoms`]).
-fn tick_id() -> egui::Id {
-    egui::Id::new("menu-tick")
+fn tick_id() -> egui::IdSalt {
+    egui::IdSalt::new("menu-tick")
 }
 
 /// A menu row's words after a tick's room (an icon's, 16 px).
@@ -2197,7 +2287,7 @@ fn paint_tick(
     name: &str,
 ) {
     let enabled = r.enabled();
-    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, name));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
     if let Some(room) = room.filter(|_| on && ui.is_rect_visible(r.rect)) {
         let color = ui.style().interact_selectable(r, lit).text_color();
         Icon::Check.paint(ui.painter(), room, color);
@@ -2504,6 +2594,7 @@ mod tests {
         let mut app = Moonglow::new(None, Box::new(crate::NoDialogs::default()));
         app.settings.ui_scale = scale;
         let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(1280.0, 720.0))
             .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
         h.run();
@@ -2608,6 +2699,7 @@ mod tests {
     fn first_frames(scale: Option<u16>, zoom: f32) -> Vec<(f32, u16, Vec<egui::Vec2>)> {
         let app = Moonglow::new(None, Box::new(crate::NoDialogs::default()));
         let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(1280.0, 720.0))
             .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
         // (The harness drew frames as it was made, at 100%: this run
