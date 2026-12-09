@@ -14,6 +14,7 @@ use mg_edit::{Command, Edit};
 use mg_gff::{Gff, Value};
 use mg_resman::ResKey;
 
+use crate::menu::{self, MenuGroup};
 use crate::text::decode;
 use crate::{Action, FileKind, Moonglow, Tab};
 
@@ -590,7 +591,8 @@ fn list_row(ui: &mut Ui, row: &Row, marked: bool, fonts: &RowFonts) -> egui::Res
 /// with it: Find's keys there go to the Name.
 pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, pane: egui::Rect) {
     use crate::palette_view::{Keys, give_keys, keys_are};
-    let Moonglow { browser, game, ws, actions, resources_here, .. } = app;
+    let Moonglow { browser, game, ws, actions, resources_here, viewer, .. } = app;
+    let viewer_found = viewer.found.is_some();
     browser.refresh(game.as_deref());
     let t = mg_uikit::tokens(ui.ctx());
     if game.is_none() {
@@ -706,21 +708,10 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, pane: egui::Rect) {
     let mut entered = false;
     if keys_are(ui.ctx(), Keys::Browser) && !ui.ctx().egui_wants_keyboard_input() && count > 0 {
         use egui::Key;
-        let steps = [
-            (Key::ArrowDown, 1),
-            (Key::ArrowUp, -1),
-            (Key::PageDown, 10),
-            (Key::PageUp, -10),
-            (Key::End, isize::MAX / 2),
-            (Key::Home, isize::MIN / 2),
-        ];
-        let pressed = ui.input_mut(|i| {
-            steps.into_iter().find(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k))
-        });
-        if let Some((_, by)) = pressed {
-            let last = count as isize - 1;
-            let at = browser.cursor.map_or(0, |at| (at as isize).saturating_add(by));
-            browser.cursor = Some(at.clamp(0, last) as usize);
+        // (A page: the rows in sight below the bar.)
+        let page = crate::list_keys::page_rows(ui.available_height(), mg_uikit::row_metrics(ui).1);
+        if let Some(by) = crate::list_keys::take_move(ui) {
+            browser.cursor = crate::list_keys::step(browser.cursor, count, by, page);
             browser.reveal = true;
         }
         entered = browser.cursor.is_some()
@@ -775,35 +766,72 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, pane: egui::Rect) {
                 if r.double_clicked() || (entered && cursor == Some(at)) {
                     actions.push(open());
                 }
+                // (Edit where the row opens the module's own resource in
+                // an editor, as `tab_of` decides; View where it only shows.)
+                let editable = !game_talk
+                    && copy_arc.is_none()
+                    && in_module(k)
+                    && matches!(Tab::for_resource(*k), Some(t) if !matches!(t, Tab::Model(_)));
                 mg_uikit::context_menu(&r, |ui| {
-                    if ui.button("Open").clicked() {
-                        actions.push(open());
-                    }
-                    // (A copy's as its layer has it: a model, a blueprint.)
-                    let previewable = crate::model_view::previewable(k.restype)
-                        && (copy_arc.is_some() || k.restype != ResType::MDL);
-                    if previewable
-                        && ui.button("Preview").on_hover_text("See it in the 3D viewer").clicked()
-                    {
-                        let tab = match copy_arc {
-                            Some(layer) => Tab::ModelCopy { key: *k, layer: layer.to_string() },
-                            None => Tab::Model(*k),
-                        };
-                        actions.push(Action::OpenTab(tab));
-                    }
-                    if !game_talk
-                        && ui.button("Save As…").on_hover_text("As a file, as it is").clicked()
-                    {
-                        actions.push(Action::SaveResource(*k, copy_arc.map(|l| l.to_string())));
-                    }
-                    if k.restype == ResType::MDL
-                        && ui
-                            .button("Save As Text…")
-                            .on_hover_text("A compiled model as the text it compiles from")
-                            .clicked()
-                    {
-                        actions.push(Action::SaveModelText(*k, copy_arc.map(|l| l.to_string())));
-                    }
+                    menu::menu_groups(ui, |ui, group| match group {
+                        MenuGroup::Open => {
+                            if ui.button(menu::open_label(editable)).clicked() {
+                                actions.push(open());
+                            }
+                            // (A copy's as its layer has it: a model, a blueprint.)
+                            let previewable = crate::model_view::previewable(k.restype)
+                                && (copy_arc.is_some() || k.restype != ResType::MDL);
+                            if previewable && menu::preview(ui).clicked() {
+                                let tab = match copy_arc {
+                                    Some(layer) => {
+                                        Tab::ModelCopy { key: *k, layer: layer.to_string() }
+                                    }
+                                    None => Tab::Model(*k),
+                                };
+                                actions.push(Action::OpenTab(tab));
+                            }
+                            // (A copy's as its layer has it.)
+                            if crate::open_in_viewer::menu_row(
+                                ui,
+                                viewer_found,
+                                crate::open_in_viewer::reads(k.restype),
+                            ) {
+                                let source = match copy_arc {
+                                    Some(layer) => crate::model_view::Source::Copy {
+                                        key: *k,
+                                        layer: layer.to_string(),
+                                    },
+                                    None => crate::model_view::Source::Resource(*k),
+                                };
+                                actions.push(Action::OpenInViewer(source));
+                            }
+                        }
+                        MenuGroup::Export => {
+                            if !game_talk
+                                && ui
+                                    .button("Save As…")
+                                    .on_hover_text("As a file, as it is")
+                                    .clicked()
+                            {
+                                actions.push(Action::SaveResource(
+                                    *k,
+                                    copy_arc.map(|l| l.to_string()),
+                                ));
+                            }
+                            if k.restype == ResType::MDL
+                                && ui
+                                    .button("Save as Text…")
+                                    .on_hover_text("A compiled model as the text it compiles from")
+                                    .clicked()
+                            {
+                                actions.push(Action::SaveModelText(
+                                    *k,
+                                    copy_arc.map(|l| l.to_string()),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    });
                 });
             }
         }
@@ -1406,10 +1434,10 @@ impl LongText {
         // (The marked line's band as the script editor draws its cursor's:
         // in the colors of the ground's lightness.)
         let tokens = match palette.and_then(|p| p.background) {
-            Some(g) if u32::from(g.r()) + u32::from(g.g()) + u32::from(g.b()) < 384 => {
-                mg_uikit::Tokens::DARK
-            }
-            Some(_) => mg_uikit::Tokens::LIGHT,
+            Some(g) => crate::script_view::tokens_for_ground(
+                &ctx,
+                u32::from(g.r()) + u32::from(g.g()) + u32::from(g.b()) < 384,
+            ),
             None => mg_uikit::tokens(&ctx),
         };
         let selection = ui.visuals().selection;
@@ -1463,7 +1491,7 @@ impl LongText {
                     let band = egui::Rangef::new(rect.top(), rect.top() + height);
                     if f.marked == Some(at) {
                         let whole = egui::Rect::from_x_y_ranges(sight, band);
-                        shapes.push(egui::Shape::rect_filled(whole, 0.0, tokens.current_line));
+                        shapes.push(egui::Shape::rect_filled(whole, 0.0, tokens.inset));
                         for edge in crate::script_view::hairlines(band, ctx.pixels_per_point()) {
                             let edge = egui::Rect::from_x_y_ranges(sight, edge);
                             shapes.push(egui::Shape::rect_filled(
@@ -1959,7 +1987,9 @@ fn find_keys(
     let ours = find.field_had || ctx.memory(|m| m.has_focus(field));
     // (Nor while a list drawn before the editor area has the keys: the
     // module tree's Ctrl+F is its Filter's.)
-    let free = !ctx.egui_wants_keyboard_input() && !crate::palette_view::a_list_has_the_keys(ctx);
+    let free = !ctx.egui_wants_keyboard_input()
+        && !crate::palette_view::a_list_has_the_keys(ctx)
+        && !crate::problems::takes_find(ctx);
     if !(ours || (here && free)) {
         return;
     }
@@ -2511,7 +2541,8 @@ pub(crate) fn resource_ui(app: &mut Moonglow, ui: &mut Ui, key: ResKey, layer: O
     }
     match &viewed.content {
         Content::Gff(g) => {
-            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[] };
+            let fields = app.ws.as_ref().map(|ws| &*ws.module.project_file.fields);
+            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[], fields };
             crate::ro_gff::ui(ui, g, names, ("resource", key, layer));
         }
         Content::Error(e) => {
@@ -2773,7 +2804,7 @@ pub(crate) fn two_da(
     use crate::table_view::{GridOf, TableDoc, grid_in, keys_in, view_header};
     let name = key.resref.to_string();
     let kinds = crate::table_view::kinds(app, &name);
-    let Moonglow { browser, .. } = app;
+    let Moonglow { browser, table_bookmarks, .. } = app;
     let t = l.table();
     let layered = l.copies.len() > 1;
     ui.horizontal(|ui| {
@@ -2819,7 +2850,11 @@ pub(crate) fn two_da(
         browser.evict_lru_table_view();
         browser.made_views += 1;
         let id = u32::MAX - browser.made_views;
-        let doc = TableDoc::read_only(id, key, t.clone());
+        let mut doc = TableDoc::read_only(id, key, t.clone());
+        // (Its bookmarks kept for the session by the view's copy, apart
+        // from an editor's of the table.)
+        let marks = format!("view:{key}|{}", layer.unwrap_or_default());
+        crate::table_view::take_bookmarks(table_bookmarks, &mut doc, marks);
         browser
             .table_views
             .insert(at.clone(), TableView { of, rows_from: None, doc, tab: None, last_used: used });
@@ -2836,15 +2871,16 @@ pub(crate) fn two_da(
     view.tab = Some(tab.clone());
     let id = view.doc.id;
     let has = crate::table_view::grid_has_keys(app, ui.ctx(), id, tab);
-    let Moonglow { browser, game, settings, talk, talk_view, .. } = app;
+    let Moonglow { browser, game, settings, talk, talk_view, keymap, table_bookmarks, .. } = app;
     let view = browser.table_views.get_mut(&at).expect("made above");
     let doc = &mut view.doc;
     doc.strref_text = strrefs;
     view_header(ui, doc);
-    keys_in(doc, ui, true, has);
+    keys_in(doc, ui, true, has, keymap);
     let talk = talk.as_ref().filter(|_| !talk_view.outside);
     let of = GridOf { settings, table_name: &name, talk, game: game.as_deref(), has_keys: has };
     grid_in(ui, doc, of, &kinds, &[], Some(l));
+    crate::table_view::keep_bookmarks(table_bookmarks, doc);
     crate::table_view::focus_asked(app, ui.ctx(), id, tab);
 }
 

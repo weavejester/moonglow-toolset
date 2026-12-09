@@ -20,6 +20,7 @@
 mod files;
 mod kept;
 mod kinds;
+mod layer;
 mod manifest;
 mod package;
 pub mod project;
@@ -35,9 +36,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use manifest::{
-    API, APIS, CheckDecl, CommandDecl, EventDecl, EventKind, ExporterDecl, ImporterDecl, Manifest,
-    PanelDecl, RESOURCE_TARGETS, Scope, SettingDecl, SettingKind, SettingValue, Target, WizardDecl,
-    is_color, path_title,
+    API, APIS, CheckDecl, CommandDecl, EventDecl, EventKind, ExporterDecl, ImporterDecl, LayerDecl,
+    Manifest, PanelDecl, PanelPlace, RESOURCE_TARGETS, Scope, SettingDecl, SettingKind,
+    SettingValue, Target, WizardDecl, is_color, path_title,
 };
 use mg_core::{ResRef, ResType};
 pub use mg_edit::fix::{Fix, Found};
@@ -73,6 +74,16 @@ pub enum PluginError {
     #[error("{0}")]
     Package(String),
 }
+
+impl PluginError {
+    /// Whether it was stopped for its time.
+    pub fn ran_out(&self) -> bool {
+        matches!(self, PluginError::Script { message, .. } if message.starts_with(OUT_OF_TIME))
+    }
+}
+
+/// How the message of a job stopped for its time begins.
+pub(crate) const OUT_OF_TIME: &str = "it ran out of time:";
 
 /// A plugin as installed: its folder and what its manifest says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +404,22 @@ pub trait Host {
     /// the question unanswered.
     fn ask(&self, question: &Question) -> Option<Answer>;
 
+    /// Puts `text` on the clipboard (`ctx.ui:copy`, a command's; API
+    /// 0.12). Without one, the log has it.
+    fn copy(&self, text: &str) {
+        self.log(Level::Info, &format!("copied:\n{text}"));
+    }
+
+    /// Sets the plugin's line in the status bar (`ctx.ui:status`; API
+    /// 0.13): `plugin` its id, `name` its name, `text` the line, or
+    /// none to take it away. Without a status bar, the log has each line
+    /// set.
+    fn status(&self, _plugin: &str, _name: &str, text: Option<&str>) {
+        if let Some(t) = text {
+            self.log(Level::Info, &format!("status: {t}"));
+        }
+    }
+
     /// A resource the plugin read from the game's data (`ctx.game`) that
     /// is not there (`parts_chest.2da`), or there is no game data at all:
     /// a plugin's test says which it lacked (a note, when it passes).
@@ -433,6 +460,11 @@ pub struct Input {
     /// alone (its source, turned off, a sign-in), which the job reads from
     /// its own copy of the module.
     pub nwsync: Option<mg_module::nwsync_content::State>,
+    /// Where the module's haks are found (`ctx.module:haks()`; API 0.13),
+    /// as the host found them for its game data
+    /// ([`mg_module::Module::hak_places`]). None where the host has no
+    /// game install: `haks()` is then nil.
+    pub haks: Option<Vec<mg_module::game_data::HakPlace>>,
 }
 
 impl Input {
@@ -447,6 +479,7 @@ impl Input {
             budget: None,
             values: BTreeMap::new(),
             nwsync: None,
+            haks: None,
         }
     }
 }
@@ -460,7 +493,7 @@ pub const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 /// Something selected, or open, in the window: what the plugin reads as
 /// an entry of `ctx.selection` (its tag and resref read from the job's
 /// copy of the module).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selected {
     /// An object placed in an area: item `index` of its kind's list in the
     /// area's GIT.
@@ -633,6 +666,11 @@ pub struct Outcome {
     pub folders: Vec<FolderWrite>,
     /// The settings it set (`ctx.settings:set`), for the host to keep.
     pub settings: Vec<SettingWrite>,
+    /// The cells of the project's claims table it set
+    /// (`ctx.project:set_claim`; API 0.14), in the order first set, each
+    /// once with its last value, which the user agreed to: written when
+    /// the handler has returned.
+    pub claims: Vec<ClaimWrite>,
     /// What a `resource-saving` handler said of the resources it was
     /// called for: warnings, and refusals.
     pub said: Vec<Said>,
@@ -648,6 +686,27 @@ pub struct Said {
     pub text: String,
     pub refused: bool,
     pub fix: Option<Fix>,
+}
+
+/// A cell of the project's claims table a command set
+/// (`ctx.project:set_claim`): area `area`'s row, column `column`, to
+/// `value` (`None`: `****`). Not part of the command's undoable step,
+/// as a claim made with Claim This Area is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWrite {
+    pub area: ResRef,
+    pub column: String,
+    pub value: Option<String>,
+}
+
+impl ClaimWrite {
+    /// Writes the cell into the table at `path` (the project's
+    /// `[claims] file`), as Claim This Area writes a claim: only the
+    /// row's line laid out again. Refused as `set_claim` refuses it, the
+    /// table as it is now (changed since the job read it).
+    pub fn write(&self, path: &std::path::Path) -> Result<(), String> {
+        mg_module::claims::write_cell(path, self.area, &self.column, self.value.as_deref())
+    }
 }
 
 /// Files a command wants in a folder the user chose: new ones, or in
@@ -946,6 +1005,28 @@ pub fn run_panel(
     })?;
     kinds::run_panel(plugin, decl, input, host)
 }
+
+/// Runs a layer's handler on `area`: the models it adds to the area's
+/// view. It only reads; past [`PANEL_BUDGET`] (unless the input says
+/// another) it is stopped.
+pub fn run_layer(
+    plugin: &Plugin,
+    layer: &str,
+    area: mg_core::ResRef,
+    input: Input,
+    host: Rc<dyn Host>,
+) -> Result<Layer, PluginError> {
+    let decl = plugin.manifest.layers.iter().find(|c| c.id == layer).ok_or_else(|| {
+        PluginError::Unknown {
+            plugin: plugin.manifest.id.clone(),
+            kind: "layer",
+            id: layer.to_string(),
+        }
+    })?;
+    layer::run(plugin, decl, area, input, host)
+}
+
+pub use layer::{Added, Layer, LayerEntry, MAX_LAYER, MAX_LAYERS, Spot};
 
 pub use kinds::{
     Element, Item, MAX_CHOICES, MAX_ELEMENTS, MAX_TEXT, PANEL_BUDGET, Shown, Tone, value_text,

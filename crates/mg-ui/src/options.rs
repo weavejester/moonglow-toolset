@@ -5,6 +5,7 @@
 //! release).
 
 use mg_uikit::Controls as _;
+use mg_uikit::scrolling::NestedScroll as _;
 use std::path::{Path, PathBuf};
 
 use egui::Ui;
@@ -79,6 +80,7 @@ pub struct OptionsDraft {
     pub missing_feats: MissingFeats,
     pub ask_before_delete: bool,
     pub area_names: bool,
+    pub blueprint_names: bool,
     pub categories_by_name: bool,
     pub drag_windows_anywhere: bool,
     pub last_area: bool,
@@ -92,7 +94,12 @@ pub struct OptionsDraft {
     pub appearance_portrait: bool,
     pub palette_cr: bool,
     pub armor_on_woman: bool,
+    pub armor_race: Option<u16>,
+    pub armor_phenotype: u8,
     pub light_theme: bool,
+    /// The theme file chosen ([`Settings::theme_file`]); with it,
+    /// `light_theme` is its base.
+    pub theme_file: Option<String>,
     pub graphics_backend: crate::settings::GraphicsBackend,
     /// The backends recorded as drawing wrong ([`Settings::graphics_failures`]),
     /// as the page shows them, and whether OK forgets them.
@@ -137,6 +144,9 @@ pub struct OptionsDraft {
     pub debug_info: bool,
     pub scripts_external: bool,
     pub scripts_external_only: bool,
+    /// Warn before editing a game's or a hak's script (Edit beside its
+    /// name), as Aurora does until its Never warn again.
+    pub game_script_warning: bool,
     pub scripts_together: bool,
     pub properties_together: bool,
     /// Open editors: as tabs, or as windows of their own.
@@ -154,6 +164,8 @@ pub struct OptionsDraft {
     pub nwsync_upload: String,
     pub nwsync_upload_input: bool,
     pub external_editor: String,
+    /// Moonglow Viewer's program (empty: looked for).
+    pub moonglow_viewer: String,
     pub external_compiler: String,
     pub workshop: bool,
     pub userpatch: bool,
@@ -176,6 +188,9 @@ pub struct OptionsDraft {
     pub verify_skip: Vec<String>,
     /// ...and the rest, as typed: haks, folders and resources.
     pub verify_more: String,
+    /// What the field's resource words and haks are found among, and the
+    /// project's own words (`[verify] skip`), for what each matched.
+    pub verify_found: VerifyFound,
     pub merchant_signs: bool,
     pub shadow_quality: crate::settings::ShadowQuality,
     pub texture_limit: Option<u16>,
@@ -218,14 +233,6 @@ pub struct OptionsDraft {
     pub detected: Option<GameInstall>,
 }
 
-/// Whether a word Verify leaves out is one of Options › Verify's
-/// checkboxes (a group, a check, a category of missing references, a
-/// plugin's check), not typed in its field. What only a player's own
-/// content has (`references:override`, `userpatch`, `workshop` and
-/// `local`, all three) is where a resource is found, as the field's
-/// `override` and haks are: kept in the field, where it is shown and can
-/// be taken out (it had no box, and vanished from the page while it still
-/// applied).
 /// Options › Test Module: what Test Module and Test From Here start (the
 /// game on the module, or a command of the builder's own and then the game
 /// joining the server it starts: GitHub issue 52).
@@ -349,6 +356,14 @@ fn choose_character_id() -> egui::Id {
     egui::Id::unique("options-choose-test-character")
 }
 
+/// Whether a word Verify leaves out is one of Options › Verify's
+/// checkboxes (a group, a check, a category of missing references, a
+/// plugin's check), not typed in its field. What only a player's own
+/// content has (`references:override`, `userpatch`, `workshop` and
+/// `local`, all three) is where a resource is found, as the field's
+/// `override` and haks are: kept in the field, where it is shown and can
+/// be taken out (it had no box, and vanished from the page while it still
+/// applied).
 fn verify_box(word: &str) -> bool {
     use mg_module::doctor::{Check, Group};
     use mg_module::verify::Category;
@@ -358,12 +373,111 @@ fn verify_box(word: &str) -> bool {
         || word.contains('/')
 }
 
-/// The words of Options › Verify's field: separated by commas or spaces.
+/// The words of Options › Verify's field: separated by commas or spaces
+/// (not within a glob's `{a,b}`).
 fn verify_words(text: &str) -> Vec<String> {
-    (text.split(|c: char| c == ',' || c.is_whitespace()))
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
+    mg_module::doctor::Skip::split(text)
+}
+
+/// What Options › Verify finds the words of Also leave out among: the
+/// open module's resources and custom layers (none without one), and the
+/// project's `[verify] skip`, which apply with them. What each word
+/// matched is worked out again only when the field changes. Not a
+/// setting: drafts compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyFound {
+    /// The module's and its custom content's resources, and the custom
+    /// layers' labels ([`mg_module::doctor::custom_keys`]); none: no
+    /// module open, nothing is said of matches.
+    pub resources: Option<std::sync::Arc<(Vec<mg_resman::ResKey>, Vec<String>)>>,
+    /// The project's `[verify] skip`.
+    pub project: Vec<String>,
+    /// The field's text the lines were worked out for, and the lines
+    /// (whether each warns).
+    shown: Option<(String, Vec<(bool, String)>)>,
+}
+
+impl PartialEq for VerifyFound {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifyFound {}
+
+impl VerifyFound {
+    /// The lines under the field: the words not kept (a glob that can't
+    /// be read with why), each glob with how many resources or haks it
+    /// matched, a word that leaves nothing out warned of, and the
+    /// project's other words.
+    fn lines(&mut self, text: &str) -> &[(bool, String)] {
+        use mg_module::doctor::{Given, Skip};
+        if self.shown.as_ref().is_none_or(|(t, _)| t != text) {
+            let mut lines = Vec::new();
+            // (A glob that can't be read says why; another word, which.)
+            let (mut wrong, mut globs) = (Vec::new(), Vec::new());
+            for w in verify_words(text) {
+                if let Err(why) = Skip::parse(&[&w]) {
+                    if w.contains(['*', '?', '[', '{']) { globs.push(why) } else { wrong.push(w) }
+                }
+            }
+            if !wrong.is_empty() {
+                let wrong = wrong.join(", ");
+                lines.push((
+                    true,
+                    format!("Not something Verify can leave out (not kept): {wrong}"),
+                ));
+            }
+            lines.extend(globs.into_iter().map(|why| (true, format!("Not kept: {why}"))));
+            let mut skip = Skip::default();
+            skip.extend(&self.project, Given::Project);
+            skip.extend(&verify_words(text), Given::Options);
+            if let Some(found) = &self.resources {
+                skip.resolve_in(&found.0, &found.1);
+                for w in skip.words() {
+                    let Some(m) = skip.matched(w) else { continue };
+                    let from = match skip.given(w) {
+                        [Given::Options] => String::new(),
+                        _ => format!(" ({})", skip.from(w)),
+                    };
+                    let n = match m.len() {
+                        1 => "1 resource".to_string(),
+                        n => format!("{n} resources"),
+                    };
+                    // (An exact name that is there needs no line: a
+                    // list of them would fill the page.)
+                    if !m.is_empty() && skip.is_glob(w) {
+                        lines.push((false, format!("{w}: {n}{from}")));
+                    }
+                }
+                for w in skip.words() {
+                    let Some(h) = skip.matched_haks(w).filter(|h| !h.is_empty()) else {
+                        continue;
+                    };
+                    let from = match skip.given(w) {
+                        [Given::Options] => String::new(),
+                        _ => format!(" ({})", skip.from(w)),
+                    };
+                    let n = match h.len() {
+                        1 => "1 hak".to_string(),
+                        n => format!("{n} haks"),
+                    };
+                    lines.push((false, format!("{w}: {n}{from}")));
+                }
+                lines.extend(skip.unmatched_warnings().into_iter().map(|w| (true, w)));
+            }
+            let theirs: Vec<&str> = (skip.words().iter())
+                .filter(|w| skip.given(w).contains(&Given::Project))
+                .filter(|w| skip.matched(w).is_none() && skip.matched_haks(w).is_none())
+                .map(String::as_str)
+                .collect();
+            if !theirs.is_empty() {
+                lines.push((false, format!("The project also leaves out: {}", theirs.join(", "))));
+            }
+            self.shown = Some((text.to_string(), lines));
+        }
+        &self.shown.as_ref().expect("worked out").1
+    }
 }
 
 fn text(p: &Option<PathBuf>) -> String {
@@ -384,6 +498,7 @@ impl OptionsDraft {
             plugin_commands: Vec::new(),
             project_commands: Vec::new(),
             plugin_checks: Vec::new(),
+            verify_found: VerifyFound::default(),
             recording: None,
             detected: None,
             game_root: text(&s.game_root),
@@ -397,6 +512,7 @@ impl OptionsDraft {
             missing_feats: s.missing_feats,
             ask_before_delete: !s.delete_without_asking,
             area_names: s.area_names,
+            blueprint_names: s.blueprints_by_name(),
             categories_by_name: s.categories_by_name,
             drag_windows_anywhere: s.drag_windows_anywhere,
             last_area: !s.no_last_area,
@@ -410,7 +526,10 @@ impl OptionsDraft {
             appearance_portrait: s.appearance_portrait,
             palette_cr: !s.palette_no_cr,
             armor_on_woman: s.armor_on_woman,
+            armor_race: s.armor_race,
+            armor_phenotype: s.armor_phenotype,
             light_theme: s.light_theme,
+            theme_file: s.theme_file.clone(),
             graphics_backend: s.graphics_backend,
             graphics_failures: s.graphics_failures.clone(),
             forget_graphics_failures: false,
@@ -446,6 +565,7 @@ impl OptionsDraft {
             debug_info: s.debug_info,
             scripts_external: s.scripts_external,
             scripts_external_only: s.scripts_external_only,
+            game_script_warning: !s.no_game_script_warning,
             scripts_together: !s.scripts_own_windows,
             properties_together: !s.properties_own_windows,
             open_editors: s.open_editors,
@@ -462,6 +582,7 @@ impl OptionsDraft {
             nwsync_upload: s.nwsync_upload.clone().unwrap_or_default(),
             nwsync_upload_input: s.nwsync_upload_input,
             external_editor: text(&s.external_editor),
+            moonglow_viewer: text(&s.moonglow_viewer),
             external_compiler: text(&s.external_compiler),
             workshop: s.read_workshop,
             userpatch: s.read_userpatch,
@@ -538,6 +659,7 @@ impl OptionsDraft {
             missing_feats,
             delete_without_asking,
             area_names,
+            blueprint_names,
             categories_by_name,
             drag_windows_anywhere,
             no_last_area,
@@ -551,7 +673,10 @@ impl OptionsDraft {
             appearance_portrait,
             palette_no_cr,
             armor_on_woman,
+            armor_race,
+            armor_phenotype,
             light_theme,
+            theme_file,
             graphics_backend,
             graphics_failures,
             graphics_notices_hidden,
@@ -583,6 +708,7 @@ impl OptionsDraft {
             debug_info,
             scripts_external,
             scripts_external_only,
+            no_game_script_warning,
             scripts_own_windows,
             properties_own_windows,
             open_editors,
@@ -599,6 +725,7 @@ impl OptionsDraft {
             nwsync_upload,
             nwsync_upload_input,
             external_editor,
+            moonglow_viewer,
             external_compiler,
             read_workshop,
             read_userpatch,
@@ -657,6 +784,9 @@ impl OptionsDraft {
             missing_feats: self.missing_feats,
             delete_without_asking: !self.ask_before_delete,
             area_names: self.area_names,
+            // (Unset while it matches the areas', as a file saved before.)
+            blueprint_names: (self.blueprint_names != self.area_names)
+                .then_some(self.blueprint_names),
             categories_by_name: self.categories_by_name,
             drag_windows_anywhere: self.drag_windows_anywhere,
             no_last_area: !self.last_area,
@@ -670,7 +800,10 @@ impl OptionsDraft {
             appearance_portrait: self.appearance_portrait,
             palette_no_cr: !self.palette_cr,
             armor_on_woman: self.armor_on_woman,
+            armor_race: self.armor_race,
+            armor_phenotype: self.armor_phenotype,
             light_theme: self.light_theme,
+            theme_file: self.theme_file.clone(),
             graphics_backend: self.graphics_backend,
             // (Those recorded meanwhile kept, unless forgotten.)
             graphics_failures: if self.forget_graphics_failures {
@@ -722,6 +855,7 @@ impl OptionsDraft {
             debug_info: self.debug_info,
             scripts_external: self.scripts_external,
             scripts_external_only: self.scripts_external_only,
+            no_game_script_warning: !self.game_script_warning,
             scripts_own_windows: !self.scripts_together,
             properties_own_windows: !self.properties_together,
             open_editors: self.open_editors,
@@ -738,6 +872,7 @@ impl OptionsDraft {
             nwsync_upload: Some(self.nwsync_upload.trim().to_string()).filter(|c| !c.is_empty()),
             nwsync_upload_input: self.nwsync_upload_input,
             external_editor: path(&self.external_editor),
+            moonglow_viewer: path(&self.moonglow_viewer),
             external_compiler: path(&self.external_compiler),
             read_workshop: self.workshop,
             read_userpatch: self.userpatch,
@@ -899,6 +1034,7 @@ enum Browse {
     Editor,
     Compiler,
     Scratch,
+    Viewer,
 }
 
 /// A row for a folder or a program: its path to type, and Browse… to
@@ -931,7 +1067,12 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
     });
     let this_run = app.settings.user_dir_this_run.clone();
     let drawing_with = app.drawing_with.clone();
+    // (What the search finds for the path typed, for the Folders page:
+    // looked at once a path while Options is open, not each frame.)
+    let viewer_search = (app.viewer.environment.clone(), app.viewer.searches);
+    let game = app.game.clone();
     let passes_over = app.renderer_check.passes_over.clone();
+    let themes_dir = app.themes_dir.clone();
     // (What Anti-aliasing offers: the counts this GPU takes.)
     let sample_counts = app.viewport.as_ref().map_or(vec![1, 4], |vp| vp.sample_counts().to_vec());
     let updates_here = app.updates.here(app.settings.update_checked);
@@ -1111,6 +1252,31 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                 )
                 .on_hover_text("Show changed haks, 2DAs, models and textures without a restart");
                 ui.add_space(crate::widgets::SECTION_GAP);
+                crate::widgets::section_heading(ui, "Moonglow Viewer");
+                crate::widgets::field_label(ui, "Moonglow Viewer program");
+                path_row(ui, &mut draft.moonglow_viewer, &mut browse, Browse::Viewer);
+                let typed = path(&draft.moonglow_viewer);
+                let id = egui::Id::unique(("options-viewer", viewer_search.1, typed.clone()));
+                let found = ui.data(|d| d.get_temp::<Option<crate::open_in_viewer::Launcher>>(id));
+                let found = found.unwrap_or_else(|| {
+                    let found = crate::open_in_viewer::find(typed.as_deref(), &viewer_search.0);
+                    ui.data_mut(|d| d.insert_temp(id, found.clone()));
+                    found
+                });
+                match (typed, found) {
+                    (None, Some(found)) => ui.weak(format!("Empty: {}.", found.describe())),
+                    (None, None) => ui.weak("Empty, and none found."),
+                    (Some(_), Some(_)) => ui.weak("Open in Moonglow Viewer starts this program."),
+                    (Some(_), None) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, "No program at this path.")
+                    }
+                };
+                ui.weak(
+                    "Open in Moonglow Viewer, on the right-click menus, shows a model, \
+                     texture, or blueprint in Moonglow Viewer with the module's haks. Empty: \
+                     looked for where the Viewer installs.",
+                );
+                ui.add_space(crate::widgets::SECTION_GAP);
                 crate::widgets::section_heading(ui, "Sending Files");
                 crate::widgets::field_label(ui, "Scratch folder (To Scratch)");
                 path_row(ui, &mut draft.scratch_dir, &mut browse, Browse::Scratch);
@@ -1139,7 +1305,16 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                 );
             }
             OptionsPage::General => {
-                general(ui, draft, width, drawing_with.as_deref(), &passes_over);
+                let looks = Looks { themes_dir: themes_dir.as_deref() };
+                general(
+                    ui,
+                    draft,
+                    width,
+                    game.as_deref(),
+                    drawing_with.as_deref(),
+                    &passes_over,
+                    looks,
+                );
             }
             OptionsPage::Area => {
                 crate::widgets::section_heading(ui, "View");
@@ -1316,8 +1491,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                     "The size of the conversation editor's text: its lines and the \
                                  fields under them",
                 );
-                // (The defaults of the theme the window shows.)
-                let (npc, pc) = crate::dialog_view::default_colors(ui.visuals().dark_mode);
+                // (The defaults of the theme the window shows: a theme file's
+                // own where it sets them.)
+                let (npc, pc) = crate::dialog_view::theme_colors(ui.ctx(), ui.visuals().dark_mode);
                 for (label, color, default) in [
                     ("NPC Text Color", &mut draft.dialog_npc_color, npc),
                     ("Player Text Color", &mut draft.dialog_pc_color, pc),
@@ -1417,6 +1593,11 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                 }
                 ui.add_space(crate::widgets::SECTION_GAP);
                 crate::widgets::section_heading(ui, "Editing");
+                ui.check_box(&mut draft.game_script_warning, "Warn before editing a game script")
+                    .on_hover_text(
+                        "Edit beside a game's or a hak's script warns that the module's copy \
+                         takes its place",
+                    );
                 crate::widgets::field_label(ui, "Code Templates Directory");
                 path_row(ui, &mut draft.script_templates, &mut browse, Browse::Templates);
                 ui.weak("Listed with the game's (data/scr) and scripttemplates.");
@@ -1471,10 +1652,11 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
             }
         });
     });
-    if let Some(which @ (Browse::Editor | Browse::Compiler)) = &browse {
+    if let Some(which @ (Browse::Editor | Browse::Compiler | Browse::Viewer)) = &browse {
         if let Some(p) = app.dialogs.open_file(crate::dialogs::FileKind::Any, None) {
             let field = match which {
                 Browse::Compiler => &mut draft.external_compiler,
+                Browse::Viewer => &mut draft.moonglow_viewer,
                 _ => &mut draft.external_editor,
             };
             *field = p.display().to_string();
@@ -1485,7 +1667,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
             Browse::User => ("NWN user folder", &mut draft.user_dir),
             Browse::Templates => ("Code Templates Directory", &mut draft.script_templates),
             Browse::Scratch => ("Scratch folder", &mut draft.scratch_dir),
-            Browse::Editor | Browse::Compiler => unreachable!("handled above"),
+            Browse::Editor | Browse::Compiler | Browse::Viewer => unreachable!("handled above"),
         };
         if let Some(p) = app.dialogs.pick_folder(title, path(field).as_deref()) {
             *field = p.display().to_string();
@@ -1496,6 +1678,40 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
         if let Some(p) = app.dialogs.open_file(crate::dialogs::FileKind::Character, start) {
             draft.test_character = Some(p);
         }
+    }
+    let ask = ui.data_mut(|d| {
+        let ask = d.get_temp::<ThemeAsk>(theme_ask_id());
+        d.remove::<ThemeAsk>(theme_ask_id());
+        ask
+    });
+    match ask {
+        Some(ThemeAsk::SaveAs) => {
+            // (The theme in use: a theme file's, else the built-in one.)
+            let mut theme = crate::theme_in_use(&app.settings, &app.theme_watch);
+            let dir = app.themes_dir.clone();
+            if let Some(dir) = &dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let suggested = dir.as_deref().map(|d| d.join("my-theme.toml"));
+            if let Some(p) =
+                app.dialogs.save_file(crate::dialogs::FileKind::Theme, suggested.as_deref())
+            {
+                if let Some(stem) = p.file_stem() {
+                    theme.name = stem.to_string_lossy().into_owned();
+                }
+                match mg_module::write_replacing(&p, theme.to_toml().as_bytes()) {
+                    Ok(()) => app.log.info(format!("Theme written to {}", p.display())),
+                    Err(e) => app.log.error(format!("{}: {e}", p.display())),
+                }
+                // (Listed at once.)
+                ui.data_mut(|d| d.remove::<ThemesSeen>(themes_seen_id()));
+            }
+        }
+        Some(ThemeAsk::OpenFolder) => match &app.themes_dir {
+            Some(dir) => crate::widgets::open_folder(ui.ctx(), dir, &mut app.log),
+            None => app.log.error("Moonglow has no data folder on this system".to_owned()),
+        },
+        None => {}
     }
     let keys_file: Option<bool> = ui.data_mut(|d| d.remove_temp(keys_file_id()));
     match keys_file {
@@ -1528,6 +1744,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
     if close {
         app.options = None;
         app.actions.push(Action::CloseTab(crate::Tab::Options));
+        // (Looked for again as Options closes, and again as OK's
+        // settings are applied.)
+        app.find_viewer();
     }
 }
 
@@ -1756,7 +1975,10 @@ fn script_style(ui: &mut Ui, style: &mut ScriptStyle) {
         crate::widgets::field_label(ui, "Font size");
         ui.add(egui::DragValue::new(&mut style.font_size).range(6..=48));
     });
-    let defaults = Palette::defaults(ui.visuals().dark_mode, ui.visuals().text_color());
+    // (What "theme" shows: the theme's colors, a theme file's own where it
+    // sets them.)
+    let theirs = ScriptStyle { colors: [None; 8], background: None, ..style.clone() };
+    let defaults = Palette::for_ui(&theirs, ui).colors;
     egui::Grid::new("script-colors").num_columns(3).show(ui, |ui| {
         for (i, name) in SCRIPT_ELEMENTS.iter().enumerate() {
             crate::widgets::field_label(ui, *name);
@@ -1775,7 +1997,9 @@ fn script_style(ui: &mut Ui, style: &mut ScriptStyle) {
             ui.end_row();
         }
         // The editor's ground.
-        let ground = ui.visuals().text_edit_bg_color();
+        let ground = Palette::for_ui(&theirs, ui)
+            .background
+            .unwrap_or_else(|| ui.visuals().text_edit_bg_color());
         crate::widgets::field_label(ui, "Background");
         let mut custom = style.background.is_some();
         if ui.check_box(&mut custom, "Custom").changed() {
@@ -1954,19 +2178,18 @@ fn verify(ui: &mut Ui, draft: &mut OptionsDraft) {
             .desired_width(f32::INFINITY),
     )
     .on_hover_text(
-        "Haks, override or development, resources (ttr01.set, a 2DA, a model) or \
-         references:override, separated by commas",
+        "Haks, override or development, resources by name or glob (ttr01.set, ashto_*.mdl), \
+         or references:override, separated by commas",
     );
-    let wrong: Vec<String> = (verify_words(&draft.verify_more).into_iter())
-        .filter(|w| mg_module::doctor::Skip::parse(&[w]).is_err())
-        .collect();
-    if !wrong.is_empty() {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!("Not something Verify can leave out (not kept): {}", wrong.join(", ")),
-        );
+    let warn = ui.visuals().warn_fg_color;
+    for (warns, line) in draft.verify_found.lines(&draft.verify_more) {
+        if *warns {
+            ui.colored_label(warn, line.as_str());
+        } else {
+            ui.label(line.as_str());
+        }
     }
-    ui.weak("What is left out isn't checked, which is quicker; the log's summary line names it.");
+    ui.weak("What is left out is not checked, which is quicker. The log's summary line names it.");
 }
 
 /// Options › Keyboard: each command's keys, to add to (the next key
@@ -2049,8 +2272,33 @@ fn keyboard(ui: &mut Ui, draft: &mut OptionsDraft) {
     rows.retain(|(group, _, name)| {
         needle.finds_in(&[&mg_core::text::fold(name), &mg_core::text::fold(group.name())])
     });
-    egui::ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+    // (The list takes the page's room down to its buttons, which stay at
+    // the page's foot: a taller window shows more commands. A short one
+    // still shows some, and the page scrolls to the buttons.)
+    let foot = ui.spacing().interact_size.y
+        + ui.spacing().item_spacing.y
+        + f32::from(mg_uikit::pages::PAGE_MARGIN.bottom);
+    let tall = (ui.clip_rect().bottom() - ui.cursor().top() - foot).max(200.0);
+    let list = egui::ScrollArea::vertical().max_height(tall).auto_shrink(false);
+    list.show_nested(ui, |ui| {
         mg_uikit::list_rows(ui);
+        // (The page's width too, the Reset column at its right edge: the
+        // names as wide as the widest, at most 45% of it (a longer one
+        // cut short), and the keys the rest. Nothing wider than the page,
+        // so it never scrolls sideways.)
+        let full = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let widest = |ui: &Ui, text: &str, style: egui::TextStyle| {
+            let font = style.resolve(ui.style());
+            ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE))
+                .size()
+                .x
+        };
+        let names = rows.iter().map(|(_, _, n)| widest(ui, n, egui::TextStyle::Body));
+        let name_w = names.fold(0.0, f32::max).min(full * 0.45).ceil();
+        let reset_w =
+            widest(ui, "Reset", egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+        let keys_w = (full - name_w - reset_w - 2.0 * gap).max(0.0);
         let mut group = None;
         egui::Grid::new("keys").num_columns(3).striped(true).show(ui, |ui| {
             for (in_group, id, name) in &rows {
@@ -2059,8 +2307,12 @@ fn keyboard(ui: &mut Ui, draft: &mut OptionsDraft) {
                     crate::widgets::table_heading(ui, in_group.name());
                     ui.end_row();
                 }
-                ui.label(name);
+                ui.scope(|ui| {
+                    ui.set_width(name_w);
+                    ui.add(egui::Label::new(name).truncate());
+                });
                 ui.horizontal(|ui| {
+                    ui.set_min_width(keys_w);
                     let mut keys = draft.keymap.keys_of(id);
                     let mut remove = None;
                     for (i, k) in keys.iter().enumerate() {
@@ -2278,8 +2530,10 @@ fn general(
     ui: &mut Ui,
     draft: &mut OptionsDraft,
     width: f32,
+    game: Option<&mg_rules::GameData>,
     drawing_with: Option<&str>,
     passes_over: &[wgpu::Backend],
+    looks: Looks<'_>,
 ) {
     let columns = general_columns(width);
     let [first, second] = GENERAL_COLUMNS;
@@ -2312,7 +2566,7 @@ fn general(
             // (Each section in a scope of its own name: its widgets keep
             // their ids when the columns fold.)
             column.push_id(GENERAL_SECTIONS[s], |ui| {
-                general_section(ui, draft, s, drawing_with, passes_over);
+                general_section(ui, draft, s, game, drawing_with, passes_over, looks);
             });
         }
         bottom = bottom.max(column.min_rect().bottom());
@@ -2322,13 +2576,187 @@ fn general(
     ui.advance_cursor_after_rect(egui::Rect::from_min_max(origin, egui::pos2(right, bottom)));
 }
 
+/// What the Appearance section reads beside the draft.
+#[derive(Clone, Copy)]
+struct Looks<'a> {
+    /// The user themes' folder (`Moonglow::themes_dir`).
+    themes_dir: Option<&'a std::path::Path>,
+}
+
+/// What Appearance asks the window for, done after the page is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeAsk {
+    SaveAs,
+    OpenFolder,
+}
+
+fn theme_ask_id() -> egui::Id {
+    egui::Id::unique("options-theme-ask")
+}
+
+/// The themes folder as Appearance last looked at it: when (egui's
+/// clock), its files, and what the chosen one says (its problems, or the
+/// text under 4.5:1).
+#[derive(Clone, Debug)]
+struct ThemesSeen {
+    at: f64,
+    chosen: Option<String>,
+    files: Vec<mg_uikit::user_theme::ThemeEntry>,
+    read: Option<Result<Vec<mg_uikit::user_theme::LowContrast>, String>>,
+}
+
+fn themes_seen_id() -> egui::Id {
+    egui::Id::unique("options-themes-seen")
+}
+
+/// The themes folder's files and the chosen file's report: looked at
+/// again about once a second while the page shows (a file saved or
+/// changed meanwhile shows), and at once when the choice changes.
+fn themes_seen(ui: &Ui, dir: Option<&std::path::Path>, chosen: Option<&str>) -> ThemesSeen {
+    let now = ui.input(|i| i.time);
+    let seen = ui.data(|d| d.get_temp::<ThemesSeen>(themes_seen_id()));
+    if let Some(s) = seen.filter(|s| {
+        (now - s.at).abs() < mg_uikit::user_theme::LOOK_EVERY && s.chosen.as_deref() == chosen
+    }) {
+        return s;
+    }
+    let files = dir.map(mg_uikit::user_theme::list).unwrap_or_default();
+    let read = chosen.zip(dir).map(|(file, dir)| match mg_uikit::user_theme::read(dir, file) {
+        Ok(p) => Ok(mg_uikit::user_theme::low_contrast(&p.theme.tokens)),
+        Err(e) => Err(e.problem.to_string()),
+    });
+    let s = ThemesSeen { at: now, chosen: chosen.map(str::to_owned), files, read };
+    ui.data_mut(|d| d.insert_temp(themes_seen_id(), s.clone()));
+    s
+}
+
+/// What Options › Appearance › Theme offers: Dark, Light, then each theme
+/// file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThemePick {
+    Dark,
+    Light,
+    File(String),
+}
+
+/// Options › Appearance › Theme: the list (Dark, Light, then each theme
+/// file in the folder by its name), what the chosen file says (its text
+/// under 4.5:1, or why it does not read), Save Theme As, and Open Themes
+/// Folder.
+fn theme_choice(ui: &mut Ui, draft: &mut OptionsDraft, dir: Option<&std::path::Path>) {
+    let seen = themes_seen(ui, dir, draft.theme_file.as_deref());
+    let name_of = |file: &str| {
+        seen.files.iter().find(|e| e.file == file).map_or_else(
+            || format!("{file} (not found)"),
+            |e| {
+                // (Two files of one name told apart by their files.)
+                let twins = seen.files.iter().filter(|o| o.name == e.name).count() > 1;
+                if twins { format!("{} ({})", e.name, e.file) } else { e.name.clone() }
+            },
+        )
+    };
+    let mut pick = match (&draft.theme_file, draft.light_theme) {
+        (Some(file), _) => ThemePick::File(file.clone()),
+        (None, false) => ThemePick::Dark,
+        (None, true) => ThemePick::Light,
+    };
+    let was = pick.clone();
+    let shown = |p: &ThemePick| match p {
+        ThemePick::Dark => "Dark".to_owned(),
+        ThemePick::Light => "Light".to_owned(),
+        ThemePick::File(file) => name_of(file),
+    };
+    labelled(ui, LABEL_W, "Theme", |ui| {
+        let mut offered = vec![ThemePick::Dark, ThemePick::Light];
+        offered.extend(seen.files.iter().map(|e| ThemePick::File(e.file.clone())));
+        let r = crate::widgets::dropdown("theme")
+            .width(180.0)
+            .selected_text(shown(&pick))
+            .show_with(
+                ui,
+                &mut pick,
+                || offered.clone(),
+                |ui, current| {
+                    for p in &offered {
+                        if ui.add(egui::Button::selectable(*current == *p, shown(p))).clicked() {
+                            *current = p.clone();
+                        }
+                    }
+                },
+            )
+            .on_hover_text("The colors of the interface (set when you choose OK)");
+        say_name(&r, "Theme");
+    });
+    if pick != was {
+        match &pick {
+            ThemePick::Dark => (draft.theme_file, draft.light_theme) = (None, false),
+            ThemePick::Light => (draft.theme_file, draft.light_theme) = (None, true),
+            ThemePick::File(file) => {
+                // (Its base kept with it: the theme shown where the file
+                // is not there, and what an older Moonglow shows.)
+                let base = seen.files.iter().find(|e| e.file == *file).and_then(|e| e.base);
+                if let Some(base) = base {
+                    draft.light_theme = base == mg_uikit::Theme::Light;
+                }
+                draft.theme_file = Some(file.clone());
+            }
+        }
+    }
+    // What the chosen file says: why it does not read, or its text that
+    // is hard to read (it is used all the same).
+    if draft.theme_file.is_some() {
+        let report = themes_seen(ui, dir, draft.theme_file.as_deref()).read;
+        let warn = mg_uikit::tokens(ui.ctx()).warn;
+        under_label(ui, LABEL_W, |ui| {
+            ui.vertical(|ui| match report {
+                Some(Err(problem)) => {
+                    let base = if draft.light_theme { "Light" } else { "Dark" };
+                    ui.colored_label(
+                        warn,
+                        format!(
+                            "This file does not read ({problem}). Moonglow uses the {base} theme."
+                        ),
+                    );
+                }
+                Some(Ok(low)) if !low.is_empty() => {
+                    ui.colored_label(warn, "Some text is under 4.5:1 contrast:");
+                    for l in &low {
+                        ui.weak(format!("{} on {}: {:.1}:1", l.text, l.surface, l.ratio));
+                    }
+                }
+                _ => {}
+            });
+        });
+    }
+    under_label(ui, LABEL_W, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .button("Save Theme As…")
+                .on_hover_text("Write the theme in use to a file, to change and choose here")
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(theme_ask_id(), ThemeAsk::SaveAs));
+            }
+            if ui
+                .button("Open Themes Folder")
+                .on_hover_text("Show the folder of the theme files")
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(theme_ask_id(), ThemeAsk::OpenFolder));
+            }
+        });
+    });
+}
+
 /// The General page's section `s` ([`GENERAL_SECTIONS`]).
 fn general_section(
     ui: &mut Ui,
     draft: &mut OptionsDraft,
     s: usize,
+    game: Option<&mg_rules::GameData>,
     drawing_with: Option<&str>,
     passes_over: &[wgpu::Backend],
+    looks: Looks<'_>,
 ) {
     let heading = GENERAL_SECTIONS[s];
     if s != 0 {
@@ -2394,8 +2822,11 @@ fn general_section(
             );
             ui.check_box(&mut draft.tree_follows_tabs, "Show the tab chosen in the module tree")
                 .on_hover_text("Mark the tab in front's resource in the module tree");
-            ui.check_box(&mut draft.area_names, "List areas and blueprints by name")
-                .on_hover_text("List them in the module tree by name rather than ResRef");
+            ui.check_box(&mut draft.area_names, "List areas by name").on_hover_text(
+                "List areas by name rather than ResRef in the module tree, tabs, and area lists",
+            );
+            ui.check_box(&mut draft.blueprint_names, "List blueprints by name")
+                .on_hover_text("List blueprints in the module tree by name rather than ResRef");
             ui.check_box(&mut draft.name_resrefs, "Show ResRefs beside names").on_hover_text(
                 "Show a ResRef after each name, dimmed in the module tree, Name (resref) in \
                      the palettes",
@@ -2422,6 +2853,15 @@ fn general_section(
                 .on_hover_text(
                     "Show armor and cloak models and icons on a woman's body. Off, a man's.",
                 );
+            if let Some(game) = game {
+                labelled(ui, LABEL_W, "Show armor on", |ui| {
+                    let kept = (&mut draft.armor_race, &mut draft.armor_phenotype);
+                    // (One under the other: the columns are narrow.)
+                    ui.vertical(|ui| {
+                        crate::worn::body_lists(ui, game, draft.armor_on_woman, kept);
+                    });
+                });
+            }
             ui.check_box(
                 &mut draft.appearance_portrait,
                 "Set a creature's portrait with its appearance",
@@ -2463,14 +2903,14 @@ fn general_section(
                     );
                 say_name(&r, "Interface size");
             });
-            under_label(ui, LABEL_W, |ui| ui.check_box(&mut draft.light_theme, "Light theme"));
+            theme_choice(ui, draft, looks.themes_dir);
             under_label(ui, LABEL_W, |ui| {
                 ui.check_box(&mut draft.smooth_scrolling, "Smooth scrolling")
                     .on_hover_text("Ease the mouse wheel's scrolling and jumps over a moment")
             });
             under_label(ui, LABEL_W, |ui| {
                 ui.check_box(&mut draft.colored_icons, "Colored icons").on_hover_text(
-                    "Give each object kind its own color in the module tree, Outliner and palette.",
+                    "Give each object kind its own color in the module tree, Outliner, and palette.",
                 )
             });
             graphics_backend(ui, draft, drawing_with, passes_over);
@@ -2824,6 +3264,7 @@ mod tests {
         (d.name_resrefs, d.palette_cr, d.light_theme) = (true, false, true);
         (d.tree_tags, d.appearance_portrait, d.tree_extensions) = (true, true, true);
         d.armor_on_woman = true;
+        (d.armor_race, d.armor_phenotype) = (Some(1), 2);
         d.script_templates = " /tmp/templates ".into();
         d.scratch_dir = "/tmp/scratch".into();
         d.nwsync_upload = " rsync -a {part} h:/srv/ ".into();
@@ -2837,6 +3278,13 @@ mod tests {
         assert!(t.no_symbol_tips && !OptionsDraft::from_settings(&t).symbol_tips, "and kept");
         assert!(t.build_on_save && t.minimize_on_test && t.auto_compile && t.debug_info);
         assert!(t.area_names && !s.area_names, "areas by ResRef unless asked");
+        assert!(!t.blueprints_by_name() && !s.blueprints_by_name(), "areas alone");
+        // (Each alone: blueprints by name, areas by ResRef.)
+        let mut e = OptionsDraft::from_settings(&s);
+        e.blueprint_names = true;
+        let u = e.apply(&s);
+        assert!(!u.area_names && u.blueprints_by_name(), "blueprints alone");
+        assert!(OptionsDraft::from_settings(&u).blueprint_names, "and kept");
         assert!(t.categories_by_name && !s.categories_by_name, "the palette's order unless asked");
         assert!(t.drag_windows_anywhere && !s.drag_windows_anywhere, "by the tab bar unless asked");
         assert_eq!((t.ui_scale, s.ui_scale), (Some(125), None), "the usual size unless asked");
@@ -2847,6 +3295,9 @@ mod tests {
         assert!(t.appearance_portrait && !s.appearance_portrait, "the portrait kept unless asked");
         assert!(t.armor_on_woman && !s.armor_on_woman, "on a man unless asked");
         assert!(OptionsDraft::from_settings(&t).armor_on_woman, "and kept");
+        assert_eq!((t.armor_race, t.armor_phenotype), (Some(1), 2));
+        assert_eq!((s.armor_race, s.armor_phenotype), (None, 0), "a human unless asked");
+        assert_eq!(OptionsDraft::from_settings(&t).armor_race, Some(1));
         use crate::settings::GraphicsBackend;
         assert_eq!(s.graphics_backend, GraphicsBackend::Automatic, "Automatic unless asked");
         d.graphics_backend = GraphicsBackend::Direct3d12;

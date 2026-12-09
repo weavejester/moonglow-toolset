@@ -41,7 +41,10 @@ pub use creature::{
     CREATURE_LIGHT_NODE, CREATURE_LIGHT_OFFSET, CROSSBOW_OVERLAY, CreatureLook, TORCH_OVERLAY,
     creature, creature_look, dressed_look, item_light,
 };
-pub use item::{armor_part, ground_turn, item, item_on, item_placed};
+pub use item::{
+    MissingModel, Wearer, armor_part, armor_part_worn, ground_turn, item, item_on, item_placed,
+    item_worn, missing_models,
+};
 pub use look::{DressedLook, ITEM_SCOPES, ItemLook, LightProperty, VisualTransform, slot};
 pub use object::{
     PLACEABLE_DEFAULT_ENV_MAP, PLACEABLE_LIGHT_MODEL, door, placeable, placeable_light,
@@ -57,6 +60,9 @@ pub enum PreviewError {
     NoRow { table: &'static str, row: i64 },
     #[error("no model {0}")]
     NoModel(String),
+    /// What is worn has no model made for the body it is shown on.
+    #[error("No model made for this body: {0}")]
+    NoneForBody(String),
     /// The object's appearance names no usable model
     /// ([`mg_rules::appearance`], as Verify and the Properties judge it).
     #[error("{0}")]
@@ -90,6 +96,10 @@ pub struct Part {
     pub scale: f32,
     /// Textures to use instead of the model's (lower case, from → to).
     pub textures: BTreeMap<String, String>,
+    /// The object's texture replacements (lower case, old → new:
+    /// [`replaced`]), drawn as the game draws them
+    /// (`mg_render::Instance::replaced`).
+    pub replaced: BTreeMap<String, String>,
     /// PLT colours by layer: skin, hair, metal 1 and 2, cloth 1 and 2,
     /// leather 1 and 2, tattoo 1 and 2.
     pub colors: Option<[u8; 10]>,
@@ -127,6 +137,7 @@ impl Part {
             attach: None,
             scale: 1.0,
             textures: BTreeMap::new(),
+            replaced: BTreeMap::new(),
             colors: None,
             env_map: None,
             env_map_default: false,
@@ -291,7 +302,10 @@ pub(crate) fn replaced_name<'a>(replace: &'a [(String, String)], asked: &'a str)
 /// `ReplaceObjectTexture` and `ReplaceObjectAnimation`, saved as
 /// `TextureReplace` and `AnimationReplace`) applied to its preview: each
 /// model's texture of an old name drawn with the new one, a PLT's too
-/// (drawn plainly, as the client draws a creature's head replaced), and
+/// (drawn plainly, as the client draws a creature's head replaced), as the
+/// game draws a replacement on a mesh with a material
+/// ([`Part::replaced`], `mg_render::Instance::replaced`: GitHub issue 59),
+/// and
 /// the idle animation replaced (the whole list kept in
 /// [`Preview::animation_replace`] for whatever else it plays). A
 /// creature's reach its body, not what it wears or holds ([`Part::item`]: in the client neither the field nor
@@ -324,9 +338,10 @@ pub fn replaced(game: &GameData, mut p: Preview, object: &Struct) -> Preview {
         .collect();
     for part in std::iter::once(&mut p.base).chain(p.parts.iter_mut().filter(|p| !p.item)) {
         for (old, new) in &textures {
-            // An empty new name restores the original.
-            if !new.is_empty() {
-                part.textures.entry(old.clone()).or_insert_with(|| new.clone());
+            // An empty new name restores the original. (A name the part
+            // already draws another way, as its own PLT, kept so.)
+            if !new.is_empty() && !part.textures.contains_key(old) {
+                part.replaced.entry(old.clone()).or_insert_with(|| new.clone());
             }
         }
     }
@@ -441,6 +456,21 @@ pub fn of_object_remembered(
     of_object_with(game, kind, object, items, shown, Some(remembered))
 }
 
+/// [`of_object`] of an object on its own ([`Shown::Alone`]), an item's
+/// armor or cloak on `wearer`'s body ([`item_worn`]).
+pub fn of_object_worn(
+    game: &GameData,
+    kind: mg_rules::ObjectKind,
+    object: &Struct,
+    items: &dyn Fn(ResRef) -> Option<mg_gff::Gff>,
+    wearer: &Wearer,
+) -> Option<Result<Preview, PreviewError>> {
+    if kind != mg_rules::ObjectKind::Item {
+        return of_object(game, kind, object, items, Shown::default());
+    }
+    Some(item_worn(game, object, wearer).map(|p| finished(game, kind, p, object)))
+}
+
 /// [`of_object`], with what a walk over many objects remembers of the
 /// models it has read ([`Remembered`]).
 pub(crate) fn of_object_with(
@@ -459,23 +489,33 @@ pub(crate) fn of_object_with(
             Shown::Alone { female } => item_on(game, object, female),
             Shown::Placed => item_placed(game, object),
         },
-        K::Placeable => placeable(game, object),
+        K::Placeable => object::placeable_with(game, object, remembered),
         K::Waypoint => waypoint(game, object),
         K::Store => store(game),
         K::Sound => sound(game, object),
         K::Encounter | K::Trigger => return None,
     };
-    Some(preview.map(|p| {
-        let p = replaced(game, p, object);
-        // (A static placeable is baked into the tiles as made: nothing set
-        // on it shows in the client, The Domains of Dread's trial of
-        // 2026-11-06.)
-        if kind == K::Placeable && !mg_rules::tint::takes_tint(object) {
-            return p;
-        }
-        let p = shader_params(p, object);
-        if kind == K::Placeable { tinted(p, object) } else { p }
-    }))
+    Some(preview.map(|p| finished(game, kind, p, object)))
+}
+
+/// An object's preview with what is set on the object itself: its
+/// replacements, its shader parameters, a placeable's tint.
+fn finished(
+    game: &GameData,
+    kind: mg_rules::ObjectKind,
+    preview: Preview,
+    object: &Struct,
+) -> Preview {
+    let placeable = kind == mg_rules::ObjectKind::Placeable;
+    let p = replaced(game, preview, object);
+    // (A static placeable is baked into the tiles as made: nothing set
+    // on it shows in the client, The Domains of Dread's trial of
+    // 2026-11-06.)
+    if placeable && !mg_rules::tint::takes_tint(object) {
+        return p;
+    }
+    let p = shader_params(p, object);
+    if placeable { tinted(p, object) } else { p }
 }
 
 /// The preview with the shader parameters saved on the object
@@ -565,6 +605,8 @@ pub struct Remembered {
     helmets: std::cell::RefCell<std::collections::HashMap<String, BTreeMap<String, String>>>,
     /// [`Lookup::bitmaps`]' answers.
     bitmaps: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>>,
+    /// [`placeable_light`]'s answer: the same for every lit placeable.
+    placeable_light: std::cell::OnceCell<PreviewLight>,
 }
 
 /// Resources the builders look up.
@@ -795,7 +837,7 @@ mod tests {
         // A PLT's fallback stays.
         p.base.textures.insert("restored".into(), "fallback".into());
         let p = replaced(&listed_game(&[("mg_new", ResType::TGA)]), p, &o);
-        assert_eq!(p.base.textures.get("plc_chest1").map(String::as_str), Some("mg_new"));
+        assert_eq!(p.base.replaced.get("plc_chest1").map(String::as_str), Some("mg_new"));
         assert_eq!(p.base.textures.get("restored").map(String::as_str), Some("fallback"));
         assert_eq!(p.idle.as_deref(), Some("mg_idle"));
         // The whole list kept, for what else it plays: the first of a name
@@ -847,7 +889,7 @@ mod tests {
         p.parts.push(Part::new("pmh0_head001"));
         p.parts.push(Part { item: true, ..Part::new("helm_001") });
         let p = replaced(&listed_game(&[("mgred", ResType::TGA)]), p, &o);
-        let new = |part: &Part, old: &str| part.textures.get(old).cloned();
+        let new = |part: &Part, old: &str| part.replaced.get(old).cloned();
         assert_eq!(new(&p.parts[0], "pmh0_head001").as_deref(), Some("mgred"), "the head");
         assert_eq!(new(&p.parts[1], "helm_001"), None, "the helmet");
     }
@@ -877,7 +919,7 @@ mod tests {
         o.set("TextureReplace", Value::Struct(t));
         let p = replaced(&game, Preview::model("plc_box"), &o);
         let got: Vec<_> =
-            news.iter().map(|n| p.base.textures.get(&format!("old_{n}")).cloned()).collect();
+            news.iter().map(|n| p.base.replaced.get(&format!("old_{n}")).cloned()).collect();
         let want = [Some("metal"), Some("skin"), Some("blue"), None, None];
         assert_eq!(got, want.map(|w| w.map(String::from)));
     }

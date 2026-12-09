@@ -665,7 +665,8 @@ pub struct HeaderOutput<R> {
     /// Where each item went, by its name, in the row's order (separators
     /// left out); after a popover unfolded into the row, its switch's and
     /// rows' names, after a joined group its buttons', each in the
-    /// group's place.
+    /// group's place. Filled only while [`record_headers`] is on (tests):
+    /// empty otherwise.
     pub places: Vec<(String, Place)>,
     /// The names of the buttons clicked (on the row or in More) and of
     /// the action rows chosen in its popovers.
@@ -690,7 +691,8 @@ impl<R> HeaderOutput<R> {
         self.clicked.iter().any(|c| c == name)
     }
 
-    /// Where the item named `name` went.
+    /// Where the item named `name` went, while [`record_headers`] is on
+    /// (tests): `None` otherwise, [`HeaderOutput::places`] being empty.
     pub fn place(&self, name: &str) -> Option<Place> {
         self.places.iter().find(|(n, _)| n == name).map(|(_, p)| *p)
     }
@@ -1256,9 +1258,22 @@ impl<'a> EditorHeader<'a> {
                                 responses.push((name, response));
                             }
                             Kind::Popover { popover, .. } if form == Place::Unfolded => {
-                                let p = popover.enabled(enabled).show_unfolded(&mut child);
+                                let (p, arrow) = popover
+                                    .enabled(enabled)
+                                    .show_unfolded_with_arrow(&mut child, is_open);
                                 changed |= p.changed;
                                 out_clicked.extend(p.clicked);
+                                // (Its arrow opens the rows the row does not
+                                // show as the header's other popovers open:
+                                // named as the popover, one open at a time.)
+                                if let Some(arrow) = arrow {
+                                    let response = arrow.response;
+                                    toggle_open(&mut open, &name, &response);
+                                    if open.as_deref() == Some(name.as_str()) {
+                                        hung = Some((arrow.popover, response.rect));
+                                    }
+                                    responses.push((name, response));
+                                }
                             }
                             Kind::Popover { popover, .. } => {
                                 let Some(b) = button else { continue };

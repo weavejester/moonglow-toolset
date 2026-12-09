@@ -97,7 +97,7 @@ fn change_every_page(h: &mut Harness<'_, Moonglow>) {
     click_in_sight(h, "Middle drag moves the view");
     page_row(h, "General").click();
     settle(h);
-    click_in_sight(h, "Light theme");
+    choose_theme(h, "Light");
     let size = (h.get_all_by_label("Interface size"))
         .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
         .unwrap();
@@ -627,6 +627,75 @@ fn verify_s_words_without_a_box_stay_in_its_field() {
     assert!(saved.contains("verify_skip:[\"tilesets\",\"tdod_tiles01.hak\"]"), "{saved}");
 }
 
+/// Options › Verify's Also leave out takes globs (GitHub issue 62): under
+/// the field, what each resource word matched among the module's
+/// resources, a word that leaves nothing out warned of, a glob that can't
+/// be read said with why, and the project's `[verify] skip` with them; a
+/// glob's `{a,b}` stays one word through OK and the settings.
+#[test]
+fn verify_s_field_says_what_each_glob_matched() {
+    use mg_core::{ResRef, ResType};
+    let mut h = harness(app_in(Mode::Tabs, Vec::new()), 1600.0, 900.0);
+    settle(&mut h);
+    h.state_mut().actions.push(mg_ui::Action::OptionsDialog);
+    settle(&mut h);
+    page_row(&h, "Verify").click();
+    settle(&mut h);
+    let key = |n: &str, t| mg_resman::ResKey::new(ResRef::from_str(n).unwrap(), t);
+    let found = &mut h.state_mut().options.as_mut().unwrap().verify_found;
+    found.resources = Some(std::sync::Arc::new((
+        vec![
+            key("ashto_256", ResType::MDL),
+            key("ashto_257", ResType::MDL),
+            key("tcn01", ResType::SET),
+            key("zcn01", ResType::SET),
+            key("helm_271", ResType::MDL),
+        ],
+        vec!["hak:cep2_core7".to_string(), "hak:cep2_tex".to_string()],
+    )));
+    found.project =
+        vec!["tilesets".into(), "helm_27?.mdl".into(), "gone_*.2da".into(), "cep2_t*.hak".into()];
+    verify_field(&h).click();
+    settle(&mut h);
+    h.event(egui::Event::Text(
+        "ASHTO_25?.mdl, [tz]cn01.set nothing_*.mdl {helm,ashto}_27*.mdl [tz.set \
+         hak:cep2_{core7,tex} gone*.hak"
+            .into(),
+    ));
+    settle(&mut h);
+    for line in [
+        "ashto_25?.mdl: 2 resources",
+        "[tz]cn01.set: 2 resources",
+        "{helm,ashto}_27*.mdl: 1 resource",
+        "helm_27?.mdl: 1 resource (from the project)",
+        "nothing_*.mdl (from Options) leaves nothing out: no resource of the module or its \
+         custom content matches it",
+        "gone_*.2da (from the project) leaves nothing out: no resource of the module or its \
+         custom content matches it",
+        "The project also leaves out: tilesets",
+        "hak:cep2_{core7,tex}: 2 haks",
+        "cep2_t*.hak: 1 hak (from the project)",
+        "gone*.hak (from Options) leaves nothing out: no hak of the module matches it",
+        "Not kept: not a glob Verify can read: [tz.set: missing ']'",
+    ] {
+        assert!(h.query_by_label(line).is_some(), "{line}");
+    }
+    // (An exact name that is there has no line.)
+    verify_field(&h).click();
+    settle(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("{helm,ashto}_27*.mdl, tcn01.set, hak:cep2_{core7,tex}".into()));
+    settle(&mut h);
+    assert!(h.query_by_label_contains("tcn01.set:").is_none());
+    assert!(h.query_by_label("{helm,ashto}_27*.mdl: 1 resource").is_some());
+    h.get_by_label("Options header").get_by_label("OK").click();
+    settle(&mut h);
+    assert_eq!(
+        h.state().settings.verify_skip,
+        ["{helm,ashto}_27*.mdl", "tcn01.set", "hak:cep2_{core7,tex}"]
+    );
+}
+
 /// Options › Test Module (GitHub issue 52): the game by default, and its
 /// command's fields only once A command of my own is chosen; the address
 /// and password only with Then start the game. Set by OK, trimmed.
@@ -795,7 +864,7 @@ fn smooth_scrolling_is_an_appearance_option_ticked_by_default() {
     assert!(ticked(&h), "ticked by default");
     assert!(mg_uikit::scrolling::is_smooth(&h.ctx), "smooth by default");
     // (In Appearance: under the theme, before the graphics backend.)
-    let theme = apart(&h, "Light theme").rect();
+    let theme = theme_dropdown(&mut h).rect();
     let row = apart(&h, "Smooth scrolling").rect();
     assert!(row.top() >= theme.bottom() && (row.left() - theme.left()).abs() < 1.0, "{row:?}");
     for on in [false, true] {

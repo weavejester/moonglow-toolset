@@ -38,12 +38,30 @@ use crate::tokens::Tokens;
 pub const BOX: f32 = 14.0;
 
 /// The tokens of a style made by [`crate::theme::style`] (its lightness
-/// says which theme).
+/// says which theme), or by [`crate::theme::style_with`] from a user
+/// theme's tokens that a context was given ([`crate::theme::apply_tokens`]
+/// keeps them: a style alone does not hold its tokens, and egui hands the
+/// style functions a style with no context). The tokens the latest
+/// `apply_tokens` on this thread wrote come first, so a theme that keeps
+/// the built-in panel and selection fills is still its own.
 pub fn tokens_of(style: &Style) -> Tokens {
-    match style.visuals.dark_mode {
+    let built_in = match style.visuals.dark_mode {
         true => Tokens::DARK,
         false => Tokens::LIGHT,
+    };
+    let made_from = |t: &Tokens| {
+        style.visuals.window_fill == t.panel && style.visuals.selection.bg_fill == t.accent_fill
+    };
+    // (The tokens this thread's window applied first: a theme that keeps
+    // the built-in panel and selection fills and changes other tokens is
+    // told from the built-in one by them alone.)
+    if let Some(t) = theme::last_applied(style.visuals.dark_mode).filter(|t| made_from(t)) {
+        return t;
     }
+    if made_from(&built_in) {
+        return built_in;
+    }
+    theme::user_tokens_of(style.visuals.dark_mode, made_from).unwrap_or(built_in)
 }
 
 /// How a check box or radio is drawn.
@@ -189,7 +207,7 @@ fn segmented_in<T: PartialEq + Copy>(
     choices: &[(T, &str, &str)],
     widths: Option<&[f32]>,
 ) -> Response {
-    let theme = theme::applied(ui.ctx());
+    let theme = theme::applied_tokens(ui.ctx());
     let group = ui.make_persistent_id(("mg-segmented", name));
     let ids: Vec<Id> = (0..choices.len()).map(|i| group.with(i)).collect();
     let mut changed = false;
@@ -238,7 +256,7 @@ fn segmented_in<T: PartialEq + Copy>(
         for (i, (choice, words, tip)) in choices.iter().enumerate() {
             let on = *value == *choice;
             let ends = (i == 0, i + 1 == choices.len());
-            let t = theme.map(|t| t.tokens());
+            let t = theme;
             let width = widths.and_then(|w| w.get(i).copied());
             let stop = i == chosen;
             let mut response = segment(ui, ids[i], t.as_ref(), on, words, ends, stop, width);
@@ -348,12 +366,22 @@ pub struct Checkbox<'a> {
     checked: &'a mut bool,
     atoms: Atoms<'a>,
     indeterminate: bool,
+    stop: bool,
 }
 
 impl<'a> Checkbox<'a> {
     /// A check box of `checked`, labeled `atoms`.
     pub fn new(checked: &'a mut bool, atoms: impl IntoAtoms<'a>) -> Self {
-        Checkbox { checked, atoms: atoms.into_atoms(), indeterminate: false }
+        Checkbox { checked, atoms: atoms.into_atoms(), indeterminate: false, stop: true }
+    }
+
+    /// Whether Tab stops at it (it does by default): a box in a list's row
+    /// is reached by the list's keys instead (Space on the row). With the
+    /// suite's look only.
+    #[inline]
+    pub fn tab_stop(mut self, stop: bool) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// A check box with no words.
@@ -382,11 +410,11 @@ impl std::fmt::Debug for Checkbox<'_> {
 
 impl Widget for Checkbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let Checkbox { checked, mut atoms, indeterminate } = self;
-        let Some(theme) = theme::applied(ui.ctx()) else {
+        let Checkbox { checked, mut atoms, indeterminate, stop } = self;
+        let Some(theme) = theme::applied_tokens(ui.ctx()) else {
             return ui.add(egui::Checkbox::new(checked, atoms).indeterminate(indeterminate));
         };
-        let t = theme.tokens();
+        let t = theme;
         let mut min_size = Vec2::splat(ui.spacing().interact_size.y);
         min_size.y = min_size.y.at_least(BOX);
         let icon_size = vec2(BOX, BOX.at_least(min_size.y));
@@ -394,7 +422,7 @@ impl Widget for Checkbox<'_> {
         atoms.push_left(Atom::custom(rect_id, icon_size));
         let text = atoms.text().map(String::from);
         let mut prepared = WidgetAtom::new(atoms)
-            .sense(Sense::click())
+            .sense(if stop { Sense::click() } else { Sense::CLICK })
             .min_size(min_size)
             .frame(egui::Frame::new())
             .allocate(ui);
@@ -478,10 +506,10 @@ impl std::fmt::Debug for RadioButton<'_> {
 impl Widget for RadioButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let RadioButton { checked, mut atoms } = self;
-        let Some(theme) = theme::applied(ui.ctx()) else {
+        let Some(theme) = theme::applied_tokens(ui.ctx()) else {
             return ui.add(egui::RadioButton::new(checked, atoms));
         };
-        let t = theme.tokens();
+        let t = theme;
         let mut min_size = Vec2::splat(ui.spacing().interact_size.y);
         min_size.y = min_size.y.at_least(BOX);
         let icon_size = vec2(BOX, BOX.at_least(min_size.y));
@@ -615,14 +643,14 @@ pub fn code_frame() -> egui::Frame {
 /// A slider in the theme (the mock's `.slider`): egui's [`egui::Slider`]
 /// (its drag, keys, value field and accessible value are egui's), drawn in
 /// a scope where its rail is an `inset` well, the part up to its thumb
-/// `accent-fill`, and its thumb ringed in `text-2` and filled
+/// `accent-fill`, and its thumb ringed in `slider-thumb-ring` (none in dark) and filled
 /// `slider-thumb`, at rest, under the pointer or held (M4's U25: at rest it
 /// had been the rail's color, egui filling both alike); [read only](read_only), quiet in
 /// `text-3` and the same under the pointer. `slider(ui, Slider::new(&mut v, 0..=100))`
 /// for `ui.add(..)`; egui's own where no theme was applied.
 pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
-    let Some(theme) = theme::applied(ui.ctx()) else { return ui.add(slider) };
-    let t = theme.tokens();
+    let Some(theme) = theme::applied_tokens(ui.ctx()) else { return ui.add(slider) };
+    let t = theme;
     let read_only = is_read_only(ui);
     ui.scope(|ui| {
         let v = ui.visuals_mut();
@@ -728,10 +756,10 @@ pub fn paint_chevron(painter: &egui::Painter, center: Pos2, turn: f32, color: Co
 /// `CollapsingState::show_toggle_button(ui, collapsing_icon)`. Egui's
 /// triangle where no theme was applied.
 pub fn collapsing_icon(ui: &mut Ui, openness: f32, response: &Response) {
-    let Some(theme) = theme::applied(ui.ctx()) else {
+    let Some(theme) = theme::applied_tokens(ui.ctx()) else {
         return egui::collapsing_header::paint_default_icon(ui, openness, response);
     };
-    let t = theme.tokens();
+    let t = theme;
     let hovered = response.hovered() || response.has_focus();
     let color = if hovered { t.text } else { t.text_3 };
     paint_chevron(ui.painter(), response.rect.center(), openness, color);
@@ -741,7 +769,7 @@ pub fn collapsing_icon(ui: &mut Ui, openness: f32, response: &Response) {
 /// down): `ComboBox::icon(combo_icon)`. Egui's triangle where no theme
 /// was applied.
 pub fn combo_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
-    let Some(theme) = theme::applied(ui.ctx()) else {
+    let Some(theme) = theme::applied_tokens(ui.ctx()) else {
         // (egui's own: a triangle pointing down.)
         let rect =
             Rect::from_center_size(rect.center(), vec2(rect.width() * 0.7, rect.height() * 0.45));
@@ -749,7 +777,7 @@ pub fn combo_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _op
         ui.painter().add(Shape::convex_polygon(points, visuals.fg_stroke.color, Stroke::NONE));
         return;
     };
-    let t = theme.tokens();
+    let t = theme;
     paint_chevron(ui.painter(), rect.center(), 1.0, t.text_2);
 }
 
@@ -987,6 +1015,43 @@ pub fn show_rows<R>(
     })
 }
 
+/// [`show_rows`] for a list inside another scroll: it keeps the wheel over
+/// it, also at its end, where it has rows out of view
+/// ([`crate::scrolling::NestedScroll`]).
+pub fn show_rows_nested<R>(
+    area: egui::ScrollArea,
+    ui: &mut Ui,
+    total: usize,
+    add: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let out = show_rows(area, ui, total, add);
+    crate::scrolling::keep_wheel(ui, &out, egui::Vec2b::new(false, true));
+    out
+}
+
+/// A list's row: the look of egui's `Button::selectable`, as wide as the
+/// room left, its words cut short where they don't fit, `selected` filled.
+/// It takes clicks but is never a Tab stop: the list it is in is one stop
+/// (the toolset's `ListKeys`), and the arrows move inside it.
+pub fn list_row(ui: &mut Ui, selected: bool, text: impl Into<egui::WidgetText>) -> Response {
+    row_with(ui, selected, text.into(), Sense::CLICK)
+}
+
+/// [`list_row`] for a list whose rows are dragged too (to reorder them,
+/// or onto something else): clicks and drags, still no Tab stop.
+pub fn list_row_drag(ui: &mut Ui, selected: bool, text: impl Into<egui::WidgetText>) -> Response {
+    row_with(ui, selected, text.into(), Sense::CLICK | Sense::DRAG)
+}
+
+fn row_with(ui: &mut Ui, selected: bool, text: egui::WidgetText, sense: Sense) -> Response {
+    let width = ui.available_width();
+    let row = egui::Button::selectable(selected, (text, Atom::grow()))
+        .min_size(vec2(width, 0.0))
+        .truncate()
+        .sense(sense);
+    ui.add(row)
+}
+
 /// The tag a [`read_only`] form's `Ui` carries.
 const READ_ONLY: &str = "mg-uikit-read-only";
 
@@ -1000,8 +1065,8 @@ const READ_ONLY: &str = "mg-uikit-read-only";
 pub fn read_only<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let info = egui::UiStackInfo::default().with_tag(READ_ONLY);
     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
-        if let Some(theme) = theme::applied(ui.ctx()) {
-            read_only_visuals(ui.visuals_mut(), &theme.tokens());
+        if let Some(theme) = theme::applied_tokens(ui.ctx()) {
+            read_only_visuals(ui.visuals_mut(), &theme);
         }
         add(ui)
     })
@@ -1043,8 +1108,8 @@ pub fn is_read_only(ui: &Ui) -> bool {
 ///   `window_fill`): the frame of each tooltip's layer.
 pub(crate) fn end_pass(ui: &mut Ui) {
     let ctx = ui.ctx();
-    let Some(theme) = theme::applied(ctx) else { return };
-    let t = theme.tokens();
+    let Some(theme) = theme::applied_tokens(ctx) else { return };
+    let t = theme;
     let style = ctx.global_style();
     focused_field_border(ctx, &t, &style);
     tooltip_fill(ctx, &t, &style);
@@ -1099,7 +1164,7 @@ fn focused_field_border(ctx: &egui::Context, t: &Tokens, style: &Style) {
     let selection = style.visuals.selection.stroke.color;
     let fills = [style.visuals.text_edit_bg_color(), style.visuals.panel_fill];
     // Path 1 (no pointer press/click/release this pass): `read_response`
-    // has zero side effects on focus or `used_ids` in egui 0.36 and yields
+    // has zero side effects on focus or `used_ids` in egui 0.37 and yields
     // the exact layer and outer rect of the focused TextEdit (including empty
     // fields and first-frame AccessKit/Tab focus).
     let pointer_acted =
@@ -1152,9 +1217,6 @@ fn focused_field_border(ctx: &egui::Context, t: &Tokens, style: &Style) {
 }
 
 fn tooltip_fill(ctx: &egui::Context, t: &Tokens, style: &Style) {
-    if !ctx.memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip)) {
-        return;
-    }
     let layers: Vec<egui::LayerId> =
         ctx.memory(|m| m.layer_ids().filter(|l| l.order == egui::Order::Tooltip).collect());
     let (fill, stroke) = (style.visuals.window_fill, style.visuals.window_stroke);
@@ -1552,5 +1614,57 @@ mod tests {
             let painter = box_painter(ui, false);
             assert!((painter.opacity() - 0.5).abs() < 1e-4, "{}", painter.opacity());
         });
+    }
+
+    /// A list's rows are no Tab stops: from a field, Tab goes to the list
+    /// (one widget, as the toolset's `ListKeys` makes it), then on to the
+    /// button after it; Shift+Tab the other way. The rows still take clicks.
+    #[test]
+    fn list_rows_are_no_tab_stops() {
+        use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
+        let list = Id::unique("the-list");
+        let clicked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = clicked.clone();
+        let mut h = Harness::builder().with_size(vec2(300.0, 300.0)).build_ui(move |ui| {
+            crate::apply(ui.ctx(), crate::Theme::Dark);
+            let _ = ui.button("Field");
+            let top = ui.cursor().min;
+            for (i, name) in ["Row one", "Row two", "Row three"].into_iter().enumerate() {
+                let r = if i == 1 {
+                    list_row_drag(ui, false, name)
+                } else {
+                    list_row(ui, i == 0, name)
+                };
+                if r.clicked() {
+                    seen.set(Some(i));
+                }
+            }
+            let shown = Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.cursor().min.y));
+            let r = ui.interact(shown, list, Sense::focusable_noninteractive());
+            r.widget_info(|| WidgetInfo::labeled(Role::List, true, "The list"));
+            let _ = ui.button("After");
+        });
+        h.run();
+        h.get_by_label("Field").focus();
+        h.run();
+        let focused = |h: &Harness<'_>| {
+            ["Field", "The list", "Row one", "Row two", "Row three", "After"]
+                .into_iter()
+                .find(|n| h.query_by_label(n).is_some_and(|w| w.accesskit_node().is_focused()))
+                .unwrap_or("none")
+        };
+        let mut stops = Vec::new();
+        for _ in 0..2 {
+            h.key_press(egui::Key::Tab);
+            h.run();
+            stops.push(focused(&h));
+        }
+        assert_eq!(stops, ["The list", "After"], "Tab: the list, then past it");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run();
+        assert_eq!(focused(&h), "The list", "Shift+Tab back to the list");
+        h.get_by_label("Row three").click();
+        h.run();
+        assert_eq!(clicked.get(), Some(2), "a row still takes a click");
     }
 }

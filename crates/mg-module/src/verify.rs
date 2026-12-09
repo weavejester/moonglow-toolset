@@ -319,6 +319,11 @@ pub fn run(
     findings.extend(doctor::talk_range(module, asked.custom_tlk, skip));
     // (The walkmesh bake's rules, rows and leftovers.)
     findings.extend(doctor::bake(module, resman, asked.codepage, skip));
+    // (The objects placed from the game's blueprints, where the project
+    // hides them.)
+    findings.extend(
+        timings.time("stock blueprints", || doctor::stock_blueprints(module, resman, skip)),
+    );
     // (The palettes' groupings, held to the palettes.)
     findings.extend(timings.time("palette groupings", || {
         doctor::palette_groups(module, resman, asked.palette_name, skip)
@@ -655,15 +660,6 @@ fn string_references(from: ResKey, source: &[u8]) -> Vec<Reference> {
 /// blueprints those name in turn (`rm`: the game, the haks and the module
 /// stacked). Kingmaker keeps its conversations and blueprints in its hak,
 /// and they run the module's scripts.
-pub fn outside_references(
-    module: &Module,
-    references: &[Reference],
-    rm: &ResMan,
-) -> Vec<Reference> {
-    let script_strings = module_script_strings(module);
-    outside_references_with_strings(module, references, rm, &script_strings)
-}
-
 fn outside_references_with_strings(
     module: &Module,
     references: &[Reference],
@@ -716,7 +712,7 @@ fn outside_references_with_strings(
 /// names ([`unused_of`]'s `also`): the scripts the game's tables run
 /// ([`table_scripts_in`]), those the module's described tables name
 /// ([`described_scripts`]) and what the module reaches outside it names
-/// ([`outside_references`]), by `rm` (the game, the haks and the module
+/// (`outside_references_with_strings`), by `rm` (the game, the haks and the module
 /// stacked).
 pub fn also_used(module: &Module, references: &[Reference], rm: &ResMan) -> Vec<Reference> {
     let script_strings = module_script_strings(module);

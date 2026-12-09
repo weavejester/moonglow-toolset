@@ -49,6 +49,7 @@ pub mod light_maker;
 pub mod lighting;
 mod list_keys;
 mod manual;
+mod menu;
 mod minimap;
 mod minimap_export;
 mod model_textures;
@@ -72,6 +73,7 @@ pub mod nui_names {
         BUILD, BUILD_STATE, EXPORT, HOW_TO_OPEN, IMPORT, INTERACT, NUI_HEADER, PAGE, RESET, VIEW,
     };
 }
+pub mod open_in_viewer;
 pub mod open_tabs;
 pub mod pipelines_kept;
 /// NUI windows drawn off the screen: `mg nui render` and `mg nui layout`.
@@ -80,6 +82,8 @@ pub mod nui_render {
         Area, Element, Error, Layout, Look, Options, Picture, Window, layout, render,
     };
 }
+mod destination;
+pub mod layers;
 pub mod nwsync_content_view;
 pub mod nwsync_view;
 mod options;
@@ -87,14 +91,17 @@ mod outliner;
 mod outside;
 pub mod paint_mode;
 pub mod palette_categories;
+pub mod palette_delete;
 pub mod palette_view;
 pub mod param_sets;
 pub mod plugin_events;
 pub mod plugin_kinds;
+mod plugin_pages;
 pub mod plugins;
 pub mod prefabs;
 pub mod problems;
 mod project_commands;
+pub mod project_fields;
 pub mod properties_panel;
 pub mod quick_open;
 pub mod recovery;
@@ -104,6 +111,7 @@ mod report_table;
 mod ro_gff;
 pub mod row_copy;
 pub mod saved;
+pub mod script_field;
 mod script_layout;
 pub mod script_nav;
 mod script_panels;
@@ -119,6 +127,7 @@ mod shown_path;
 mod side_doc;
 mod sky_picker;
 pub mod store_wizard;
+pub mod swaps;
 pub mod table_view;
 mod tabs;
 pub mod tag_clash;
@@ -175,6 +184,7 @@ pub mod var_sets;
 mod welcome;
 pub mod widgets;
 pub mod wizards;
+mod worn;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -382,6 +392,9 @@ pub enum Action {
         kind: mg_area::ObjectKind,
         index: usize,
     },
+    /// Open in Moonglow Viewer: the item's scratch folder written and the
+    /// Viewer started on it (`open_in_viewer::open`).
+    OpenInViewer(model_view::Source),
     Export(ExportDraft),
     ImportDialog,
     /// File › Import Files…: files picked, into Import Resources.
@@ -437,6 +450,10 @@ pub enum Action {
         /// The values of the fields of the panel it is run from, by field
         /// id (`ctx.values`; API 0.9): empty from anywhere else.
         values: std::collections::BTreeMap<String, serde_json::Value>,
+        /// From a page of Properties (API 0.15): its `ctx.open`, what the
+        /// page shows (the first, and each of several edited together),
+        /// not what is in front. `None` from anywhere else.
+        open: Option<(mg_plugin::Selected, Vec<mg_plugin::Selected>)>,
     },
     /// Runs a plugin's exporter, importer or wizard (API 0.6), or shows
     /// its panel (or, shown, closes it).
@@ -621,6 +638,9 @@ pub enum Action {
     DeleteResource(ResKey),
     /// Deletes resources of the module, as one step.
     DeleteResources(Vec<ResKey>),
+    /// Deletes resources of the module and the objects placed from the
+    /// blueprints among them (but in areas read-only here), as one step.
+    DeleteResourcesAndInstances(Vec<ResKey>),
     /// Renames a blueprint (and points its editor at the new name).
     RenameBlueprint {
         from: ResKey,
@@ -811,7 +831,51 @@ impl Log {
     }
 }
 
+/// The places of the module's haks as last found for plugins
+/// (`Moonglow::plugin_haks`).
+#[derive(Debug, Clone)]
+pub(crate) struct HakPlacesKept {
+    pub(crate) at: std::time::Instant,
+    pub(crate) haks: Vec<String>,
+    pub(crate) held: Vec<String>,
+    pub(crate) places: Vec<mg_module::game_data::HakPlace>,
+}
+
 /// The application.
+/// [`Moonglow::theme`] of these settings and theme file.
+pub(crate) fn theme_of(
+    settings: &Settings,
+    watch: &mg_uikit::user_theme::Watch,
+) -> mg_uikit::Theme {
+    if settings.theme_file.is_some()
+        && let Some(base) = watch.base()
+    {
+        return base;
+    }
+    match settings.light_theme {
+        true => mg_uikit::Theme::Light,
+        false => mg_uikit::Theme::Dark,
+    }
+}
+
+/// The theme in use as a theme file writes it (Save Theme As): the theme
+/// file's where one is chosen and reads, else the built-in theme.
+pub(crate) fn theme_in_use(
+    settings: &Settings,
+    watch: &mg_uikit::user_theme::Watch,
+) -> mg_uikit::user_theme::UserTheme {
+    match settings.theme_file.as_ref().and(watch.theme()) {
+        Some(t) => t.clone(),
+        None => mg_uikit::user_theme::UserTheme::built_in(theme_of(settings, watch)),
+    }
+}
+
+/// The folder of the user themes: `themes` in Moonglow's data folder
+/// ([`recovery::data_dir`]).
+pub fn themes_dir() -> Option<std::path::PathBuf> {
+    recovery::data_dir().map(|d| d.join("themes"))
+}
+
 pub struct Moonglow {
     pub install: Option<GameInstall>,
     /// The game data, with the open module's haks and module layered in.
@@ -918,10 +982,10 @@ pub struct Moonglow {
     /// F6 came to a conversation's panel: its first field takes the
     /// keyboard's focus as it is drawn (M4's U14).
     pub(crate) dialog_panel_focus: Option<palette_view::Keys>,
-    /// The height a conversation's Conversation panel's rows took as it
-    /// was drawn last in a section of its own: its section's least height
+    /// The heights each conversation's Conversation panel's rows took as
+    /// they were drawn last in a section of their own: its section's least height
     /// (`dialog_view::conversation_least`, M4's U14 review).
-    pub(crate) dialog_conversation_height: f32,
+    pub(crate) dialog_conversation_heights: HashMap<ResKey, f32>,
     /// The New Conversation window's name.
     pub new_dialog: Option<String>,
     /// Where the New Conversation window's conversation goes when made from
@@ -973,6 +1037,11 @@ pub struct Moonglow {
     pub typed: talk_typed::TypedState,
     /// The haks layered into the game data, as the module listed them.
     pub(crate) haks_layered: Vec<String>,
+    /// Where the module's haks were last found, for plugins'
+    /// `ctx.module:haks()` (`plugin_haks`): when, for which haks and
+    /// NWSync content, and the places. A panel's refresh, a layer and an
+    /// at-once event read it, never the disk, within its few seconds.
+    pub(crate) hak_places: std::cell::RefCell<Option<HakPlacesKept>>,
     /// Changes to the game data asked for while something else still read
     /// it, made once it is free ([`Moonglow::make_waiting_game_changes`]),
     /// and whether the log has said so.
@@ -1000,6 +1069,11 @@ pub struct Moonglow {
     /// The 2DAs open in the table editor.
     pub tables: Vec<table_view::TableDoc>,
     pub(crate) next_table: u32,
+    /// The 2DA tables' bookmarked rows, kept for the session alone (never
+    /// in the settings): by what each table is kept by
+    /// (`table_view::bookmarks_key`), so a table closed and opened again
+    /// in the same run has them again.
+    pub(crate) table_bookmarks: std::collections::HashMap<String, Vec<usize>>,
     /// The Open 2DA window.
     pub open_table: Option<table_view::OpenTable>,
     pub(crate) next_hak: u32,
@@ -1217,6 +1291,11 @@ pub struct Moonglow {
     pub model_views: HashMap<model_view::Source, model_view::ModelView>,
     /// The Palette Categories window, when open.
     pub palette_categories: Option<palette_categories::PaletteCategories>,
+    /// The palette's Delete Category question (the category holds the
+    /// module's blueprints).
+    pub palette_category_delete: Option<palette_categories::DeleteCategory>,
+    /// Palette Categories' New Palette window.
+    pub palette_new: Option<palette_categories::NewPaletteWindow>,
     /// The areas' names as last read (Options › General: Show areas by
     /// name).
     pub(crate) area_names: tree::AreaNames,
@@ -1228,6 +1307,9 @@ pub struct Moonglow {
     pub area_views: HashMap<mg_core::ResRef, area_view::AreaView>,
     /// The Adjust Location window.
     pub adjust: Option<area_tools::AdjustLocation>,
+    /// The scale a creature's Properties are being given by their slider,
+    /// shown in the area's view before it is let go.
+    pub(crate) scaling: Option<area_tools::Scaling>,
     /// Custom Light… (`light_maker`), while it is open.
     pub light_draft: Option<light_maker::LightDraft>,
     /// The area editor's tool sections' own state (M4's U29: a tool opened
@@ -1312,6 +1394,10 @@ pub struct Moonglow {
     pub area_focus: Option<(mg_core::ResRef, mg_area::ObjectKind, usize)>,
     /// The area whose view goes to the start location when next drawn.
     pub(crate) start_focus: Option<mg_core::ResRef>,
+    /// The area whose view selects the start location when next drawn
+    /// (the module tree's Start Location row, its tab not open), and
+    /// whether Adjust Location opens for it then.
+    pub(crate) start_pick: Option<(mg_core::ResRef, bool)>,
     /// The References tab.
     pub references: references::References,
     /// The text field typed in since it got the keyboard: Undo and Redo
@@ -1339,6 +1425,10 @@ pub struct Moonglow {
     /// Where the game's shaders, compiled, are kept from one session to the
     /// next (in the user's cache folder); `None`: compiled each session.
     pub shader_cache_dir: Option<PathBuf>,
+    /// Open in Moonglow Viewer: where the Viewer is looked for, what was
+    /// found, and where the scratch folders go (the window gives it the
+    /// machine's environment and the cache folder; tests their own).
+    pub viewer: open_in_viewer::ViewerLink,
     /// Where each module's pipelines of the game's programs are kept, to
     /// be made again as it opens (a file a module, in the user's cache
     /// folder: [`pipelines_kept`]); `None`: not kept.
@@ -1348,6 +1438,9 @@ pub struct Moonglow {
     pub rename: Option<references::RenameDraft>,
     /// The Placeable Gallery, while it is open.
     pub placeable_gallery: Option<appearance_gallery::Gallery>,
+    /// The textures of the row the Appearance Gallery's panel shows, read
+    /// once for it on a thread of their own.
+    pub(crate) gallery_textures: appearance_gallery::TexturesCache,
     /// The Copy window (Edit Copy, the module tree's Copy…).
     pub copy_as: Option<copy_as::CopyDraft>,
     /// The Duplicate Tags window: tags a paste or a copy put on more than
@@ -1356,6 +1449,9 @@ pub struct Moonglow {
     /// The module's tags, area by area, for the paste's and Setup Store's
     /// checks ([`tag_clash::view`]).
     pub(crate) tag_cache: mg_module::tags::TagCache,
+    /// The module's doors, triggers and waypoints as transitions see them
+    /// (Go to Destination), kept until the module changes.
+    pub(crate) destination_links: Option<std::sync::Arc<destination::Links>>,
     /// The Builder Code window (Edit › Builder Code…): the code typed.
     pub builder_code: Option<builder_code::Draft>,
     /// The script editor's code navigation and errors as you type.
@@ -1392,6 +1488,12 @@ pub struct Moonglow {
     pub model_export: Option<model_view::ModelExport>,
     /// The Update Instances window.
     pub update_draft: Option<bulk::UpdateDraft>,
+    /// The palette's Delete Blueprint window (objects are placed from
+    /// the blueprints).
+    pub palette_delete: Option<palette_delete::DeleteDraft>,
+    /// The objects placed from the blueprints a Delete window asks about,
+    /// for those blueprints and the module as it was (identity, revision).
+    pub(crate) delete_found: Option<(Vec<ResKey>, (u64, u64), palette_delete::Found)>,
     /// The Edit Areas Together window: the areas being chosen.
     pub(crate) area_chooser: Option<area_props::AreaChooser>,
     /// Find and Replace Text's form and the strings it found (Search
@@ -1459,6 +1561,16 @@ pub struct Moonglow {
     pub var_preview: Vec<(ResKey, mg_edit::GffPath, Vec<mg_gff::Struct>)>,
     pub(crate) var_preview_next: Vec<(ResKey, mg_edit::GffPath, Vec<mg_gff::Struct>)>,
     pub picker: Option<widgets::Picker>,
+    /// Select Resource for a script field, or Save Resource for an
+    /// untitled script, while it is open (`script_field`).
+    pub script_picker: Option<script_field::ScriptPicker>,
+    /// The script drop lists' names, and what they were made from.
+    pub(crate) script_names: Option<script_field::NamesKept>,
+    /// The untitled scripts being edited: what each one's Save fills.
+    pub(crate) untitled: HashMap<ResKey, script_field::Untitled>,
+    /// A game's or a hak's script Edit was clicked for, while its
+    /// warning is asked (`script_field`).
+    pub game_script_ask: Option<ResKey>,
     /// Resources chosen in the picker, by the field that asked.
     pub(crate) picked: HashMap<egui::Id, mg_core::ResRef>,
     /// Resources open in read-only viewers, parsed once.
@@ -1468,6 +1580,10 @@ pub struct Moonglow {
     /// the OK of looks alone): once an OK, never while it is open, never
     /// at Cancel, Escape or its ×. For the tests.
     pub(crate) options_applied: usize,
+    /// The game's folders and language another window saved, last asked
+    /// to be read ([`Moonglow::take_settings`]): asked once, not again at
+    /// each save while the reload waits or was refused.
+    game_taken: Option<GameSettings>,
     /// The pass in which an area view last had something in hand (a
     /// brush, a paste, a drag, a terrain tool): Escape is its then.
     pub(crate) area_tool_at: u64,
@@ -1604,6 +1720,9 @@ pub struct Moonglow {
     pub(crate) tree_objects_anchor: Option<tree::Anchor>,
     /// The area view's selection as the module tree last saw it.
     pub(crate) tree_seen_selection: Option<(mg_core::ResRef, Vec<tree::Placed>)>,
+    /// The area whose view had the start location selected, as the module
+    /// tree last saw it (`tree::follow_selection`).
+    pub(crate) tree_seen_start: Option<mg_core::ResRef>,
     /// Objects to select in an area's view once it is open (the module
     /// tree's Go To on several).
     pub(crate) area_select: Option<(mg_core::ResRef, Vec<tree::Placed>)>,
@@ -1799,9 +1918,25 @@ pub struct Moonglow {
     /// Jobs run while the window keeps drawing (the application turns
     /// this on); off, starting a job waits for it, as tests want.
     pub background_jobs: bool,
+    /// The area views keep the picture they have, not drawn again, while
+    /// a project's command holds the module's haks closed
+    /// (`release_haks`): drawn without them, an area on a hak's tileset
+    /// showed its grid alone until the command ended. Read again when the
+    /// haks are opened again (`hold_areas_end`).
+    pub(crate) areas_held: bool,
+    /// How long the window waits for what reads the game data on a thread
+    /// to let go of it ([`RELEASE_WAIT`]; the tests' own).
+    #[doc(hidden)]
+    pub release_wait: std::time::Duration,
     /// How many times a module was opened or closed: a job on the module
     /// knows the one it began on (`jobs`; M4's U28 review).
     pub(crate) modules_opened: u64,
+    /// The folder of the user themes (Options › Appearance › Theme): `themes`
+    /// in Moonglow's data folder ([`recovery::data_dir`]); the tests' own.
+    pub themes_dir: Option<std::path::PathBuf>,
+    /// The theme file in use (`Settings::theme_file`), read again when it
+    /// changes on disk.
+    pub(crate) theme_watch: mg_uikit::user_theme::Watch,
 }
 
 impl std::fmt::Debug for Moonglow {
@@ -1895,7 +2030,7 @@ impl Moonglow {
             dialog_clip: None,
             dialog_search_forward: None,
             dialog_panel_focus: None,
-            dialog_conversation_height: 0.0,
+            dialog_conversation_heights: HashMap::new(),
             new_dialog: None,
             new_dialog_for: None,
             script_tools: script_tools::ScriptTools::default(),
@@ -1906,6 +2041,10 @@ impl Moonglow {
             nui_checks_forward: Vec::new(),
             nui_widened: HashMap::new(),
             script_save_as: None,
+            script_picker: None,
+            script_names: None,
+            untitled: HashMap::new(),
+            game_script_ask: None,
             new_script: None,
             script_wizard: None,
             viewport: None,
@@ -1915,6 +2054,7 @@ impl Moonglow {
             talk_view: Default::default(),
             game_talk: None,
             haks_layered: Vec::new(),
+            hak_places: Default::default(),
             game_waits: GameWaits::default(),
             game_waits_told: false,
             keymap: Default::default(),
@@ -1927,6 +2067,7 @@ impl Moonglow {
             next_hak: 0,
             tables: Vec::new(),
             next_table: 0,
+            table_bookmarks: Default::default(),
             open_table: None,
             hak_list: Default::default(),
             suggested_hak: None,
@@ -1997,6 +2138,8 @@ impl Moonglow {
             test_checked: None,
             model_views: HashMap::new(),
             palette_categories: None,
+            palette_category_delete: None,
+            palette_new: None,
             area_names: Default::default(),
             area_contents: Default::default(),
             area_views: HashMap::new(),
@@ -2008,6 +2151,7 @@ impl Moonglow {
             find_instance: None,
             area_focus: None,
             start_focus: None,
+            start_pick: None,
             references: Default::default(),
             text_typed: None,
             command_after_text: None,
@@ -2017,19 +2161,24 @@ impl Moonglow {
             open_tabs_dir: None,
             open_tabs: Default::default(),
             shader_cache_dir: None,
+            viewer: Default::default(),
             pipelines_dir: None,
             pipelines_kept: Default::default(),
             rename: None,
             copy_as: None,
             tag_clash: None,
             tag_cache: Default::default(),
+            destination_links: None,
             builder_code: None,
             placeable_gallery: None,
+            gallery_textures: Default::default(),
             script_nav: Default::default(),
             prefab_save: None,
             waypoint_tags: Default::default(),
             lights_kept: Default::default(),
             update_draft: None,
+            palette_delete: None,
+            delete_found: None,
             export_dir: None,
             model_export: None,
             open_models: Vec::new(),
@@ -2092,6 +2241,7 @@ impl Moonglow {
             picked: HashMap::new(),
             viewed: HashMap::new(),
             options_applied: 0,
+            game_taken: None,
             area_tool_at: 0,
             load_order: 0,
             tlk_generation: 0,
@@ -2131,8 +2281,10 @@ impl Moonglow {
             tree_objects: None,
             tree_objects_anchor: None,
             tree_seen_selection: None,
+            tree_seen_start: None,
             area_select: None,
             area_adjust: None,
+            scaling: None,
             tree_cursor: None,
             tree_cursor_moved: false,
             tree_fold: None,
@@ -2204,16 +2356,53 @@ impl Moonglow {
             quick_open: Default::default(),
             job: None,
             background_jobs: false,
+            areas_held: false,
+            release_wait: RELEASE_WAIT,
             modules_opened: 0,
+            themes_dir: themes_dir(),
+            theme_watch: Default::default(),
         }
     }
 
-    /// The theme the window wears: Options › General › Light theme's
-    /// choice (dark unless chosen), applied each frame.
+    /// The theme the window wears: Options › Appearance › Theme's choice
+    /// (dark unless chosen), applied each frame. For a theme file, its
+    /// base (its tokens are [`Moonglow::user_theme`]'s); where the file
+    /// does not read, the base it says, else the one kept with the choice.
     pub fn theme(&self) -> mg_uikit::Theme {
-        match self.settings.light_theme {
-            true => mg_uikit::Theme::Light,
-            false => mg_uikit::Theme::Dark,
+        theme_of(&self.settings, &self.theme_watch)
+    }
+
+    /// The theme file in use, where one is chosen and reads.
+    pub fn user_theme(&self) -> Option<&mg_uikit::user_theme::UserTheme> {
+        self.settings.theme_file.as_ref()?;
+        self.theme_watch.theme()
+    }
+
+    /// Follows the theme file chosen (`Settings::theme_file`): read when it
+    /// is chosen, and again when it changes on disk (looked at about once a
+    /// second, only while a file is in use). What a read says wrong goes to
+    /// the log, with its line.
+    fn follow_theme_file(&mut self, ctx: &egui::Context) {
+        let Some(file) = self.settings.theme_file.as_deref() else {
+            self.theme_watch.follow(None, None, 0.0);
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let read = self.theme_watch.follow(self.themes_dir.as_deref(), Some(file), now);
+        // (Looked at again in a second, also in a window left alone.)
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            mg_uikit::user_theme::LOOK_EVERY,
+        ));
+        let Some(read) = read else { return };
+        for w in &read.warnings {
+            self.log.warn(format!("The theme file {}, {w}", read.file));
+        }
+        if let Some(e) = read.error {
+            let base = self.theme().name();
+            self.log.error(format!(
+                "The theme file {} does not read ({e}). Moonglow uses the {base} theme.",
+                read.file
+            ));
         }
     }
 
@@ -2293,6 +2482,7 @@ impl Moonglow {
         // (From the start, so that it has a module opened at once.)
         trace::set(trace::wanted(!settings.no_debug_log));
         app.settings = settings;
+        app.find_viewer();
         app
     }
 
@@ -2363,8 +2553,8 @@ impl Moonglow {
         }
         // (A color being picked, as the windows asked in the frame before.)
         self.var_preview = std::mem::take(&mut self.var_preview_next);
-        let female = self.settings.armor_on_woman;
-        self.thumbnails.begin_frame(self.ws.as_ref(), female);
+        let wearer = self.wearer();
+        self.thumbnails.begin_frame(self.ws.as_ref(), wearer);
         images::forget_changed(
             &mut self.pictures,
             &self.palettes,
@@ -2492,12 +2682,16 @@ impl Moonglow {
         // (The open module's pipelines of the game's programs, made again
         // as it opens, and kept for the next session.)
         self.keep_pipelines();
-        // The suite's look (mg-uikit), in Options › General › Light theme's
-        // choice (dark unless chosen). Cheap once applied; it also gives
+        // The suite's look (mg-uikit), in Options › Appearance › Theme's
+        // choice (dark unless chosen; a theme file's tokens on its base). Cheap once applied; it also gives
         // the scroll bars that are always there, with room of their own
         // (egui's float over the content and show only under the pointer,
         // so a list gave no sign that there was more of it).
-        mg_uikit::apply(ui.ctx(), self.theme());
+        self.follow_theme_file(ui.ctx());
+        match self.user_theme() {
+            Some(user) => mg_uikit::apply_user(ui.ctx(), user),
+            None => mg_uikit::apply(ui.ctx(), self.theme()),
+        }
         // (egui's own resize corner off: the windows and the resizable
         // dialogs paint the boards' grip, `mg_uikit::paint_resize_grip`,
         // where egui's three strokes in the frame's color were.)
@@ -2580,7 +2774,10 @@ impl Moonglow {
         self.make_waiting_game_changes(ui.ctx());
         updates::frame(self, ui.ctx());
         self.next_plugin_event();
+        project_commands::on_open_frame(self);
+        project_commands::view_wait_frame(self, ui.ctx());
         self.panels_frame(ui.ctx());
+        self.layers_frame(ui.ctx());
         // (Before the Top Bar's menus and buttons, which are drawn before
         // the editor: they see the keys it had.)
         script_view::undo_target(self, ui.ctx());
@@ -2738,6 +2935,9 @@ impl Moonglow {
                 // end for Split Editor; the windows' keep both.)
                 DockArea::new(&mut dock)
                     .style(mg_uikit::dock::doc_tabs_style(ui))
+                    // (A floating window's bars in `title-bar`, a step
+                    // above its body; the docked ones keep `bar`.)
+                    .window_style(mg_uikit::dock::window_style(ui))
                     .show_close_buttons(false)
                     .main_surface_end_room(tabs::SPLIT_ROOM)
                     // (A window's tabs end before Maximize, and a window
@@ -2855,7 +3055,10 @@ impl Moonglow {
         script_nav::rename_window(self, ui.ctx());
         prefabs::save_window(self, ui.ctx());
         palette_categories::window(self, ui.ctx());
+        palette_categories::delete_window(self, ui.ctx());
+        palette_categories::new_window(self, ui.ctx());
         bulk::update_window(self, ui.ctx());
+        palette_delete::window(self, ui.ctx());
         side_doc::closing_window(self, ui.ctx());
         table_view::open_table_ui(self, ui.ctx());
         hak_view::adding_window(self, ui.ctx());
@@ -2941,75 +3144,73 @@ impl Moonglow {
         if !trace::on() {
             return;
         }
-        if trace::on() {
-            trace::changed_key(
-                "graphics",
-                &(self.render_info.as_deref(), self.graphics_choice.as_deref()),
-                || {
-                    let info = self.render_info.as_deref().unwrap_or("none");
-                    match &self.graphics_choice {
-                        Some(why) => format!("{info}; taken by {why}"),
-                        None => info.to_string(),
-                    }
-                },
-            );
-            let s = &self.settings;
-            let settings_key = (
-                s.game_root.as_deref(),
-                s.user_dir.as_deref(),
-                s.user_dir_this_run.as_deref(),
-                s.no_last_area,
+        trace::changed_key(
+            "graphics",
+            &(self.render_info.as_deref(), self.graphics_choice.as_deref()),
+            || {
+                let info = self.render_info.as_deref().unwrap_or("none");
+                match &self.graphics_choice {
+                    Some(why) => format!("{info}; taken by {why}"),
+                    None => info.to_string(),
+                }
+            },
+        );
+        let s = &self.settings;
+        let settings_key = (
+            s.game_root.as_deref(),
+            s.user_dir.as_deref(),
+            s.user_dir_this_run.as_deref(),
+            s.no_last_area,
+            s.area_names,
+            s.ui_scale,
+            s.still_objects,
+            s.unlit_areas,
+            &s.plugins_enabled,
+            self.install.as_ref().map(|i| i.root.as_path()),
+        );
+        trace::changed_key("settings", &settings_key, || {
+            format!(
+                "game {:?}, user folder {:?} (this run {:?}), last area {}, areas by name \
+                     {}, scale {:?}, still objects {}, unlit {}, plugins {:?}; install {:?}",
+                s.game_root,
+                s.user_dir,
+                s.user_dir_this_run,
+                !s.no_last_area,
                 s.area_names,
                 s.ui_scale,
                 s.still_objects,
                 s.unlit_areas,
-                &s.plugins_enabled,
-                self.install.as_ref().map(|i| i.root.as_path()),
-            );
-            trace::changed_key("settings", &settings_key, || {
-                format!(
-                    "game {:?}, user folder {:?} (this run {:?}), last area {}, areas by name \
-                     {}, scale {:?}, still objects {}, unlit {}, plugins {:?}; install {:?}",
-                    s.game_root,
-                    s.user_dir,
-                    s.user_dir_this_run,
-                    !s.no_last_area,
-                    s.area_names,
-                    s.ui_scale,
-                    s.still_objects,
-                    s.unlit_areas,
-                    s.plugins_enabled,
-                    self.install.as_ref().map(|i| i.root.clone()),
-                )
-            });
-            let r = ui.ctx().content_rect();
-            let window_key = (
-                [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()],
-                ui.ctx().pixels_per_point().to_bits(),
-                ui.ctx().zoom_factor().to_bits(),
-                self.tree_width.map(f32::to_bits),
-                self.dock_width.map(f32::to_bits),
-                self.job.as_ref().map(|j| j.title.as_str()),
+                s.plugins_enabled,
+                self.install.as_ref().map(|i| i.root.clone()),
+            )
+        });
+        let r = ui.ctx().content_rect();
+        let window_key = (
+            [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()],
+            ui.ctx().pixels_per_point().to_bits(),
+            ui.ctx().zoom_factor().to_bits(),
+            self.tree_width.map(f32::to_bits),
+            self.dock_width.map(f32::to_bits),
+            self.job.as_ref().map(|j| j.title.as_str()),
+            self.module_path(),
+            self.game.is_some(),
+            self.viewport.is_some(),
+        );
+        trace::changed_key("window", &window_key, || {
+            format!(
+                "{:?}, {} points per pixel, zoom {}; tree {:?} wide, panes {:?} wide; job \
+                     {:?}; module {:?}; game data {}; 3D viewport {}",
+                ui.ctx().content_rect(),
+                ui.ctx().pixels_per_point(),
+                ui.ctx().zoom_factor(),
+                self.tree_width,
+                self.dock_width,
+                self.job.as_ref().map(|j| j.title.clone()),
                 self.module_path(),
                 self.game.is_some(),
                 self.viewport.is_some(),
-            );
-            trace::changed_key("window", &window_key, || {
-                format!(
-                    "{:?}, {} points per pixel, zoom {}; tree {:?} wide, panes {:?} wide; job \
-                     {:?}; module {:?}; game data {}; 3D viewport {}",
-                    ui.ctx().content_rect(),
-                    ui.ctx().pixels_per_point(),
-                    ui.ctx().zoom_factor(),
-                    self.tree_width,
-                    self.dock_width,
-                    self.job.as_ref().map(|j| j.title.clone()),
-                    self.module_path(),
-                    self.game.is_some(),
-                    self.viewport.is_some(),
-                )
-            });
-        }
+            )
+        });
     }
 
     /// The panes and their tabs, for the debug log: each pane's surface
@@ -3328,7 +3529,7 @@ impl Moonglow {
 
     /// Notes where the user put an editor (a tab seen in another place
     /// than the frame before), for the next of its kind: a window of its
-    /// own where that is not where its kind opens anyway (As Tabs: Eject,
+    /// own where that is not where its kind opens anyway (As Tabs: Move to New Window,
     /// or a tab dragged out), a group of the editor area otherwise. In As
     /// Tabs mode, where editors live among the groups, a docked place is
     /// kept only for a tab the user moved by hand (dragged, or by Split
@@ -3827,12 +4028,14 @@ impl Moonglow {
         self.settings.bookmarks_panel_height = None;
         self.settings.columns_panel_height = None;
         self.settings.layers_panel_height = None;
-        // (The Areas group's well fitted again.)
-        self.settings.areas_height = settings::AreasHeight::Fit;
+        // (The Areas group opened out again.)
+        self.settings.areas_height = settings::AreasHeight::default();
         // (The Outliner unfolded again.)
         self.settings.outliner_folded = false;
         // (The groups under the areas shown again.)
         self.settings.areas_alone = false;
+        // (Tile Properties whole with All Tiles on.)
+        self.settings.all_tiles_expanded = false;
         self.settings.parts_panel_height = None;
         self.settings.types_panel_height = None;
         self.settings.factions_panel_height = None;
@@ -4472,7 +4675,9 @@ impl Moonglow {
                 toggle = Some(tab.clone());
             }
             if let Some(pop_at) = pop_at {
-                let pop_btn = mg_uikit::IconButton::new(icons::POP_IN, "Pop In").icon_only(true);
+                let pop_btn = mg_uikit::IconButton::new(icons::POP_IN, "Pop In")
+                    .icon_only(true)
+                    .on_title_bar();
                 let popped = ui
                     .scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(pop_at), |ui| {
                         ui.set_clip_rect(pop_at.expand(1.0));
@@ -4485,7 +4690,9 @@ impl Moonglow {
                     pop_in = Some(tab.clone());
                 }
             }
-            let min_btn = mg_uikit::IconButton::new(icons::MINIMIZE, "Minimize").icon_only(true);
+            let min_btn = mg_uikit::IconButton::new(icons::MINIMIZE, "Minimize")
+                .icon_only(true)
+                .on_title_bar();
             let minimized = ui
                 .scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(min_at), |ui| {
                     ui.set_clip_rect(min_at.expand(1.0));
@@ -4504,7 +4711,7 @@ impl Moonglow {
             };
             // (Registered after the bar: it takes its clicks.)
             let icon = if maximized { icons::RESTORE } else { icons::MAXIMIZE };
-            let button = mg_uikit::IconButton::new(icon, label).icon_only(true);
+            let button = mg_uikit::IconButton::new(icon, label).icon_only(true).on_title_bar();
             let pressed = ui
                 .scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(at), |ui| {
                     // (Its window's own layer, over the main window: not
@@ -5068,7 +5275,11 @@ impl Moonglow {
                     }
                 }
                 let remembered = m.location.as_ref().map(|l| l.path().to_path_buf());
+                let on_open = m.project_file.on_open.clone();
                 self.use_module(m);
+                // (The project's `[commands] on_open`: once the opening is
+                // done, `project_commands::on_open_frame`.)
+                self.project_commands.on_open = on_open;
                 self.take_project_warnings();
                 self.log_project_file(false, false);
                 let path = remembered.as_deref().unwrap_or(path);
@@ -5201,6 +5412,8 @@ impl Moonglow {
     /// viewers show them anew.
     fn load_order_changed(&mut self) {
         self.load_order += 1;
+        // (The haks' places for plugins, a hak written or moved, found anew.)
+        *self.hak_places.borrow_mut() = None;
         self.nui_assets.invalidate();
         self.browser.stale = true;
         self.browser.table_views.clear();
@@ -5362,20 +5575,30 @@ impl Moonglow {
     /// Whether closing the module now would lose work: unsaved edits, or a
     /// new module never saved.
     pub fn has_unsaved_work(&self) -> bool {
-        self.ws.as_ref().is_some_and(|ws| ws.is_modified() || ws.module.location.is_none())
-            || self.scripts.values().any(|b| b.is_dirty())
-            || self.talk.as_ref().is_some_and(|t| t.is_dirty() && t.editable())
-            || self.side_unsaved()
+        self.module_unsaved() || self.side_unsaved()
     }
 
     /// Whether the only unsaved work is in editors beside the module (a
     /// hak, a table or a tileset of its own file).
     fn only_side_unsaved(&self) -> bool {
-        let module =
-            self.ws.as_ref().is_some_and(|ws| ws.is_modified() || ws.module.location.is_none())
-                || self.scripts.values().any(|b| b.is_dirty())
-                || self.talk.as_ref().is_some_and(|t| t.is_dirty() && t.editable());
-        !module && self.side_unsaved()
+        !self.module_unsaved() && self.side_unsaved()
+    }
+
+    /// Whether the module itself has unsaved work: what its recovery copy
+    /// holds ([`Moonglow::module_edited`]), a new module never saved, or
+    /// an editable talk table changed.
+    fn module_unsaved(&self) -> bool {
+        self.module_edited()
+            || self.ws.as_ref().is_some_and(|ws| ws.module.location.is_none())
+            || self.talk.as_ref().is_some_and(|t| t.is_dirty() && t.editable())
+    }
+
+    /// Whether the module is changed from what is saved, as its recovery
+    /// copy holds it: edits, and text typed in its scripts' editors (an
+    /// untitled script's is not the module's).
+    pub(crate) fn module_edited(&self) -> bool {
+        self.ws.as_ref().is_some_and(|ws| ws.is_modified())
+            || self.scripts.values().any(|b| b.module_dirty())
     }
 
     /// Asks of each editor beside the module with unsaved changes whether
@@ -5384,8 +5607,11 @@ impl Moonglow {
     /// (`side_doc::closing_window`; Cancel drops it). With none to ask
     /// of, `then` now.
     fn ask_side_docs(&mut self, then: Action) {
-        let tabs: Vec<Tab> =
+        let mut tabs: Vec<Tab> =
             self.side_docs().filter(|d| d.has_unsaved()).map(|d| d.tab()).collect();
+        // (An untitled script typed in: asked of too, as the module's Save
+        // does not save it.)
+        tabs.extend(self.untitled_unsaved().map(Tab::Script));
         for tab in &tabs {
             self.may_close_side(tab);
         }
@@ -5561,6 +5787,13 @@ impl Moonglow {
         self.forget_recovery();
         self.let_go_of_module_job();
         self.ws = None;
+        // (The plugins' Status Bar lines were the module's. A new map, not
+        // the old one emptied: a job of this module still running holds
+        // the old one, and what it sets now shows nowhere.)
+        self.plugins.statuses = Default::default();
+        self.project_commands.on_open = None;
+        self.project_commands.forget_view_wait();
+        *self.hak_places.borrow_mut() = None;
         // (Quick Open's build of the load order gives up; with no game data
         // there is nothing of it to keep.)
         self.quick_open.index.give_up_build();
@@ -5579,6 +5812,7 @@ impl Moonglow {
         self.scripts.clear();
         // (The module's own 2DAs too: kept, the next module's Save would
         // write them into it, and it would look changed from the start.)
+        table_view::keep_all_bookmarks(self);
         self.tables.retain(|d| d.home != table_view::Home::Module);
         // (`nwscript.nss` too: Options' reload closes the module, and
         // another install has its own.)
@@ -5635,6 +5869,8 @@ impl Moonglow {
         self.new_script = None;
         self.script_save_as = None;
         self.update_draft = None;
+        self.palette_delete = None;
+        self.delete_found = None;
         self.area_chooser = None;
         self.publish = None;
         self.attach = None;
@@ -5663,6 +5899,7 @@ impl Moonglow {
         self.tree_objects = None;
         self.tree_objects_anchor = None;
         self.tree_seen_selection = None;
+        self.tree_seen_start = None;
         self.tree_cursor = None;
         self.tree_cursor_moved = false;
         self.tree_fold = None;
@@ -6154,6 +6391,7 @@ impl Moonglow {
             Action::ExportConversations { keys, format } => self.export_conversations(keys, format),
             Action::ExportAreaFiles(area) => model_view::export_area_files(self, area),
             Action::ExportObject { area, kind, index } => self.run_export_object(area, kind, index),
+            Action::OpenInViewer(source) => open_in_viewer::open(self, &source),
             Action::FinishPluginApply => self.finish_plugin_apply(),
             Action::FinishImport => self.finish_import(),
             Action::ApplySaveFix { plugin, label, cmd, then } => {
@@ -6192,13 +6430,29 @@ impl Moonglow {
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                // And the project's.
+                // What Verify's Also leave out is found among, and the
+                // project's own leave-outs.
+                if let Some(ws) = &self.ws {
+                    draft.verify_found.project = ws.module.project_file.verify_skip.clone();
+                    draft.verify_found.resources = self.game.as_ref().map(|g| {
+                        let rm = &g.resman;
+                        std::sync::Arc::new((
+                            mg_module::doctor::custom_keys(rm),
+                            mg_module::doctor::custom_labels(rm),
+                        ))
+                    });
+                }
+                // And the project's commands.
                 let project = project_commands::commands(self).map(|(_, c)| c);
                 project_commands::register_keys(&mut draft.keymap, &project.unwrap_or_default());
                 draft.project_commands = project_commands::key_rows(self);
                 self.options = Some(draft);
             }
-            Action::ApplyOptions(draft) => self.apply_options(*draft),
+            Action::ApplyOptions(draft) => {
+                self.apply_options(*draft);
+                // (The Viewer looked for again, with the path OK set.)
+                self.find_viewer();
+            }
             Action::Save => {
                 if !self.refuse_save_under_hak()
                     && !claims::hold_save(self, Action::Save)
@@ -6504,8 +6758,9 @@ impl Moonglow {
             Action::EditScript { name, condition } => self.edit_script(name, condition),
             Action::DeleteDialog(k) => self.confirm_delete = Some(vec![k]),
             Action::DeleteChosenDialog(keys) => self.confirm_delete = Some(keys),
-            Action::DeleteResource(k) => self.delete_resources(&[k]),
-            Action::DeleteResources(keys) => self.delete_resources(&keys),
+            Action::DeleteResource(k) => self.delete_resources(&[k], false),
+            Action::DeleteResources(keys) => self.delete_resources(&keys, false),
+            Action::DeleteResourcesAndInstances(keys) => self.delete_resources(&keys, true),
             Action::CompileScripts => self.compile_scripts(),
             Action::CompileModels => self.compile_models(),
             Action::Verify => self.verify(),
@@ -6532,8 +6787,8 @@ impl Moonglow {
                 _ => self.export_minimaps(areas, notes),
             },
             Action::StaticPlaceables(areas) => self.static_placeables(&areas),
-            Action::RunPluginCommand { plugin, command, selected, values } => {
-                self.run_plugin_command_with(&plugin, &command, selected, values);
+            Action::RunPluginCommand { plugin, command, selected, values, open } => {
+                self.run_plugin_command_open(&plugin, &command, selected, values, open);
             }
             Action::RunPluginEntry { kind, plugin, id } => {
                 self.run_plugin_entry(kind, &plugin, &id);
@@ -6763,7 +7018,7 @@ impl Moonglow {
             return Vec::new();
         }
         let mut edits = Vec::new();
-        for (key, buf) in self.scripts.iter_mut().filter(|(_, b)| b.is_dirty()) {
+        for (key, buf) in self.scripts.iter_mut().filter(|(_, b)| b.module_dirty()) {
             edits.push(mg_edit::Edit::SetResource { key: *key, data: Some(buf.mark_saved()) });
             if let Some(w) = buf.unwritable(*key) {
                 self.log.warn(w);
@@ -7635,6 +7890,9 @@ impl Moonglow {
     /// refreshes what was shown from them. Asked for (Tools › Reload
     /// Resources), it says when nothing changed.
     pub fn reload_resources(&mut self, asked: bool) {
+        // (A hak written meanwhile: its size and time for plugins found
+        // anew, even where the game data is busy or nothing it reads changed.)
+        *self.hak_places.borrow_mut() = None;
         if !self.game_free_for(|w| w.reload = Some(asked || w.reload == Some(true))) {
             return;
         }
@@ -7669,11 +7927,18 @@ impl Moonglow {
     /// The 3D views' targets let go of, with egui's textures that show
     /// them (which held them on the GPU after the views were gone).
     fn let_go_of_view_targets(&mut self) {
+        self.let_go_of_area_targets();
         let Some(vp) = &mut self.viewport else { return };
-        for view in self.area_views.values_mut() {
+        for view in self.model_views.values_mut() {
             view.let_go_of_targets(vp);
         }
-        for view in self.model_views.values_mut() {
+    }
+
+    /// The area views' pictures' targets let go of (not while they are
+    /// held: [`Moonglow::areas_held`]).
+    fn let_go_of_area_targets(&mut self) {
+        let Some(vp) = self.viewport.as_mut().filter(|_| !self.areas_held) else { return };
+        for view in self.area_views.values_mut() {
             view.let_go_of_targets(vp);
         }
     }
@@ -7700,8 +7965,10 @@ impl Moonglow {
         self.let_go_of_view_targets();
         self.model_views.clear();
         self.forget_drawn_textures();
-        for view in self.area_views.values_mut() {
-            view.reload();
+        if !self.areas_held {
+            for view in self.area_views.values_mut() {
+                view.reload();
+            }
         }
         self.load_order_changed();
     }
@@ -7714,8 +7981,10 @@ impl Moonglow {
         if let Some(vp) = self.viewport.as_mut() {
             vp.renderer.clear_textures();
         }
-        for view in self.area_views.values_mut() {
-            view.redraw_picture();
+        if !self.areas_held {
+            for view in self.area_views.values_mut() {
+                view.redraw_picture();
+            }
         }
     }
 
@@ -7870,8 +8139,32 @@ impl Moonglow {
         };
         remove_layers(&mut game.resman, is_hak_layer);
         self.haks_layered.clear();
+        // (The window takes nothing while the command runs: the area views
+        // keep what they show, read again after.)
+        self.areas_held = true;
         self.game_data_changed();
         true
+    }
+
+    /// Whether the area views are held ([`Moonglow::areas_held`]): for
+    /// the tests.
+    #[doc(hidden)]
+    pub fn areas_held_for_tests(&self) -> bool {
+        self.areas_held
+    }
+
+    /// The area views held while a command had the haks closed
+    /// ([`Moonglow::areas_held`]) let go of their pictures and read the
+    /// area again, as the game data's change had them do.
+    pub(crate) fn hold_areas_end(&mut self) {
+        if !std::mem::take(&mut self.areas_held) {
+            return;
+        }
+        self.let_go_of_area_targets();
+        for view in self.area_views.values_mut() {
+            view.redraw_picture();
+            view.reload();
+        }
     }
 
     /// Layers the module's haks as Module Properties lists them, when the
@@ -7881,6 +8174,8 @@ impl Moonglow {
         if listed == self.haks_layered {
             return;
         }
+        // (The haks' places for plugins, found anew with the list.)
+        *self.hak_places.borrow_mut() = None;
         let baked = self.ws.as_ref().and_then(|ws| ws.module.project_file.baked_rows().ok());
         if !self.game_free_for(|w| w.layers = true) {
             return;
@@ -8309,6 +8604,7 @@ impl Moonglow {
                 command: asks.command.clone(),
                 selected,
                 values: Default::default(),
+                open: None,
             });
             return;
         }
@@ -8460,8 +8756,13 @@ impl Moonglow {
             .filter(|p| !p.manifest.checks.is_empty())
             .map(|p| (p.clone(), self.plugin_settings(p)))
             .collect();
-        // What is left out (Options › Verify).
-        let skip = mg_module::doctor::Skip::read(&self.settings.verify_skip);
+        // What is left out: Options › Verify's and the project's
+        // (`[verify] skip`).
+        let mut skip = mg_module::doctor::Skip::read(&self.settings.verify_skip);
+        if let Some(ws) = &self.ws {
+            let project = &ws.module.project_file.verify_skip;
+            skip.extend(project, mg_module::doctor::Given::Project);
+        }
         // (The shader programs that compiled kept where the views keep
         // theirs, and what was found of the haks' models beside them.)
         let cache = (self.shader_cache_dir.as_deref())
@@ -8472,6 +8773,14 @@ impl Moonglow {
             move |job| {
                 use mg_module::doctor::Group;
                 let game = job.game.as_deref()?;
+                // (Each resource word found among the module's and its
+                // custom content's resources; one that leaves nothing out
+                // is said.)
+                let mut skip = skip.clone();
+                skip.resolve(&game.resman);
+                // (As is a word of the project's that couldn't be read.)
+                let mut unmatched = job.module.project_file.verify_refused_warnings();
+                unmatched.extend(skip.unmatched_warnings());
                 // (A project's scripts compiled, in a copy, for the
                 // references: its compiled scripts are build output. A
                 // group left out isn't checked.)
@@ -8521,12 +8830,15 @@ impl Moonglow {
                     mg_edit::fix::attach_on(&job.module, Some(&game.resman), findings, &theirs);
                 let fixes = found.iter().filter_map(|f| f.fix.as_ref());
                 let guard = mg_edit::fix::Guard::new(&job.module, fixes);
-                Some((missing, found, said, left, guard))
+                Some((missing, found, said, left, unmatched, guard))
             },
             |app, made| {
-                let Some((missing, found, said, left, guard)) = made else { return };
+                let Some((missing, found, said, left, unmatched, guard)) = made else { return };
                 for (level, text) in said {
                     app.log.said(level, text);
+                }
+                for w in unmatched {
+                    app.log.warn(format!("Verify: {w}"));
                 }
                 // (The last Verify's fixes alone are offered.)
                 app.log.fixes.clear();
@@ -8543,7 +8855,7 @@ impl Moonglow {
                         LogLevel::Info => None,
                     };
                     if let Some(severity) = severity {
-                        let key = places.next();
+                        let (key, check) = places.next().unzip();
                         let at = key.map(|k| k.to_string()).unwrap_or_default();
                         let go = key.map(problems::Go::Resource);
                         // (Problems' font has no right arrow, the log's has:
@@ -8551,6 +8863,7 @@ impl Moonglow {
                         let said = text.replace(" \u{2192} ", " › ");
                         let mut p = problems::Problem::new(severity, at, said, go);
                         p.fix = fix.is_some().then_some(app.log.entries.len());
+                        p.check = check.unwrap_or_default();
                         problems.push(p);
                     }
                     if let Some(fix) = fix {
@@ -8690,6 +9003,44 @@ impl Moonglow {
             || settings.install() != self.settings.install()
     }
 
+    /// Settings another Moonglow window saved, taken in at once
+    /// ([`Settings::taking`], the owner's ruling on review 5.16's SH1).
+    /// Those that make another game install, or another language edited,
+    /// go as Options › OK takes them (the game's data read again, after
+    /// asking about unsaved work); the others are held at once.
+    pub fn take_settings(&mut self, new: Settings) {
+        let mut draft = OptionsDraft::from_settings(&new);
+        if draft.moves_game(&self.settings) || new.edit_language != self.settings.edit_language {
+            let game = game_settings(&new);
+            let asked = self.game_taken.as_ref() == Some(&game);
+            self.game_taken = Some(game);
+            let now = &self.settings;
+            let held = Settings {
+                game_root: now.game_root.clone(),
+                user_dir: now.user_dir.clone(),
+                read_workshop: now.read_workshop,
+                read_userpatch: now.read_userpatch,
+                no_nwn_aliases: now.no_nwn_aliases,
+                edit_language: now.edit_language,
+                ..new
+            };
+            draft.opened = Some(Box::new(held.clone()));
+            self.settings = held;
+            if asked {
+                return;
+            }
+            self.log.info(
+                "Another Moonglow window changed the game's folders or the language edited: \
+                 this window reads the game again",
+            );
+            self.actions.push(Action::ApplyOptions(Box::new(draft)));
+        } else {
+            self.game_taken = None;
+            self.settings = new;
+        }
+        self.options_applied += 1;
+    }
+
     /// Options › OK. The module stays open: only another game or user
     /// folder has the game's data read again, and then the module is opened
     /// again from its file (the caller has asked about unsaved work).
@@ -8722,6 +9073,9 @@ impl Moonglow {
         self.load_order_changed();
         if let Some(path) = module {
             self.open_module(&path);
+            // (Opened again by the window, not the builder: the project's
+            // `[commands] on_open` is not run for it.)
+            self.project_commands.on_open = None;
         }
     }
 
@@ -8790,6 +9144,7 @@ impl Moonglow {
         }
         // (The panels' renders hold it: stopped, to be drawn again.)
         self.plugins.stop_panels();
+        self.plugins.layers.stop();
         let Some(game) = &self.game else { return };
         if let Some(vp) = &mut self.viewport {
             vp.release_game_data();
@@ -8805,7 +9160,13 @@ impl Moonglow {
             return;
         }
         let started = std::time::Instant::now();
-        while Arc::strong_count(game) > 1 && started.elapsed() < RELEASE_WAIT {
+        // (A layer's run told to stop ends at once, or else is not waited
+        // for: the window never stands still for it.)
+        let wait = match self.plugins.layers.holding() {
+            true => std::time::Duration::from_millis(50),
+            false => self.release_wait,
+        };
+        while Arc::strong_count(game) > 1 && started.elapsed() < wait {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // (Said where it was waited for: the views let go at every edit.)
@@ -9065,7 +9426,7 @@ fn left_out(left: &[String]) -> String {
     if left.is_empty() {
         return String::new();
     }
-    format!("; left out, not checked (Options › Verify): {}", left.join(", "))
+    format!("; left out, not checked: {}", left.join(", "))
 }
 
 /// How a line of Verify's report is said.
@@ -9091,19 +9452,24 @@ pub fn verify_report(
 
 /// The resource each error and warning of [`verify_report_fixes`] is
 /// about, in its order (Problems' places): a missing reference's, where it
-/// is made; a finding's resource.
+/// is made; a finding's resource. With it, the id of the check that found
+/// it (a finding's; none of a missing reference), which Problems' filter
+/// finds.
 fn verify_places(
     missing: &[mg_module::verify::Missing],
     found: &[mg_edit::fix::Found],
-) -> Vec<ResKey> {
+) -> Vec<(ResKey, String)> {
     use mg_module::doctor::Severity;
     let missing: Vec<_> = missing.iter().filter(|m| !m.placed_from_gone_blueprint()).collect();
-    let of = |s: Severity| found.iter().filter(move |x| x.finding.severity == s);
-    let mut out: Vec<ResKey> =
-        missing.iter().filter(|m| m.is_error()).map(|m| m.reference.from).collect();
-    out.extend(of(Severity::Error).map(|x| x.finding.resource));
-    out.extend(missing.iter().filter(|m| !m.is_error()).map(|m| m.reference.from));
-    out.extend(of(Severity::Warning).map(|x| x.finding.resource));
+    let of = |s: Severity| {
+        (found.iter().filter(move |x| x.finding.severity == s))
+            .map(|x| (x.finding.resource, x.finding.check.to_string()))
+    };
+    let from = |m: &&mg_module::verify::Missing| (m.reference.from, String::new());
+    let mut out: Vec<_> = missing.iter().filter(|m| m.is_error()).map(from).collect();
+    out.extend(of(Severity::Error));
+    out.extend(missing.iter().filter(|m| !m.is_error()).map(from));
+    out.extend(of(Severity::Warning));
     out
 }
 
@@ -9253,8 +9619,51 @@ fn drawn_with_changed(was: &mg_resman::MemContainer, module: &Module) -> bool {
         })
 }
 
+/// The settings that make another game install or language edited, as
+/// [`Moonglow::take_settings`] tells them apart.
+type GameSettings = (Option<PathBuf>, Option<PathBuf>, bool, bool, bool, Option<u32>);
+
+fn game_settings(s: &Settings) -> GameSettings {
+    (
+        s.game_root.clone(),
+        s.user_dir.clone(),
+        s.read_workshop,
+        s.read_userpatch,
+        s.no_nwn_aliases,
+        s.edit_language,
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// Problems' places for Verify's lines, in their order: each finding's
+    /// resource with its check's id (Problems' filter finds it: BR57),
+    /// errors first as the lines are; a missing reference's with none.
+    #[test]
+    fn verify_places_pair_each_line_with_its_resource_and_check() {
+        use mg_module::doctor::{Finding, Severity};
+        let f = |severity, check: &'static str, resref: &str| Finding {
+            severity,
+            check: check.into(),
+            source: "module".into(),
+            resource: ResKey::parse(resref, ResType::UTP).unwrap(),
+            at: String::new(),
+            message: "wrong".into(),
+        };
+        let found: Vec<mg_edit::fix::Found> =
+            vec![f(Severity::Warning, "tag", "w_one"), f(Severity::Error, "set-model", "e_one")]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        let places = verify_places(&[], &found);
+        let lines = verify_report_fixes(&[], &found);
+        assert_eq!(places.len(), lines.len());
+        let e = ResKey::parse("e_one", ResType::UTP).unwrap();
+        let w = ResKey::parse("w_one", ResType::UTP).unwrap();
+        assert_eq!(places, [(e, "set-model".to_string()), (w, "tag".to_string())]);
+        assert!(lines[0].1.contains("e_one.utp") && lines[1].1.contains("w_one.utp"));
+    }
     use super::*;
 
     /// Where an editor opens with no place kept for its kind, in each mode
@@ -9276,7 +9685,7 @@ mod tests {
             assert_eq!(app.place_for(&Tab::Factions), default, "{mode:?}");
             assert_eq!(app.place_for(&model), Some(Place::Window), "{mode:?} {model:?}");
             // Opened in the main window, then moved to a window of its own
-            // (as Eject does).
+            // (as Move to New Window does).
             app.dock.push_to_first_leaf(Tab::Factions);
             app.remember_window_places(&ctx);
             assert!(app.settings.window_places.is_empty());

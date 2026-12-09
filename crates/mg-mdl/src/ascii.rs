@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ctrl::{self, flags};
-use crate::keywords::{LISTS, NAMED_LISTS, is_number};
+use crate::keywords::{LISTS, NAMED_LISTS, is_number, stray_node};
 use crate::{
     AabbEntry, AnimMesh, AnimMeshSets, AnimNode, Animation, Classification, Controller, Dangly,
     EMITTER_FLAGS, Emitter, Face, Light, MdlError, Mesh, MeshExtra, Model, Node, NodeKind,
@@ -93,24 +93,36 @@ pub struct Note {
 struct Line<'a> {
     number: usize,
     words: Vec<&'a str>,
-    /// The blank lines just before it (in a list of skin weights, each is
-    /// a vertex no bone moves).
+    /// The white lines since the line before it ([`is_white_row`]: in a list
+    /// of skin weights, each is a vertex no bone moves).
     blank_before: usize,
+    /// The first of them, where there are any.
+    first_blank: usize,
+}
+
+/// Whether a line holds white space and nothing else: among a skin's
+/// weights the game takes it for a row, and skips only a line whose first
+/// byte ends it (nwn-mdl-spec MDL-ASCII-050; seen in the client for spaces).
+pub(crate) fn is_white_row(line: &str) -> bool {
+    !line.is_empty() && !line.starts_with('\r') && line.trim().is_empty()
 }
 
 fn lines(text: &str) -> Vec<Line<'_>> {
-    let mut blank = 0;
+    let (mut blank, mut first) = (0, 0);
     text.lines()
         .enumerate()
         .filter_map(|(i, l)| {
-            if l.trim().is_empty() {
+            if is_white_row(l) {
                 blank += 1;
+                first = if blank == 1 { i + 1 } else { first };
+            }
+            let l = l.split('#').next().unwrap_or_default();
+            let words: Vec<&str> = l.split_whitespace().collect();
+            if words.is_empty() {
                 return None;
             }
             let blank_before = std::mem::take(&mut blank);
-            let l = l.split('#').next().unwrap_or_default();
-            let words: Vec<&str> = l.split_whitespace().collect();
-            (!words.is_empty()).then_some(Line { number: i + 1, words, blank_before })
+            Some(Line { number: i + 1, words, blank_before, first_blank: first })
         })
         .collect()
 }
@@ -218,6 +230,11 @@ fn node_block<'a>(
                 closed = true;
                 break;
             }
+            "node" if stray_node(&l.words) => {
+                let name = &n.name;
+                let said = format!("a node line inside node {name}: skipped, as the game does");
+                note(notes, l.number, said);
+            }
             "node" | "newanim" | "doneanim" | "donemodel" | "endmodelgeom" => {
                 i -= 1;
                 n.span.end = ls[i - 1].number;
@@ -249,23 +266,20 @@ fn node_block<'a>(
                         rows.push(vec![*w]);
                     }
                 }
-                // A blank line among skin weights is a vertex without any
-                // (it stays where the mesh has it): the rows after it are
-                // still the vertices after it. Unless the list has all of
-                // its rows without them: then they are only spacing.
-                let whole = k == "weights" && {
-                    let row = |l: &Line<'_>| {
-                        let first = l.words[0].to_ascii_lowercase();
-                        first != "endlist"
-                            && !crate::keywords::TOP_LEVEL.contains(&first.as_str())
-                            && !crate::keywords::known_anywhere(&first)
-                    };
-                    ls[i..].iter().take(count).take_while(|l| row(l)).count() == count
-                };
+                // A white line among skin weights is a vertex without any
+                // (it stays where the mesh has it), before the first row
+                // too and whether or not the list is short; an empty line
+                // is nothing. (Rule E, as the client draws the six cards.)
+                let (mut white, mut white_line) = (0, 0);
                 while rows.len() < count && i < ls.len() {
-                    if k == "weights" && !whole && !rows.is_empty() {
+                    if k == "weights" {
                         let room = count - rows.len();
-                        rows.extend(std::iter::repeat_n(Vec::new(), ls[i].blank_before.min(room)));
+                        let taken = ls[i].blank_before.min(room);
+                        rows.extend(std::iter::repeat_n(Vec::new(), taken));
+                        if white == 0 {
+                            white_line = ls[i].first_blank;
+                        }
+                        white += taken;
                         if rows.len() == count {
                             break;
                         }
@@ -280,6 +294,14 @@ fn node_block<'a>(
                     rows.push(ls[i].words.clone());
                     n.span.end = ls[i].number;
                     i += 1;
+                }
+                if white > 0 {
+                    let what = if white == 1 {
+                        "1 line of white space is a vertex".to_string()
+                    } else {
+                        format!("{white} lines of white space are vertices")
+                    };
+                    note(notes, white_line, format!("{k}: {what} no bone weighs"));
                 }
                 if rows.len() < count {
                     note(notes, l.number, format!("{k}: {} of {count} rows", rows.len()));
@@ -433,34 +455,61 @@ fn build_mesh(raw: &RawNode<'_>, m: &mut Mesh, notes: &mut Vec<Note>) -> SourceM
         smooth: u32,
         material: u32,
     }
-    let mut dropped = 0;
-    let faces: Vec<F> = raw
-        .list("faces")
-        .iter()
-        .filter_map(|r| {
-            let n = |i: usize| r.get(i).and_then(|w| w.parse::<f32>().ok()).map(|v| v as i64);
-            let v = [n(0)?, n(1)?, n(2)?];
-            if v.iter().any(|&x| x < 0 || x as usize >= verts.len()) {
-                dropped += 1;
-                return None;
+    let walkmesh = raw.ty == "aabb";
+    let (mut dropped, mut short) = (0, 0);
+    // A walkmesh's face past the vertices: where it is among the faces, a
+    // vertex of its own the mesh has (else the first), and its material.
+    // Its tree names its faces by number, so it is kept there with no
+    // area, after the faces are merged (it takes no part in that).
+    let mut stand_ins: Vec<(usize, usize, u32)> = Vec::new();
+    let mut faces: Vec<F> = Vec::new();
+    for r in raw.list("faces") {
+        let n = |i: usize| r.get(i).and_then(|w| w.parse::<f32>().ok()).map(|v| v as i64);
+        let material = n(7).unwrap_or(0).max(0) as u32;
+        let has = |x: i64| x >= 0 && (x as usize) < verts.len();
+        // (A row of fewer than three vertices is no face either, and keeps
+        // its place on a walkmesh as one past the vertices does.)
+        let (Some(a), Some(b), Some(c)) = (n(0), n(1), n(2)) else {
+            short += 1;
+            if walkmesh && !verts.is_empty() {
+                let on = (0..3).filter_map(n).find(|&x| has(x)).unwrap_or(0) as usize;
+                stand_ins.push((faces.len() + stand_ins.len(), on, material));
             }
-            let t = [n(4).unwrap_or(0), n(5).unwrap_or(0), n(6).unwrap_or(0)];
-            Some(F {
-                v: v.map(|x| x as usize),
-                t: t.map(|x| x.max(0) as usize),
-                smooth: n(3).unwrap_or(0) as u32,
-                material: n(7).unwrap_or(0).max(0) as u32,
-            })
-        })
-        .collect();
+            continue;
+        };
+        let v = [a, b, c];
+        if !v.iter().all(|&x| has(x)) {
+            dropped += 1;
+            if walkmesh && !verts.is_empty() {
+                let on = v.into_iter().find(|&x| has(x)).unwrap_or(0) as usize;
+                stand_ins.push((faces.len() + stand_ins.len(), on, material));
+            }
+            continue;
+        }
+        let t = [n(4).unwrap_or(0), n(5).unwrap_or(0), n(6).unwrap_or(0)];
+        faces.push(F {
+            v: v.map(|x| x as usize),
+            t: t.map(|x| x.max(0) as usize),
+            smooth: n(3).unwrap_or(0) as u32,
+            material,
+        });
+    }
+    let kept = match stand_ins.len() {
+        0 => "are left out",
+        _ => "are kept with no area, for the walkmesh's tree",
+    };
     if dropped > 0 {
         note(
             notes,
             raw.list_line("faces"),
-            format!(
-                "{dropped} faces refer to vertices past the {} given and are left out",
-                verts.len()
-            ),
+            format!("{dropped} faces refer to vertices past the {} given and {kept}", verts.len()),
+        );
+    }
+    if short > 0 {
+        note(
+            notes,
+            raw.list_line("faces"),
+            format!("{short} face rows have fewer than three vertices and {kept}"),
         );
     }
     // Normals per corner: from the file, else from the smoothing groups as
@@ -573,7 +622,6 @@ fn build_mesh(raw: &RawNode<'_>, m: &mut Mesh, notes: &mut Vec<Note>) -> SourceM
         let extra = if animmesh { v as u32 } else { extra_ids.get(v).copied().unwrap_or(0) };
         (mirrored, verts[v].map(flat), n.map(flat), uvs, color, tangent, extra)
     };
-    let walkmesh = raw.ty == "aabb";
     let mut index: HashMap<Key, u32> =
         if walkmesh { HashMap::new() } else { HashMap::with_capacity(verts.len()) };
     let mut face_keys: Vec<[Key; 3]> =
@@ -647,7 +695,33 @@ fn build_mesh(raw: &RawNode<'_>, m: &mut Mesh, notes: &mut Vec<Note>) -> SourceM
             a != b && b != c && a != c
         });
     }
-    SourceMesh { faces: faces.iter().map(|f| f.v.map(|v| v as u32)).collect(), vertices: verts }
+    let mut source_faces: Vec<[u32; 3]> = faces.iter().map(|f| f.v.map(|v| v as u32)).collect();
+    for &(at, on, material) in &stand_ins {
+        let v = match m.source.iter().position(|&s| s as usize == on) {
+            Some(v) => v as u32,
+            None => {
+                m.vertices.push(verts[on]);
+                m.normals.push([0.0, 0.0, 1.0]);
+                for (set, list) in tverts.iter().enumerate() {
+                    if !list.is_empty() {
+                        m.uvs[set].push(list.first().copied().unwrap_or([0.0, 0.0]));
+                    }
+                }
+                if has_colors {
+                    m.colors.push(colors.get(on).copied().unwrap_or([255; 4]));
+                }
+                if has_tangents {
+                    m.tangents.push(tangents[on]);
+                }
+                m.source.push(on as u32);
+                m.source_uv.push(0);
+                m.vertices.len() as u32 - 1
+            }
+        };
+        m.faces.insert(at, Face { vertices: [v; 3], material });
+        source_faces.insert(at, [on as u32; 3]);
+    }
+    SourceMesh { faces: source_faces, vertices: verts }
 }
 
 /// A geometry node, and a mesh's as its text gives it.
@@ -759,6 +833,11 @@ fn geometry_node(raw: &RawNode<'_>, notes: &mut Vec<Note>) -> (Node, Option<Sour
                 "animmesh" => MeshExtra::Anim(AnimMesh {
                     sample_period: num(p("sampleperiod").and_then(|v| v.first())),
                 }),
+                // (No tree where no face could be kept, for want of a
+                // vertex: it would name faces the mesh has not.)
+                "aabb" if m.vertices.is_empty() && !raw.list("faces").is_empty() => {
+                    MeshExtra::Aabb(Vec::new())
+                }
                 "aabb" => MeshExtra::Aabb(
                     raw.aabb
                         .iter()
@@ -1205,6 +1284,129 @@ pub(crate) fn read_with(data: &[u8], implicit_root: bool) -> Result<(Model, Sour
 mod tests {
     use super::*;
 
+    /// A walkmesh's tree names its faces by number: a face naming a vertex
+    /// past `verts` is kept in its place with no area (on a vertex of its
+    /// own the mesh has), so that each leaf still names its own face, as
+    /// it does in the compiled model. Other meshes leave it out.
+    #[test]
+    fn a_walkmesh_face_past_the_vertices_keeps_the_tree_s_numbers() {
+        let text = |faces: [&str; 3], ty: &str| {
+            format!(
+                "newmodel m\nbeginmodelgeom m\nnode dummy m\nparent NULL\nendnode\n\
+                 node {ty} floor\nparent m\nverts 5\n0 0 0\n1 0 0\n0 1 0\n2 0 0\n2 1 0\n\
+                 faces 3\n{}\n{}\n{}\naabb 0 0 0 2 1 0 -1\n0 0 0 1 1 0 0\n\
+                 1 0 0 2 1 0 -1\n1 0 0 2 1 0 1\n2 0 0 2 1 0 2\nendnode\n\
+                 endmodelgeom m\ndonemodel m\n",
+                faces[0], faces[1], faces[2]
+            )
+        };
+        let faces = ["0 1 2 1 0 0 0 1", "1 3 2 1 0 0 0 2", "3 4 2 1 0 0 0 3"];
+        let corners = |m: &Mesh, f: &Face| f.vertices.map(|v| m.vertices[v as usize]);
+        let sound = read(text(faces, "aabb").as_bytes()).unwrap();
+        let sound = sound.nodes[1].mesh().unwrap();
+        for (bad, row) in [(0, "0 9 2 1 0 0 0 1"), (2, "3 9 2 1 0 0 0 3")] {
+            let mut rows = faces;
+            rows[bad] = row;
+            let (model, map) = read_mapped(text(rows, "aabb").as_bytes()).unwrap();
+            let mesh = model.nodes[1].mesh().unwrap();
+            assert_eq!(mesh.faces.len(), 3, "face {bad}");
+            let MeshExtra::Aabb(tree) = &mesh.extra else { panic!("no tree") };
+            assert!(tree.iter().all(|e| e.face < 3), "face {bad}");
+            for (i, (f, g)) in mesh.faces.iter().zip(&sound.faces).enumerate() {
+                assert_eq!(f.material, g.material, "face {bad}: face {i}'s material");
+                if i != bad {
+                    assert_eq!(corners(mesh, f), corners(sound, g), "face {bad}: face {i}");
+                }
+            }
+            let [a, b, c] = mesh.faces[bad].vertices;
+            assert!(a == b && b == c && (a as usize) < mesh.vertices.len(), "face {bad}");
+            assert!(map.notes.iter().any(|n| n.message.contains("past the 5")), "face {bad}");
+            // Compiled, it reads back as it was read.
+            let compiled =
+                crate::compile::compile(text(rows, "aabb").as_bytes(), &Default::default());
+            let back = crate::Model::read(&compiled.unwrap().binary).unwrap();
+            let back = back.nodes[1].mesh().unwrap();
+            assert_eq!(back.faces.len(), 3, "face {bad}: compiled");
+            let MeshExtra::Aabb(tree) = &back.extra else { panic!("no tree") };
+            assert!(tree.iter().all(|e| e.face < 3), "face {bad}: compiled");
+        }
+        // A mesh that is no walkmesh leaves the face out.
+        let mut rows = faces;
+        rows[0] = "0 9 2 1 0 0 0 1";
+        let model = read(text(rows, "trimesh").as_bytes()).unwrap();
+        assert_eq!(model.nodes[1].mesh().unwrap().faces.len(), 2);
+        // A walkmesh with no vertices keeps no face, and so no tree.
+        let none = text(faces, "aabb").replace("verts 5\n0 0 0\n1 0 0\n0 1 0\n2 0 0\n2 1 0\n", "");
+        let model = read(none.as_bytes()).unwrap();
+        let mesh = model.nodes[1].mesh().unwrap();
+        assert!(mesh.faces.is_empty());
+        assert_eq!(mesh.extra, MeshExtra::Aabb(Vec::new()));
+        // And the lint says what becomes of such a face.
+        let said = crate::lint::lint(&text(rows, "aabb"));
+        assert!(said.iter().any(|d| d.message.contains("the face is kept with no area")));
+    }
+
+    /// A walkmesh's face row with fewer than three vertices (or one that
+    /// is no number) keeps its place as one past the vertices does, so
+    /// the tree's leaves still name their own faces, and a note says so.
+    /// Other meshes leave it out, with a note too.
+    #[test]
+    fn a_short_walkmesh_face_row_keeps_the_tree_s_numbers() {
+        let text = |faces: [&str; 3], ty: &str| {
+            format!(
+                "newmodel m\nbeginmodelgeom m\nnode dummy m\nparent NULL\nendnode\n\
+                 node {ty} floor\nparent m\nverts 5\n0 0 0\n1 0 0\n0 1 0\n2 0 0\n2 1 0\n\
+                 faces 3\n{}\n{}\n{}\naabb 0 0 0 2 1 0 -1\n0 0 0 1 1 0 0\n\
+                 1 0 0 2 1 0 -1\n1 0 0 2 1 0 1\n2 0 0 2 1 0 2\nendnode\n\
+                 endmodelgeom m\ndonemodel m\n",
+                faces[0], faces[1], faces[2]
+            )
+        };
+        let faces = ["0 1 2 1 0 0 0 1", "1 3 2 1 0 0 0 2", "3 4 2 1 0 0 0 3"];
+        let corners = |m: &Mesh, f: &Face| f.vertices.map(|v| m.vertices[v as usize]);
+        let sound = read(text(faces, "aabb").as_bytes()).unwrap();
+        let sound = sound.nodes[1].mesh().unwrap();
+        for (bad, row) in [(0, "0 1"), (1, "1 3 x 1 0 0 0 2"), (2, "3")] {
+            let mut rows = faces;
+            rows[bad] = row;
+            let (model, map) = read_mapped(text(rows, "aabb").as_bytes()).unwrap();
+            let mesh = model.nodes[1].mesh().unwrap();
+            assert_eq!(mesh.faces.len(), 3, "face {bad}");
+            let MeshExtra::Aabb(tree) = &mesh.extra else { panic!("no tree") };
+            assert!(tree.iter().all(|e| e.face < 3), "face {bad}");
+            for (i, (f, g)) in mesh.faces.iter().zip(&sound.faces).enumerate() {
+                if i != bad {
+                    assert_eq!(corners(mesh, f), corners(sound, g), "face {bad}: face {i}");
+                    assert_eq!(f.material, g.material, "face {bad}: face {i}'s material");
+                }
+            }
+            let [a, b, c] = mesh.faces[bad].vertices;
+            assert!(a == b && b == c && (a as usize) < mesh.vertices.len(), "face {bad}");
+            assert!(
+                map.notes.iter().any(|n| n.message.contains("fewer than three vertices")),
+                "face {bad}: {:?}",
+                map.notes
+            );
+            // Compiled, it reads back as it was read.
+            let compiled =
+                crate::compile::compile(text(rows, "aabb").as_bytes(), &Default::default());
+            let back = crate::Model::read(&compiled.unwrap().binary).unwrap();
+            let back = back.nodes[1].mesh().unwrap();
+            assert_eq!(back.faces.len(), 3, "face {bad}: compiled");
+            // And the lint says what becomes of it.
+            let said = crate::lint::lint(&text(rows, "aabb"));
+            assert!(said.iter().any(|d| d.message.contains("the face is kept with no area")));
+        }
+        // A mesh that is no walkmesh leaves the row out, and says so.
+        let mut rows = faces;
+        rows[0] = "0 1";
+        let (model, map) = read_mapped(text(rows, "trimesh").as_bytes()).unwrap();
+        assert_eq!(model.nodes[1].mesh().unwrap().faces.len(), 2);
+        assert!(map.notes.iter().any(|n| n.message.contains("fewer than three vertices")));
+        let said = crate::lint::lint(&text(rows, "trimesh"));
+        assert!(said.iter().any(|d| d.message.contains("the face is dropped")));
+    }
+
     /// A key list is as wide as its widest row and every row is filled
     /// up to it: one row of 100,000 numbers among 100,000 rows of one
     /// (400 KB of text) asked for 40 GB. A row is read to one value past
@@ -1301,19 +1503,25 @@ donemodel s
         assert_eq!(of(0), ["bone_a"]);
         assert!(of(1).is_empty(), "the blank line's vertex has no bone");
         assert_eq!(of(2), ["bone_b"], "the last keeps its own");
-        // A list with all of its rows: a blank line among them is only
-        // spacing, and each row is its vertex's, the last too; so with one
-        // short of them, ended by a keyword, the blank line is still the
-        // vertex without any.
+        // An empty line counts for nothing, and each row is its vertex's:
+        // the last too in a list with all of its rows. In one short of them
+        // the next line is taken as the last row (rule E, the client's card
+        // EM: before it, the empty line was the vertex without any).
         let spaced =
             text.replace("    \n    bone_b 1.0\n", "\n    bone_b 1.0\n    bone_a 0.5 bone_b 0.5\n");
         let short = text.replace("    \n    bone_b 1.0\n", "\n    bone_b 1.0\n  shininess 0\n");
         for (text, middle, last) in
-            [(spaced, vec!["bone_b"], vec!["bone_a", "bone_b"]), (short, vec![], vec!["bone_b"])]
+            [(spaced, vec!["bone_b"], vec!["bone_a", "bone_b"]), (short, vec!["bone_b"], vec![])]
         {
             let (m, map) = read_mapped(text.as_bytes()).unwrap();
             let notes = &map.notes;
-            assert!(notes.iter().all(|n| !n.message.contains("weights")), "{notes:?}");
+            // (Rule E: the short list's `shininess 0` is its row, whose bone
+            // the reader does not find.)
+            let no_bone = "weights: no node shininess";
+            assert!(
+                notes.iter().all(|n| !n.message.contains("weights") || n.message == no_bone),
+                "{notes:?}"
+            );
             let hide = m.nodes.iter().find(|n| n.name == "hide").unwrap();
             let NodeKind::Mesh(mesh) = &hide.kind else { panic!("a mesh") };
             let MeshExtra::Skin(skin) = &mesh.extra else { panic!("a skin") };
@@ -1323,6 +1531,212 @@ donemodel s
                 w.map(|w| m.nodes[skin.bones[w.0 as usize]].name.as_str()).collect::<Vec<_>>()
             };
             assert_eq!((of(0), of(1), of(2)), (vec!["bone_a"], middle, last));
+        }
+    }
+
+    /// A skin of `count` vertices whose weights are `rows`, with four
+    /// keyword lines after them, as the client's cards of rule E have.
+    fn weights_card(count: usize, rows: &str) -> String {
+        let verts: String = (0..count).map(|i| format!("    {i} 0 0\n")).collect();
+        let faces: String = (2..count)
+            .map(|i| format!("    {} {} {i} 1 {} {} {i} 0\n", i - 2, i - 1, i - 2, i - 1))
+            .collect();
+        format!(
+            "newmodel s\nsetsupermodel s NULL\nbeginmodelgeom s\nnode dummy s\n  parent NULL\n\
+             endnode\nnode dummy ba\n  parent s\nendnode\nnode dummy bb\n  parent s\nendnode\n\
+             node skin hide\n  parent s\n  bitmap x\n  verts {count}\n{verts}  tverts {count}\n\
+             {verts}  faces {}\n{faces}  weights {count}\n{rows}{}endnode\nendmodelgeom s\n\
+             donemodel s\n",
+            count - 2,
+            "  shininess 1\n".repeat(4),
+        )
+    }
+
+    /// A letter a vertex, in the text's order: the bone that weighs it
+    /// (`A`, `B`), `-` where none does.
+    fn weighed_by(text: &str) -> String {
+        let m = read(text.as_bytes()).unwrap();
+        let hide = m.nodes.iter().find(|n| n.name == "hide").unwrap();
+        let NodeKind::Mesh(mesh) = &hide.kind else { panic!("a mesh") };
+        let MeshExtra::Skin(skin) = &mesh.extra else { panic!("a skin") };
+        (0..mesh.source.len() as u32)
+            .map(|s| {
+                let v = mesh.source.iter().position(|&x| x == s).unwrap();
+                match skin.weights[v].iter().find(|w| w.1 > 0.0) {
+                    Some(w) if m.nodes[skin.bones[w.0 as usize]].name == "ba" => 'A',
+                    Some(_) => 'B',
+                    None => '-',
+                }
+            })
+            .collect()
+    }
+
+    /// The lines of a card, four a letter: `A` and `B` the bones' rows,
+    /// `S` a line of four spaces, `E` an empty line.
+    fn card_rows(letters: &str) -> String {
+        let row = |c| match c {
+            'A' => "    ba 1\n",
+            'B' => "    bb 1\n",
+            'S' => "    \n",
+            _ => "\n",
+        };
+        letters.chars().map(|c| row(c).repeat(4)).collect()
+    }
+
+    /// Rule E by the client's six cards and their control (client
+    /// 8193.37-17): an empty line among the weights counts for nothing, a
+    /// line of spaces is a vertex no bone weighs, and neither the list's
+    /// being short nor the line's being before the first row tells.
+    #[test]
+    fn rule_e_reads_the_clients_cards() {
+        let cards = [
+            ("BC", "ABAA", "ABAA"),
+            ("SP", "ASBA", "A-BA"),
+            ("EM", "AEBA", "ABA-"),
+            ("WS", "ASBAA", "A-BA"),
+            ("WE", "AEBAA", "ABAA"),
+            ("LS", "SBAA", "-BAA"),
+            ("LE", "EBAA", "BAA-"),
+        ];
+        let read: Vec<_> = (cards.iter())
+            .map(|(card, rows, _)| (*card, weighed_by(&weights_card(16, &card_rows(rows)))))
+            .collect();
+        let expected: Vec<_> = (cards.iter())
+            .map(|(card, _, e)| (*card, e.chars().map(|c| c.to_string().repeat(4)).collect()))
+            .collect::<Vec<(_, String)>>();
+        assert_eq!(read, expected);
+    }
+
+    /// The spec's, not seen in the client: a line whose first byte is CR
+    /// (an empty line of a CRLF text, or with a second CR) counts for
+    /// nothing, and a CRLF line of spaces is a vertex.
+    #[test]
+    fn rule_e_by_the_spec_an_empty_crlf_line_counts_for_nothing() {
+        for (rows, expected) in [
+            ("ba 1\n\nbb 1\nba 1\n", "AB"),
+            ("\nba 1\nbb 1\n", "AB"),
+            ("ba 1\n\r\nbb 1\n", "AB"),
+            ("ba 1\n    \nbb 1\n", "A-"),
+        ] {
+            let text = weights_card(3, rows).replace('\n', "\r\n");
+            assert_eq!(weighed_by(&text)[..2], *expected, "{rows:?}");
+        }
+    }
+
+    /// The spec's, not seen in the client: a line of tabs, or of tabs and
+    /// spaces, is a vertex as a line of spaces is.
+    #[test]
+    fn rule_e_by_the_spec_a_tab_line_is_a_vertex() {
+        for white in ["\t", "\t  ", "  \t"] {
+            for (rows, expected) in [
+                (format!("{white}\nba 1\nbb 1\n"), "-AB"),
+                (format!("ba 1\n{white}\nbb 1\nba 1\n"), "A-B"),
+            ] {
+                assert_eq!(weighed_by(&weights_card(3, &rows)), expected, "{rows:?}");
+            }
+        }
+    }
+
+    /// The spec's, not seen in the client: a line of spaces is a vertex
+    /// with a comment line after it or before it too. (That the comment
+    /// itself is a row, MDL-ASCII-003, Moonglow does not follow: it skips
+    /// the line, as before rule E.)
+    #[test]
+    fn rule_e_by_the_spec_a_comment_takes_no_line_of_spaces_away() {
+        for (rows, expected) in [
+            ("ba 1\n    \n# a\nbb 1\n", "A-B"),
+            ("ba 1\n# a\n    \nbb 1\n", "A-B"),
+            ("  \n  # a\n  \nbb 1\n", "--B"),
+            ("ba 1\n\n# a\nbb 1\nba 1\n", "ABA"),
+            ("ba 1\n# a\nbb 1\nba 1\n", "ABA"),
+        ] {
+            assert_eq!(weighed_by(&weights_card(3, rows)), expected, "{rows:?}");
+        }
+    }
+
+    /// Lines of spaces past the list's count, or in another list, are
+    /// nothing, and a vertex's line before a list's end counts.
+    #[test]
+    fn rule_e_stops_at_the_lists_count_and_its_end() {
+        for (rows, expected) in [
+            ("ba 1\n  \n  \n  \n  \n", "A--"),
+            ("ba 1\nbb 1\n  \nendlist\n", "AB-"),
+            ("ba 1\nbb 1\nba 1\n  \n  \nendlist\n", "ABA"),
+        ] {
+            assert_eq!(weighed_by(&weights_card(3, rows)), expected, "{rows:?}");
+        }
+        let spaced =
+            weights_card(3, "ba 1\nbb 1\nba 1\n").replace("    1 0 0\n", "  \n    1 0 0\n");
+        assert_eq!(weighed_by(&spaced), "ABA");
+        // (The vertices are their own rows', and a list white lines fill
+        // leaves the line after them to the node.)
+        for (text, texture) in [
+            (spaced, "x"),
+            (weights_card(3, "ba 1\n  \n  \n  bitmap y\n"), "y"),
+            (weights_card(3, "ba 1\n  \n  \n  \n  \n  bitmap y\n"), "y"),
+        ] {
+            let m = read(text.as_bytes()).unwrap();
+            let mesh = m.nodes.iter().find(|n| n.name == "hide").unwrap().mesh().unwrap();
+            let last = mesh.source.iter().position(|&s| s == 2).unwrap();
+            assert_eq!(mesh.vertices[last], [2.0, 0.0, 0.0]);
+            assert_eq!(mesh.textures[0].as_deref(), Some(texture), "{text}");
+        }
+    }
+
+    /// The reader says once a list, at the first such line, that white
+    /// lines were taken as vertices, and nothing of empty lines, of those
+    /// past the list's count or in another list.
+    #[test]
+    fn rule_e_is_said_once_a_list_at_its_first_white_line() {
+        let one = "weights: 1 line of white space is a vertex no bone weighs";
+        let of =
+            |n: usize| format!("weights: {n} lines of white space are vertices no bone weighs");
+        for (rows, at, said) in [
+            ("ba 1\n  \nbb 1\n", 2, Some(one.to_string())),
+            ("\t\nba 1\nbb 1\n", 1, Some(one.to_string())),
+            ("\n  \n\nba 1\n# a\n\t\n", 2, Some(of(2))),
+            ("ba 1\n# a\n  \n# b\nbb 1\n", 3, Some(one.to_string())),
+            ("\n# a\n  \n\n  \nbb 1\n", 3, Some(of(2))),
+            ("  \n  \n  \n  \n", 1, Some(of(3))),
+            ("ba 1\n\nbb 1\n\nba 1\n", 0, None),
+            ("ba 1\nbb 1\nba 1\n  \n  \n", 0, None),
+        ] {
+            for text in [weights_card(3, rows), weights_card(3, rows).replace('\n', "\r\n")] {
+                let list = text.lines().position(|l| l.starts_with("  weights")).unwrap() + 1;
+                let notes = read_mapped(text.as_bytes()).unwrap().1.notes;
+                let found: Vec<_> = (notes.into_iter())
+                    .filter(|n| n.message.contains("white space"))
+                    .map(|n| (n.line - list, n.message))
+                    .collect();
+                let expected: Vec<_> = said.iter().map(|s| (at, s.clone())).collect();
+                assert_eq!(found, expected, "{rows:?}");
+            }
+        }
+        // Two skins: each list's own lines.
+        let card = weights_card(3, "ba 1\n  \nbb 1\n");
+        let second = card.find("node skin").unwrap()..card.find("endmodelgeom").unwrap();
+        let skin = card[second.clone()].replace("skin hide", "skin hide2");
+        let text = format!("{}{skin}{}", &card[..second.end], &card[second.end..]);
+        let notes = read_mapped(text.as_bytes()).unwrap().1.notes;
+        let said: Vec<_> = notes.iter().filter(|n| n.message == one).map(|n| n.line).collect();
+        let lists = text.lines().enumerate().filter(|(_, l)| l.starts_with("  weights"));
+        assert_eq!(said, lists.map(|(i, _)| i + 3).collect::<Vec<_>>(), "{notes:?}");
+        // Another list's are nothing.
+        let spaced = card.replace("    1 0 0\n", "  \n    1 0 0\n").replace("  \nbb 1", "bb 1");
+        let notes = read_mapped(spaced.as_bytes()).unwrap().1.notes;
+        assert!(!notes.iter().any(|n| n.message.contains("white space")), "{notes:?}");
+    }
+
+    /// Cut at every byte, a card reads or is an error, and the linter has
+    /// its say: neither panics.
+    #[test]
+    fn rule_e_survives_a_cut_at_every_byte() {
+        for rows in ["  \nba 1\n\t\n\n# a\nbb 1\n", "\r\nba 1\r\n  \r\nbb 1\r\n"] {
+            let text = weights_card(4, rows);
+            for end in 0..=text.len() {
+                let _ = read_mapped(&text.as_bytes()[..end]);
+                crate::lint::check(&text[..end]);
+            }
         }
     }
 

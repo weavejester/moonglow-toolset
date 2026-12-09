@@ -9,6 +9,7 @@ use mg_gff::{Struct, Value};
 use mg_resman::{GameInstall, ResKey};
 use mg_schema::{ExoString, Field, GffValue, StructExt, ifo};
 use mg_uikit::Controls as _;
+use mg_uikit::scrolling::NestedScroll as _;
 
 use crate::blueprint::Form;
 use crate::{Action, Moonglow};
@@ -41,6 +42,9 @@ pub enum Page {
     Events,
     Advanced,
     Variables,
+    /// The project's described variables as fields (`variables.toml`'s
+    /// `form = true`): listed only where one goes on the module.
+    ProjectVariables,
     Description,
     CustomContent,
 }
@@ -54,6 +58,17 @@ pub(crate) const PAGES: [(Page, &str); 6] = [
     (Page::Description, "Description"),
     (Page::CustomContent, "Custom Content"),
 ];
+
+/// The dialog's tabs for the open module: [`PAGES`], with Project
+/// Variables after Variables where the project gives the module one.
+pub(crate) fn pages_of(app: &Moonglow) -> Vec<(Page, &'static str)> {
+    let mut pages = PAGES.to_vec();
+    if crate::blueprint::project_vars::applies(app, mg_module::var_desc::Owner::Module) {
+        let at = pages.iter().position(|(p, _)| *p == Page::Variables).map_or(0, |i| i + 1);
+        pages.insert(at, (Page::ProjectVariables, crate::blueprint::project_vars::PAGE));
+    }
+    pages
+}
 
 /// Module events in Aurora's order, with its labels. Aurora hides
 /// OnModuleStart; it is shown here only when set.
@@ -122,9 +137,10 @@ fn pages(app: &mut Moonglow, ui: &mut Ui) {
     };
     // (The pages one after another on one scroll, the list at their left:
     // `module_page` keeps the page at the top.)
-    let names: Vec<&'static str> = PAGES.iter().map(|(_, n)| *n).collect();
+    let pages = pages_of(app);
+    let names: Vec<&'static str> = pages.iter().map(|(_, n)| *n).collect();
     let asked = app.module_page;
-    let mut top = PAGES.iter().position(|(p, _)| *p == asked).unwrap_or(0);
+    let mut top = pages.iter().position(|(p, _)| *p == asked).unwrap_or(0);
     let id = egui::Id::unique("module-properties-pages");
     let mut listed = crate::form_pages::list(ui, id, mg_uikit::pages::PAGES, &names, &mut top);
     let narrow = crate::form_pages::narrow(listed.body.available_width());
@@ -136,7 +152,7 @@ fn pages(app: &mut Moonglow, ui: &mut Ui) {
         crate::form_pages::page_columns(listed.body.available_width()),
     );
     scroll.show(&mut listed.body, &mut top, |ui, i| {
-        let page = PAGES[i].0;
+        let page = pages[i].0;
         // (The module's fields as a blueprint's are: `blueprint::Form`'s,
         // their typing kept, a tag of 32 characters, a slider's drag one
         // change.)
@@ -152,12 +168,17 @@ fn pages(app: &mut Moonglow, ui: &mut Ui) {
             root: root.clone(),
             together: Default::default(),
             own_tab: false,
+            hidden: Vec::new(),
         };
         match page {
             Page::Basic => basic(&mut f, ui),
             Page::Events => events(&mut f, ui),
             Page::Advanced => advanced(&mut f, ui),
             Page::Variables => f.variables_page(ui),
+            Page::ProjectVariables => {
+                let target = crate::widgets::FieldTarget::new(key, GffPath::root(), "VarTable");
+                f.project_variables(ui, target, mg_module::var_desc::Owner::Module);
+            }
             Page::Description => f.locstring_memo(ui, "Description", ifo::MOD_DESCRIPTION.label),
             Page::CustomContent => {}
         }
@@ -165,7 +186,7 @@ fn pages(app: &mut Moonglow, ui: &mut Ui) {
     // (Unless a page asked for another while it was drawn: brought to the
     // top in the next frame.)
     match app.module_page == asked {
-        true => app.module_page = PAGES[top].0,
+        true => app.module_page = pages[top].0,
         false => ui.ctx().request_repaint(),
     }
 }
@@ -388,7 +409,7 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
         ui.set_width(ui.available_width());
         let tall = mg_uikit::row_metrics(ui).1 * 14.0;
         let mut rects = Vec::with_capacity(n);
-        egui::ScrollArea::vertical().id_salt("ifo-haks").max_height(tall).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("ifo-haks").max_height(tall).show_nested(ui, |ui| {
             ui.set_width(ui.available_width());
             mg_uikit::list_rows(ui);
             // (An older module's single hak, `Mod_Hak`, read where it has
@@ -408,7 +429,7 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
                 let row = ui.horizontal(|ui| {
                     // The handle to drag the row by: two columns of dots.
                     let (grip, handle) =
-                        ui.allocate_exact_size(egui::vec2(12.0, row_height), egui::Sense::drag());
+                        ui.allocate_exact_size(egui::vec2(12.0, row_height), egui::Sense::DRAG);
                     let dot = ui.visuals().weak_text_color();
                     for (dx, dy) in [
                         (-2.5, -4.0),
@@ -426,7 +447,7 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
                     let chosen = state.selected.contains(&i);
                     let name = ui.add(
                         egui::Button::selectable(chosen, egui::RichText::new(h).monospace())
-                            .sense(egui::Sense::click_and_drag()),
+                            .sense(egui::Sense::CLICK | egui::Sense::DRAG),
                     );
                     match listed(h) {
                         Some(mg_resman::Listed::Missing) => {
@@ -469,6 +490,9 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
                         state.cursor = Some(i);
                         // (The arrow keys are the list's now, not a camera's.)
                         crate::palette_view::give_keys(ui.ctx(), crate::palette_view::Keys::List);
+                        // (Given after the list's widget is made: egui takes
+                        // the focus from a widget clicked beside.)
+                        ui.data_mut(|d| d.insert_temp(haks_keys_id().with("give"), true));
                     }
                     if name.drag_started() || handle.drag_started() {
                         // A row not among those chosen is dragged alone.
@@ -517,19 +541,37 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
     // The keys, after a click in the list and with the pointer over it:
     // Up and Down choose (with Shift, more), Alt + Up and Down move what is
     // chosen, Delete removes it, Home and End go to the ends.
+    // The list is one Tab stop too (the forms plan's C): the same keys
+    // while it has the keyboard, a ring round it; with Ctrl, Up and Down
+    // add the row to those chosen or take it away.
+    let hak_list =
+        ui.interact(frame.response.rect, haks_keys_id(), egui::Sense::focusable_noninteractive());
+    hak_list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, "Haks in use"));
+    if ui.data_mut(|d| d.remove_temp::<bool>(haks_keys_id().with("give"))).unwrap_or(false) {
+        hak_list.request_focus();
+    }
+    let focused = hak_list.has_focus();
+    if focused {
+        crate::list_keys::mark_keyboard(ui.ctx(), hak_list.id);
+        let keep = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(hak_list.id, keep));
+        let stroke = crate::list_keys::ring(ui);
+        ui.painter().rect_stroke(frame.response.rect, 2.0, stroke, egui::StrokeKind::Inside);
+    }
     let over = ui.rect_contains_pointer(frame.response.rect);
     let typing = ui.ctx().egui_wants_keyboard_input();
-    if over && n > 0 && !typing && crate::palette_view::has_arrows(ui.ctx()) {
+    if n > 0 && ((over && !typing && crate::palette_view::has_arrows(ui.ctx())) || focused) {
         use egui::Key;
-        let (up, down, home, end, delete, alt, shift) = ui.input(|i| {
+        let (up, down, home, end, delete, alt, shift, command) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::End),
-                i.key_pressed(Key::Delete),
+                i.key_pressed(Key::Delete) && !i.modifiers.shift,
                 i.modifiers.alt,
                 i.modifiers.shift,
+                i.modifiers.command,
             )
         });
         let (low, high) = (state.selected.first().copied(), state.selected.last().copied());
@@ -550,6 +592,12 @@ fn custom_content(app: &mut Moonglow, ui: &mut Ui, root: &Struct) {
             };
             match state.anchor.filter(|_| shift) {
                 Some(a) => state.selected = (a.min(to)..=a.max(to)).collect(),
+                None if command => {
+                    if !state.selected.remove(&to) {
+                        state.selected.insert(to);
+                    }
+                    state.anchor = Some(to);
+                }
                 None => {
                     state.selected = BTreeSet::from([to]);
                     state.anchor = Some(to);
@@ -1054,6 +1102,11 @@ fn attached(app: &mut Moonglow, draft: &AttachDraft, copied: usize) {
     }
     app.log.info(format!("Copied {copied} files into the user folder"));
     app.actions.push(Action::Apply(Command::new("Add haks and talk table", edits)));
+}
+
+/// The id of the haks in use as one widget to the keyboard.
+fn haks_keys_id() -> egui::Id {
+    egui::Id::unique("ifo-haks-keys")
 }
 
 #[cfg(test)]

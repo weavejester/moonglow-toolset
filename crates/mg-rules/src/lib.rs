@@ -20,6 +20,7 @@ use mg_tlk::Tlk;
 use thiserror::Error;
 
 pub mod appearance;
+pub mod bodies;
 pub mod challenge;
 pub mod creatures;
 pub mod grass;
@@ -35,6 +36,21 @@ pub mod placement;
 pub mod rows;
 pub mod spell_warnings;
 pub mod tint;
+
+/// Where the game reads the texture it draws of a name, and its type: a
+/// DDS before a TGA in each class of layers ([`ResMan::texture_layer`]),
+/// or, for a texture whose TXI has the rippling procedure and is not shiny
+/// water ([`mg_image::txi::Txi::reads_tga_first`]), its TGA wherever it is
+/// ([`ResMan::texture_layer_tga_first`]). Seen in the client:
+/// `procedure_dds_beside_tga` (builder report BR87).
+pub fn drawn_texture_layer(rm: &mg_resman::ResMan, resref: ResRef) -> Option<(ResType, usize)> {
+    let txi = rm.get(&ResKey::new(resref, ResType::TXI)).ok();
+    if txi.is_some_and(|d| mg_image::txi::Txi::parse(&d).reads_tga_first()) {
+        rm.texture_layer_tga_first(resref)
+    } else {
+        rm.texture_layer(resref)
+    }
+}
 pub use challenge::Challenge;
 pub use creatures::{ClassSpells, CreatureSheet, CreatureStats};
 pub use items::{ItemProperty, ItemValue};
@@ -206,6 +222,9 @@ fn differing(mine: &[mg_tlk::TlkEntry], theirs: &[mg_tlk::TlkEntry]) -> Vec<u32>
     }
     let step = len.div_ceil(threads);
     std::thread::scope(|scope| {
+        // (Every part is started before the first is waited for: they run
+        // side by side.)
+        #[allow(clippy::needless_collect)]
         let parts: Vec<_> = (0..len)
             .step_by(step)
             .map(|from| scope.spawn(move || of(from, (from + step).min(len))))
@@ -304,10 +323,10 @@ pub fn encoding_table(table: &TwoDa, own: Codepage) -> Option<Codepage> {
 /// module file's own: the game does not read that one.)
 pub fn encoding_of(resman: &ResMan, own: Codepage) -> Codepage {
     let key = ResKey::new(ResRef::from_str("encoding").expect("a resref"), ResType::TWODA);
-    let layer = (resman.layers().iter())
-        .find(|l| l.priority != mg_resman::priority::MODULE && l.container.contains(&key));
+    let layer = (resman.copies(&key).into_iter())
+        .find(|&i| resman.layers()[i].priority != mg_resman::priority::MODULE);
     layer
-        .and_then(|l| l.container.read(&key).ok())
+        .and_then(|i| resman.get_in(i, &key).ok())
         // (Read as the language's own text: it is plain numbers.)
         .and_then(|bytes| TwoDa::parse(&bytes, own).ok())
         .and_then(|table| encoding_table(&table, own))
@@ -392,6 +411,16 @@ impl GameData {
         }
     }
 
+    /// Starts a recording of what is read from the game's resources
+    /// ([`ResMan::record`]): what a picture or a list was made from, for
+    /// a cache keyed by it. A table kept from before notes its read
+    /// again, and the lists made from tables (choices, appearances,
+    /// properties) and the codepage are made again while it is under
+    /// way, so each notes what it reads. The talk tables are not noted.
+    pub fn record(&self) -> mg_resman::Recording<'_> {
+        self.resman.record()
+    }
+
     /// Unique instance identity and mutation counter for external cache invalidation.
     pub fn generation(&self) -> (u64, u64) {
         (self.id, self.revision.load(Ordering::Relaxed))
@@ -469,12 +498,6 @@ impl GameData {
         &self.tlk
     }
 
-    /// Shared handle to `dialog.tlk` so tests can build fresh [`GameData`]
-    /// instances without re-parsing all 112k talk-table entries.
-    pub fn tlk_arc(&self) -> Arc<Tlk> {
-        Arc::clone(&self.tlk)
-    }
-
     /// Forgets cached tables (call after the resource stack changes, e.g.
     /// when a module's haks change).
     pub fn invalidate(&self) {
@@ -496,7 +519,11 @@ impl GameData {
     /// again after
     /// [`invalidate`](Self::invalidate).
     pub fn codepage(&self) -> Codepage {
-        if let Some(c) = *self.codepage.read().expect("codepage poisoned") {
+        // (Worked out again while a recording is under way, which notes
+        // the encoding table read: [`record`](Self::record).)
+        if let Some(c) = *self.codepage.read().expect("codepage poisoned")
+            && !self.resman.recording()
+        {
             return c;
         }
         let codepage = encoding_of(&self.resman, self.language.codepage());
@@ -528,10 +555,15 @@ impl GameData {
                 Err(RulesError::TwoDa { name: name.into(), message: message.clone() })
             }
         };
+        let key = ResKey::new(resref, ResType::TWODA);
         if let Some(l) = self.tables.read().expect("table cache poisoned").get(&resref) {
+            if self.resman.recording() {
+                // (And the encoding table it was read by.)
+                self.resman.note_read(&key);
+                self.codepage();
+            }
             return looked(l);
         }
-        let key = ResKey::new(resref, ResType::TWODA);
         let found = match self.resman.get(&key) {
             Ok(bytes) => match TwoDa::parse(&bytes, self.codepage()) {
                 Ok(table) => Looked::Table(Arc::new(table)),
@@ -631,6 +663,8 @@ impl GameData {
         let label_col = cols.label.and_then(|c| t.column(c));
         let resref = ResRef::from_str(table).map_err(|_| RulesError::BadName(table.into()))?;
         let key = (resref, name_col, label_col);
+        // (The table read above is noted in a recording: the list is
+        // made of it and the talk tables alone.)
         if let Some((made, lines)) = self.choices.read().expect("choice cache poisoned").get(&key) {
             note_lines(lines);
             return Ok(made.clone());
@@ -672,6 +706,37 @@ mod tests {
     use mg_tlk::TlkEntry;
 
     use super::*;
+
+    /// The texture the game draws of a name: a rippling one's TGA wherever
+    /// it is (under the override's DDS here), shiny water's and any
+    /// other's DDS first in each class (`procedure_dds_beside_tga`).
+    #[test]
+    fn the_drawn_texture_of_a_rippling_name_is_its_tga() {
+        use mg_resman::{LayerClass, MemContainer, priority};
+        let key = |n: &str, t| ResKey::new(ResRef::from_str(n).unwrap(), t);
+        let mut game = MemContainer::new();
+        let mut over = MemContainer::new();
+        for name in ["lava", "pool", "plain"] {
+            game.insert(key(name, ResType::TGA), b"tga".to_vec());
+            over.insert(key(name, ResType::DDS), b"dds".to_vec());
+        }
+        game.insert(key("lava", ResType::TXI), b"proceduretype arturo\n".to_vec());
+        game.insert(
+            key("pool", ResType::TXI),
+            b"proceduretype arturo\nbumpmaptexture shinywater\n".to_vec(),
+        );
+        let mut rm = ResMan::new();
+        rm.add(priority::KEY, "key:nwn_base", LayerClass::Key, game);
+        rm.add(priority::OVERRIDE, "override", LayerClass::Directory, over);
+        let drawn = |n: &str| {
+            let (t, i) = drawn_texture_layer(&rm, ResRef::from_str(n).unwrap()).unwrap();
+            (t, rm.layers()[i].label.clone())
+        };
+        assert_eq!(drawn("lava"), (ResType::TGA, "key:nwn_base".into()));
+        assert_eq!(drawn("pool"), (ResType::DDS, "override".into()));
+        assert_eq!(drawn("plain"), (ResType::DDS, "override".into()));
+        assert!(drawn_texture_layer(&rm, ResRef::from_str("none").unwrap()).is_none());
+    }
 
     fn data() -> GameData {
         let mut mem = MemContainer::new();
@@ -774,6 +839,31 @@ mod tests {
         gd.resman.remove("hak:x");
         gd.invalidate();
         assert_eq!(gd.codepage(), Codepage::WINDOWS_1252);
+    }
+
+    /// A recording notes what a table and the codepage were read from,
+    /// though both were kept from before it.
+    #[test]
+    fn kept_tables_and_the_codepage_note_their_reads_in_a_recording() {
+        use mg_resman::Read;
+        let gd = encoded(Language::ENGLISH, true, false);
+        assert!(gd.codepage().is_table());
+        assert!(gd.table("nothing").is_err());
+        let r = gd.record();
+        assert!(gd.codepage().is_table());
+        assert!(gd.table("encoding").is_ok());
+        assert!(gd.table("nothing").is_err());
+        let reads = r.finish();
+        let hits = |name: &str| {
+            reads.iter().any(|r| {
+                matches!(r, Read::Hit { key, layer, .. }
+                    if key.to_string() == format!("{name}.2da") && layer == "hak:x")
+            })
+        };
+        assert!(hits("encoding"), "{reads:?}");
+        let missed =
+            |r: &&Read| matches!(r, Read::Miss { key, .. } if key.to_string() == "nothing.2da");
+        assert_eq!(reads.iter().filter(missed).count(), 1, "{reads:?}");
     }
 
     #[test]

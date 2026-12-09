@@ -3,7 +3,7 @@ type: Finding
 title: Findings
 description: What Moonglow's authors learned about NWN:EE that is undocumented or documented wrongly - item costs, creatures, areas and tiles, talk tables and 2DAs, haks, GFF fields, what Aurora writes - each saying how it was checked, where Moonglow implements it and what nwn.wiki says.
 tags: [findings, engine, aurora, gff, 2da, nwn-wiki]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-30T04:39:14Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T08:19:36Z }
 sources:
   - id: engine
     resource: The game itself (NWN:EE 89.8193.37) - a private nwserver, and the game client read back by screenshot; tests engine_* and client_* in crates/mg-corpus-tests/tests
@@ -745,6 +745,16 @@ value. The fog color is the stored color, in gamma space.
   Skyboxes" say a skybox extends the fog clip distance; the fog end stays
   at `FogClipDist` (the draw distance was not measured).
 
+POST HOC: this agreement was read after the fact, from a run that was not designed
+to test the fog. That run is the first day run of the tile bucket test (see "Stock
+tiles' buckets in an area, by day"). Its kept picture was compared with Moonglow
+drawn with the area's fog on: black fog from 30 m to `FogClipDist` 45, at an amount
+of 0, from the script's 20 m camera. The client's brightness over Moonglow's was
+1.006, 1.002, 1.035 and 1.014 on the four tiles read. Their fitted gains were 0.97
+to 1.00. Without the fog, the two tiles in the far row had been at about 0.56.
+Nothing was designed to confirm here, but it agrees with the formula above, fogged
+by planar view depth as Moonglow fogs (2026-12-02).
+
 ### The skybox's height and a script's camera
 
 The client stands the skybox and its horizon fade (`skyfade1`, in the
@@ -776,6 +786,18 @@ with all three free, the ground matched to 0.2 to 0.3 of 255 at 10 and
 scripted cameras (19 m at 50, 11 m at 44 for 12 and 45: the "0.92 of
 the distance") were fitted with that wider field of view and have not
 been fitted again at 45; Moonglow Client's `CAMERA_FOV` is 45.
+
+The 1.25 m is the elf's: the client tests' player is the first of the
+game's own characters (`aluviandarkstar.bic`, an elf woman by its `Race`
+and `Appearance_Type`). It was fitted at 20 m and 50 degrees in camera
+mode 1 (the entry view; 18 places, 1.254, standard deviation 0.003), and
+is taken, not fitted, at other distances, pitches and modes. Moonglow
+Client read other races in the game: human 1.45 to 1.50 m top down and
+1.95 to 2.0 in the chase camera, dwarf 1.00 and 1.50 (within 0.6 px),
+half-orc 1.70 and 2.19 (within 3.8 px). Top down, `appearance.2da`'s
+`HEIGHT` less 0.5 agrees with the four (elf 1.75, human 2, dwarf 1.5,
+half-orc 2.25, the half-orc within 0.05); whether it is the engine's rule
+is not read.
 
 - **Checked:** game client, `client_render.rs`
   `sky_under_fog_matches_the_client` (`client_render/sky_fog.rs`,
@@ -1403,7 +1425,7 @@ bind pose, as one compiled against the skeleton is
 skeleton's count), and a text one is not drawn
 (`mg_preview::compose::without_skins`). And since 2026-11-28 the last:
 a held item's skin weighted to its own nodes (the game's bows' strings,
-`wbwln_m_*` and `wbwsh_m_*`, text and compiled; the whip's lash,
+`wbwln_m_*`, text and compiled, and by inference `wbwsh_m_*`; the whip's lash,
 `wwhip_m_011`; a heavy crossbow's string, `wbwxh_t_011`; a sling's
 cords, `wbwsl_011`), which Moonglow had left undrawn as a skin of no
 skeleton, is drawn posed by the item (`own_nodes`), and a held item is
@@ -1411,9 +1433,10 @@ posed by its own animation of the name the creature plays, else its
 `default` (`Composed::held_pose`: a sling's cords gathered in the hand,
 where at rest they hang to the knee).
 
-Held so in the client too: a bow (baseitems.2da `WeaponWield` 5), worn
-in the right hand's slot, in the creature's **left** hand (`lhand`); a
-crossbow (6) in the right hand, the arm raised by the skeleton's `xbowr`
+Held so in the client too: a longbow (baseitems.2da `WeaponWield` 5, the
+shortbow's too, not pictured), worn in the right hand's slot, in the
+creature's **left** hand (`lhand`); a heavy crossbow (6, the light
+one's too, not pictured) in the right hand, the arm raised by the skeleton's `xbowr`
 over the creature's own animation, as a torch raises the left; a sling in
 the right, its arm as it is. Moonglow had held a bow in the right hand
 and a crossbow hanging; as the client since 2026-11-28
@@ -1442,7 +1465,8 @@ and a crossbow hanging; as the client since 2026-11-28
   to-bone one at about the waist with its bone's turn undone, the text
   ones nowhere; Moonglow's picture alike since
   (`a_body_part_s_skin_of_its_own_nodes_is_posed_by_the_skeleton_s_nodes_of_their_numbers`).
-  The held items' own skins (2026-11-28, `batch10_held_skin`: four human
+  The held items' own skins (2026-11-28, one pose, `pause1`, on human men
+  alone, `batch10_held_skin`: four human
   men holding the game's longbows 11, text, and 12, compiled, its whip
   11, text, and a copy compiled by Moonglow; with
   `MG_B10_HELD_SET=ranged` a longbow, a heavy crossbow and a sling, from
@@ -1453,7 +1477,10 @@ and a crossbow hanging; as the client since 2026-11-28
   `a_held_item_plays_its_own_animation_or_its_default`,
   `a_bow_is_held_in_the_left_hand_and_a_crossbow_raised`). A held item in
   an attack (a bow's `bowshot`, a whip's `1hslashl`) was not read: the
-  area view shows creatures idle.
+  area view shows creatures idle. **Inferred, not pictured:** shortbows,
+  light crossbows and every other model, body and pose; the rule is
+  taken from the longbows 11 and 12, the whip, one sling and one heavy
+  crossbow.
 
 ### A builder's FFXIV body
 
@@ -1702,6 +1729,126 @@ another texture, is drawn the other way: without its material, its PLT
   the renderer's `image_of` draws without its MTR.
 - **Wiki:** missing.
 
+### A texture replacement on a mesh with a material
+
+A replacement (`ReplaceObjectTexture`, or the `TextureReplace` field)
+reaches only a mesh's own bitmap: never its material's `texture0`, nor
+the material's name. Its new name is asked for as a material first; if
+there is an MTR of that name, it becomes the mesh's material and its
+texture is drawn. Otherwise the new picture becomes the mesh's own
+bitmap, but a material named like the old bitmap is still the mesh's,
+and its `texture0` wins over the new picture: the replacement shows
+nothing. A material named by `materialname` is lost after any
+replacement on the object, even one of a name the mesh does not have;
+the mesh is then drawn in its own bitmap (or in the new picture, where
+the bitmap was replaced).
+
+The table has the colors of GitHub issue 59's seventeen cards (a flat
+square, `selfillumcolor 1 1 1`, a red bitmap of its own name; green,
+blue, and yellow test textures). "Same" is an MTR named like the
+bitmap, "separate" an MTR named by `materialname`, "yellow MTR" one
+whose `texture0` is yellow with no TGA of its own name.
+
+| Card | Material | Replacement | Game |
+| --- | --- | --- | --- |
+| a | none | none | red |
+| b | same, `texture0` the bitmap | none | red |
+| c | same, `texture0` blue | none | blue |
+| d | separate, `texture0` blue | none | blue |
+| e | none | bitmap to green | green |
+| f | same, `texture0` the bitmap | bitmap to green | red |
+| g | same, `texture0` blue | bitmap to green | blue |
+| h | same, `texture0` blue | `texture0` to green | blue |
+| i | separate, `texture0` blue | bitmap to green | green |
+| j | separate, `texture0` blue | `texture0` to green | red |
+| k | separate, `texture0` blue | material name to green | red |
+| l | none | bitmap to the yellow MTR | yellow |
+| m | same, `texture0` the bitmap | bitmap to the yellow MTR | yellow |
+| n | separate, `texture0` blue | material name to the yellow MTR | red |
+| o | separate, `texture0` blue | bitmap to the yellow MTR | yellow |
+| p | separate, `texture0` blue | a name nothing uses to green | red |
+| q | same, `texture0` blue | a name nothing uses to green | blue |
+
+- **Checked:** by the reporter of GitHub issue 59, in the unmodified
+  Linux client (2026-12), with ASCII and compiled models, by the field
+  and by the script call alike. Not run by Moonglow's own client tests.
+  The rule for same-name materials and for a new name that is a
+  material was read in the client by the reporter (`Gob::ReplaceTexture`,
+  `Material::ReplaceTexture`, `Material::BindAllStandardTextures`). The
+  loss of a `materialname` material (cards i, j, k, n, p) is an
+  observation of those runs only: where the client does it is not
+  traced. Not measured: replacements of normal and specular maps, a
+  new name that is an MTR with no `texture0`, a model with more than
+  one mesh, and Windows.
+- **Moonglow:** `crates/mg-render/src/renderer.rs` (`replaced_material`,
+  through `Instance::replaced`), filled by `mg_preview::replaced`
+  (`Part::replaced`). A plain-picture replacement does not rename the
+  normal, specular, or roughness slots (the client renames only the
+  first texture); a new name that is an MTR brings all its slots and
+  parameters. Both are read from the rule, not measured.
+  `crates/mg-preview/tests/previews.rs`
+  (`texture_replacements_on_materials_look_as_in_the_game`) draws the
+  seventeen cards with Moonglow's shader and the game's.
+- **Wiki:** missing.
+
+### Flails, a rider's shield, the chain's scale and a bodak's tail, read in one run
+
+One client run (2026-12-01; a generated area, the camera the script asks
+for), judged by rules fixed and hashed before the run. Every prediction it
+was asked came out; one camera, one run, stock models only.
+
+- **A heavy flail, a light flail and a morningstar** held by a man, and the
+  stinger's flail, are drawn in the pose of the item's own `default`
+  animation, not at rest.
+- **A rider's tower shield** (`pmh3`, a skeleton without `lforearm`) is not
+  drawn; the same man's on foot is, as Moonglow draws it.
+- **A goblin and a tanarukk** play a supermodel's supermodel's animation at
+  the chain's scale, not at their own (creatures, as "An animation played
+  through a chain of supermodels is scaled by each link" has it for
+  placeables).
+- **A bodak's tail** (a skeleton without a `tail` node) is not drawn.
+- **Three stock placeables with two see-through meshes** (two `plc_x0_vfl`,
+  static and dynamic, a dynamic `plc_j08`) have those meshes in the order
+  Moonglow draws them in and not in the order it did before 2026-11-28
+  (b78c80d6's parent, drawn at the same camera). That the two codes differ
+  there through that commit is inferred: every change between them was not
+  read.
+
+What it doesn't show:
+
+- A swing, a tail's place, a wrong creature in the bodak's place, whose arm
+  or hand holds an item, and any other camera.
+- The flails' and the stinger's answers rest on pictures of the body's idle
+  alone. One of the stinger's eight pictures was left out of its figures.
+- The bodak's answer rests partly, and the placeables' wholly, on bounds
+  set after Moonglow's figures were seen, or of no record. The eight
+  pictures of the placeables show no variation. Of the pixels that tell the
+  two orders apart below the ground's line, 99% of the first vase's, 95% of
+  the last's and all of the gravestone's are nearer Moonglow's; the last's
+  5% is not explained. Above that line the test's sky (below) is in the
+  way, and the judge counts it.
+- The placeables' judge had one correction, made after its first attempt
+  had been tried on the pictures of both codes and before any client
+  picture: it asks for the cards first, and so only refuses more.
+- **The rider's body** was 0.688 like Moonglow's where 0.6 was asked. The
+  judge takes pixels 40 or more from the sky's color, and the test's own
+  view has the fog off, where the sky is black, as in Aurora; the client's
+  is the area's fog color, (104, 126, 145), as Moonglow's is with the fog
+  on. The horse's dark hide was lost against black. Counted against
+  anything not black it is 0.969; what is left is the edges and the neck's
+  turn in the idle. Read after the run.
+- The runner had a fault: it looked for the client's launcher by another
+  path than the test writes, so its log says that no client was started,
+  and its stops for a deadline or a void run could not have acted. The
+  looks for other clients held, and no stop was needed.
+
+- **Checked:** game client, `client_render.rs`'s `held_items` (b9b8ebd4,
+  2026-12-01).
+- **Moonglow:** as the client (`mg_preview`'s `Composed`: `held_pose`, and
+  a part is drawn only where the base has its node; `animations_scaled`;
+  `mg-render`'s see-through list). Not changed by this run.
+- **Wiki:** missing.
+
 ### A creature's worn and held items reflect the area's map
 
 A helmet, a shield and a weapon a creature wears or holds reflect the
@@ -1787,7 +1934,7 @@ the last few levels (a top 45.8 to 50.1 against the client's 50.2).
   commoners 3 m about the player in a dim field at night (no moon
   shadows) cast nothing at Creature Shadow Detail Best or Fast (darker
   by 0.001 at most), and with a lamp post 5 m east of the player the
-  lamp casts every creature's shadow, the player's too, as it does in a
+  lamp casts the four commoners' shadows and the player's, as it does in a
   bright area where the vision light is out (0.38 to 0.39 north and
   south of the commoners, 0.21 west of the west one): the vision light
   takes no lamp's place as the light nearest the player. (The vision
@@ -1981,6 +2128,53 @@ Bearing 89.63 with X Rotation -50.8 stands upright, turned on its stand.
 - **Wiki:** missing; the Lexicon's constant table says only "X-axis
   Rotation".
 
+### A door's, placeable's or item's turn is cut to a tenth of a degree
+
+The game client draws a door, a placeable or an item turned to a tenth
+of a degree, and the server's float arithmetic often puts the turn just
+under the tenth it was given, so the client draws it a tenth short: a
+Bearing of 90° (0x3fc90fdb) is drawn at 89.9°, 2° at 1.9°, 179° at
+178.9°, while 15°, 30°, 45°, 91°, 180° and 270° are drawn as they are
+(about three in five whole degrees lose a tenth). Two 5 m panels placed
+end to end at Bearing 90° are each turned 0.1° about their middles, so
+their ends miss each other by 8.7 mm: a step, and a crack where the
+area behind shows (issue 65). The server keeps the turn whole
+(`GetFacing` reads 180.000000000 for that Bearing; the walkmesh lies at
+it). A visual transform's rotations are not cut: Bearing 0 with X
+Rotation 90 is drawn at 90°, and Y and Z Rotation stand panels up
+flush.
+
+The arithmetic, reproduced bit for bit for 118 Bearings (the angle
+functions are the C library's `sinf`, `cosf` and `atan2f`, and every
+step is a 32-bit float): the server holds a door's or placeable's turn
+as the quaternion of `s, c = sinf, cosf(Bearing · 0.5)`; the turn it
+sends is `atan2f(2c·s, 1 − 2s²)`, made degrees by `· (180 / π)`,
+plus 360 when under 0, and cut (`trunc`) at `· 10`. An item's comes
+from its `XOrientation` and `YOrientation` (x, y) as `atan2f(−x, y)`,
+the same way after. The client takes that number of tenths (it makes
+the angle's vector without a library call, and its quaternion from
+`atan2f` of it). A creature's turn reaches the client whole.
+
+- **Checked:** `orientation_look` in client_render.rs: a cube per
+  case, drawn by the client with `inc_standard.shd` patched to paint
+  each cube with the entries of its own world matrix
+  (`m_view_inv * m_mv`), read back from the picture to 0.00002°
+  (Bearings 0 to 99 whole, tenths about 90°, 181 to 270, the issue's
+  cases); a preload shim logging the client's own `sinf`, `cosf`,
+  `sincosf` and `atan2f` calls showed the quaternion, the vector and
+  the cut vector the client gets, for placeables, doors, items and
+  creatures. `panels_look`: the issue's two panels, a crack at the seam
+  in the client and in the area view (none before the fix), none for
+  its second case.
+- **Moonglow:** `crates/mg-rules/src/placement.rs` (`client_turn`,
+  its tests hold the 118 readings), `crates/mg-area/src/lib.rs`
+  (`AreaObject::client_rotation`; `model_transform` draws with it,
+  `transform` keeps the file's turn for the walkmesh). Up to 5.20.0
+  the area view drew the file's turn, flush.
+- **Wiki:** missing. Measured with the Linux client and its built-in
+  server; a server on another system's C library could cut a few turns
+  otherwise.
+
 ### A TGA's origin bits are ignored
 
 The game takes a TGA's rows and columns as stored: neither the top-left
@@ -2044,6 +2238,59 @@ of alpha 52/255, and the one of 50/255 is cut.
   `a_cut_out_with_a_transparency_hint_is_solid`; the reading asserts
   Moonglow's cards against the client's.
 - **Wiki:** missing.
+
+### Texture filtering by TXI
+
+A texture's own TXI says how it is sampled. `filter 0`: the nearest texel,
+near and far, and far of the nearest level alone (its levels are kept).
+`mipmap 0` (with `filter 1` or no `filter`): linear near, and far the
+nearest texel of the first level. Both: nearest near and far, of the first
+level. A DDS's stored levels follow the same rules as a TGA's made ones.
+On a mesh and on an emitter's particle alike. Where a bitmap names an MTR
+the image's TXI (the MTR's first texture) gives it, not the TXI of the
+MTR's name, unlike a cut-out ([Which TXI makes a mesh a
+cut-out](#which-txi-makes-a-mesh-a-cut-out)). An alpha of 51 of 255 is
+cut, 52 kept, on a lit mesh and with `decal 1`, of a TGA and of a DXT5 DDS.
+
+- **Checked:** game client, `client_render/filter_run.rs` (2026-12-01,
+  89.8193.37): sixteen cards facing the camera, read by a script written
+  before the run, three pictures alike. Predicted wrong: that `mipmap 0`
+  without `filter 0` samples its level linearly far. Not shown: a tile,
+  another machine (an oblique angle: the next point). A card of
+  `filter 0` alone, far (a gray of any level), says nothing of the levels;
+  the DDS of one, whose levels are told apart, reads one level alone.
+- **At a slant:** game client, one run (the scene:
+  `client_render/slant_run.rs`, 2026-12-01, 89.8193.37; three pictures,
+  alike on the quads below), read by a script written before the run. Of
+  a texture with `filter 0` and `mipmap 0`, with `filter 1` and
+  `mipmap 0`, or with `mipmap 0` alone, the client takes one nearest
+  texel at 60 and at 75 degrees, and at 75 degrees also where a pixel is
+  under a texel across and over one along. Anisotropic filtering is on
+  in it: a texture without a TXI is averaged from a smaller footprint
+  than its level's, and a DDS of colored levels shows level 1 where the
+  long side asks for a farther one. So no anisotropy with nearest
+  (below) is as the client draws. Predicted wrong: that `mipmap 0` would
+  be linear near at the slant. *Same class, not the same pixels:* 3,254
+  of these quads' 84,420 pixels (3.9%; 6.6% of one quad at most) take
+  another texel than Moonglow's. Mapped after the reading, and no part of
+  it: each lies within 0.110 texel (0.066 pixel) of a texel border, and
+  of the 45,743 pixels 0.12 texel or more from one, none differs.
+  Moonglow's own picture is the calculated nearest texel at every pixel.
+  That it is the two renderers' rounding of where a pixel lies is
+  inferred. Not shown: another card or driver, the client's 1x, 4x and
+  16x settings, a tile, a moving camera.
+- **Moonglow:** since 2026-12-01 (`mg_render::renderer::Filtering`), both
+  paths; before, every texture was linear, and one of `mipmap 0` linear
+  far too. The sampler is the first texture's for all of a mesh's slots,
+  as clamping is, and has no anisotropy with nearest (wgpu refuses it).
+  Tests `a_texture_is_sampled_by_its_image_s_txi` and
+  `filter_run_as_the_client_drew_it`, which holds the pictures to the
+  client's but in six parts. The three near ones are texels' edges on
+  pixels' middles (measured: each differing pixel lies on an edge, and a
+  shift of a fiftieth of a pixel clears it). That the far ones of cards
+  C, D and E (160 of 380 pixels each) are the same is inferred: there no
+  shift clears them.
+- **Wiki:** the keys, not what each does far.
 
 ### A compiled mesh's index list is drawn, and tiles fade about the player
 
@@ -2309,6 +2556,68 @@ own animation take its scale.
   `a_chain_of_scaled_supermodels_plays_at_each_link_s_scale`).
 - **Wiki:** missing.
 
+### Custom creatures' rules read in the client, 2026-12-01
+
+One client run of a scene of cards (retail 89.8193.37-17, a generated
+area, the camera at entry), judged by rules fixed and hashed before the
+run. An earlier run of it was void (its judge's camera was wrong) and
+answers nothing.
+
+- **Position keys through a chain of supermodels**, creatures of type S
+  and of type P: the product of each link's scale but the owner's, on
+  every axis, as "An animation played through a chain of supermodels"
+  has it for placeables.
+- **A body part whose node the base model lacks** (no `pelvis_g`; no
+  `head_g`) is not drawn, the other parts stand in their places. For the
+  head, the last part, "not drawn" and "the rest not drawn after it" look
+  alike.
+- **A bitmap name of 17 characters** is cut to its first 16, as one of 20
+  is. A name that resolves to nothing was drawn in a look of its own, told
+  from the ground.
+- **Blank and whitespace lines in an ASCII skin's `weights` list** follow
+  one rule on all six cards, which nwn-mdl-spec gives as its E28: an empty
+  line is spacing, skipped; a line of spaces is a vertex that no bone
+  weighs (its faces not drawn), wherever it stands and whatever the count
+  of the rows. Until 2026-12-01 Moonglow took both alike: as a vertex, but
+  as spacing before the first row and in a list that has all its rows
+  without them. It drew three of the six cards otherwise. The cards are ASCII models;
+  compiled ones have no such lines. Each card is four quads of four vertices, its list's lines
+  by quad: A (bone a), B (bone b), S (four spaces), E (empty). The
+  results are the first three quads (low is a's place, high b's):
+
+| Card | Lines | The client | Moonglow then |
+|---|---|---|---|
+| SP | A S B A (12 rows) | low, gone, high | the same |
+| EM | A E B A (12 rows) | low, high, low | low, gone, high |
+| WS | A S B A A (16) | low, gone, high | low, high, low |
+| WE | A E B A A (16) | low, high, low | the same |
+| LS | S B A A (12 rows) | gone, high, low | high, low, low |
+| LE | E B A A (12 rows) | high, low, low | the same |
+
+- **`c_quiver`'s malformed `node pos=[...]` lines** (no `parent` line):
+  the client draws the body and the 14 arrows' meshes (body 100%, arrows
+  99% of their place). Moonglow left all 15 out and has drawn them since
+  2026-12-01.
+
+Not judged: a vertex that no bone weighs in one of a face's two triangles
+(card MX). Not blind: the places of the first rule's cards, of the name's card
+and of four quads of the skins' row were seen in the void run's pictures,
+after the predictions were fixed and before this judge was made. So it is a
+verdict by fixed rules on pictures nobody had seen, of rules whose authors
+had looked at others. It is of this build of the client alone. What isn't said: a client
+that doesn't enter the module; tabs, comments, and blank lines after the
+last row; what a compiled model does.
+
+- **Checked:** game client, `client_render.rs`'s `custom_creature_rules`
+  (2026-12-01).
+- **Moonglow:** changed for both since 2026-12-01. The skins' lines are
+  read as rule E has them ([below](#blank-lines-among-a-text-skins-weights)).
+  The quiver's: a line inside a node that begins with `node` and whose
+  second word is not letters alone is skipped (mg-mdl
+  `keywords::stray_node`). Any other `node` line there still ends a block
+  that lacks its `endnode`: the client was not asked about those.
+- **Wiki:** missing.
+
 ### A DDS with a rippling procedure loses its picture
 
 A texture with a TXI `proceduretype arturo` whose file is a DDS is
@@ -2321,8 +2630,31 @@ Dread's burning zombie's pallor: its glow `dd_ce3_txhotcoal` is an
 additive DDS with the ripple, drawn as a gray wash over the body when
 the hak's TGA of it isn't there.
 
+Where the texture has a TGA as well, the client reads the TGA for it,
+wherever the TGA is in the load order: beside the DDS in the same layer
+and under a DDS of a higher one. That is the reverse of the order for
+other textures, where a DDS anywhere in a class of layers wins over a
+TGA. The game's `tde01_lava01` (the lava of tde01 and of the Abyss
+tileset, a DXT1 DDS and a TGA both in the game's key, TXI `proceduretype
+arturo` with `distort 1`) is drawn with its TGA's picture (one still
+was taken: its moving was not compared); so is the same
+pair in `override/`, and the key's TGA under the floor's DDS put in
+`override/` as `tde01_lava01.dds`. The game ships four more such pairs:
+`c_air_skin`, `c_water_skin`, `tic01_water01`, and `tin01_water02`.
+The lava's DDS alone with its TXI is not drawn at all in this reading
+(the floor shows through the card), where the zombie's coals and the
+floor stones above were drawn gray.
+
 - **Checked:** game client, `batch6.rs`'s `batch6_bioware_dxt1` and
-  `batch6_procedure_on_dds` (2026-11-01).
+  `batch6_procedure_on_dds` (2026-11-01); the TGA beside or under the
+  DDS, `batch6.rs`'s `procedure_dds_beside_tga` (2026-12-07, builder
+  report BR87).
+- **Moonglow, the TGA:** reads a rippling texture (not shiny water) from its TGA
+  wherever it is since 2026-12-07 (mg-resman `texture_tga_first`, which
+  the renderer and Tile Properties' texture list use), so the Abyss
+  tileset's lava and tde01's are drawn with their picture. The lava's
+  DDS alone is still drawn gray, not left out
+  ([deferred](deferred.md#models-and-textures)).
 - **Moonglow:** as the client since 2026-11-02: a texture with the
   procedure whose picture is a DDS (compressed) is drawn flat gray
   (`renderer.rs`'s `procedure_picture`, its gray fitted so that the
@@ -2340,6 +2672,28 @@ the hak's TGA of it isn't there.
   opaque and sees no floor under it, keeps the gray (`TextureEntry`'s
   `lost`; test `moonglow_s_own_water_draws_a_lost_ripple_in_its_gray`),
   its pictures the same as before pixel for pixel.
+- **Wiki:** missing.
+
+### Blank lines among a text skin's weights
+
+In a model kept as text, a completely empty line among a skin's `weights`
+counts for nothing. A line that holds only white space counts as a row: a
+vertex no bone weighs, whose faces are not drawn. That holds before the first
+row and among the rows, whether or not the list is short without them. A
+short list takes the lines after it as its last rows. A compiled model has
+no such lines.
+
+- **Checked:** game client 8193.37-17, `client_render.rs`'s
+  `custom_creature_rules` (2026-12-01):
+  six cards, with empty lines and lines of four spaces. Tabs, CRLF and
+  comments are nwn-mdl-spec's (MDL-ASCII-050, -003), not seen in the
+  client. Lines after the last row are not read, and a list that takes
+  `endnode` as a row is not read either.
+- **Moonglow:** as the client since 2026-12-01 (`mg_mdl`'s `ascii.rs`,
+  `rule_e_reads_the_clients_cards`), with `endnode` and `endlist` ending a
+  list as before and comment lines skipped. The linter (so Verify) and the
+  reader's notes (so compiling) name a white line there. None of the game's
+  7,235 text models has one.
 - **Wiki:** missing.
 
 ### A DXT1's one-bit texels are opaque black
@@ -2457,9 +2811,10 @@ client's to 0.0016 to 0.0020 (by the straight distance, 0.016 to
 0.019), and each shadow within 0.003. In the replays of
 `batch6_lamp_shadow_levels`, a `shadowradius` of 25 or 30 leaves one
 shadow darker in the client than the fan gives, the commoner 10.5 m
-south-west (0.56 against 0.51), not read. Every creature
-in a lamp's reach casts at once (eight ogres in a row, each its
-shadow), and a light the player is given (`VFX_DUR_LIGHT_WHITE_20`)
+south-west (0.56 against 0.51), not read. How many
+creatures in a lamp's reach cast at once is not settled (of eight ogres
+in a row, eight shadows by eye, six runs of darker columns counted; the
+picture was not kept), and a light the player is given (`VFX_DUR_LIGHT_WHITE_20`)
 casts the shadows of the creatures about the player; the player's
 vision light casts none ("The player's own light in a dim area").
 
@@ -2504,7 +2859,7 @@ vision light casts none ("The player's own light in a dim area").
   which had counted every light's volumes at once and taken the
   darkest fall, gave 0.62, 0.68 and 0.70, Fast 0.55, 0.49 and 0.40, as High is since;
   render test `a_shadow_in_two_lamps_reach_takes_its_own_lamp_s_fall`).
-  There both lamps cast, every creature and each other's posts, by
+  There both lamps cast, the creatures there and each other's posts, by
   night; by day one light casts (the next section). Where one object's
   shadows from two lights lie over each other, the client takes the
   darker, as Fast does and High since 2026-11-28 (the next section). A placeable's `LightColor` light is read from
@@ -2559,17 +2914,18 @@ vision light casts none ("The player's own light in a dim area").
   "shadow fades to transparent at 50%"; the fall along the ground, and
   that it is the same in every light, is missing.
 
-### Every creature in a casting light's reach casts; one light by day, three by night
+### Which lights cast the creatures' shadows: one by day, three by night
 
-Every creature within a casting light's reach casts its shadow from it,
-however many: 24 commoners in a ring 5.5 m round one lamp post each
-cast one, outward (Moonglow cast 16 until 2026-11-26, the nearest the
-camera's target). Which lights cast is chosen in the whole view, about
+How many creatures, and how many doors and dynamic placeables, the
+client casts from one light is not settled: of 24 commoners in a ring
+5.5 m round one lamp post, 24 were counted by eye in a picture that was
+not kept (Moonglow cast 16 until 2026-11-26, the nearest the camera's
+target). Which lights cast is chosen in the whole view, about
 the player: by night the `max-casting-lights` (3 as it comes, as many as
 `settings.tml` says) that cast shadows nearest the player, by day only
-the nearest, whatever the setting. Each chosen light casts every
-creature in its reach, one creature from two or three of them where
-they all reach it; the lights not chosen cast nothing. Dynamic
+the nearest, whatever the setting. One creature casts from two or three
+of the chosen lights where they all reach it; the lights not chosen
+cast nothing. Dynamic
 placeables and doors cast as creatures do, from every chosen light that
 reaches them; static placeables cast none; a lamp post casts none from
 its own lamp, only from the others. Where one object's shadows from two
@@ -2597,7 +2953,7 @@ three cameras; by night both. The camera's place changes nothing.
   `reading_light_shadows` `equal_we` read again by day from three
   cameras (`MG_B3_VIEW`) and by night (`MG_B3_NIGHT`);
   `batch6.rs`'s `batch6_light_shadow_ring` (`ring`: 24 cast of 24, by
-  eye in `darker.png`; `lamps`, by day: the lamp nearest the player,
+  eye in `darker.png`, picture not reopened: it was not kept; `lamps`, by day: the lamp nearest the player,
   `MG_LAMPS_DY=-3` moving which, `MG_CASTING_LIGHTS` 1 and 3 alike) and
   `batch6_light_shadow_casters` (eight ogres, every one casting),
   2026-11-26; `batch10_casting_lights`' `kinds` (two high lamp posts
@@ -2631,11 +2987,13 @@ three cameras; by night both. The camera's place changes nothing.
   `overlap` within 0.0003 (Fast) and 0.0000 (High; High had laid each
   over the other, 0.221 too dark, until each light's darkening went into
   a mask of the darkest, laid once after the lights); render test
-  `two_lamps_shadows_over_each_other_take_the_darker`. The client casts
-  every dynamic placeable in a chosen light's reach, however many
-  (`batch10_casting_lights`' `ring`, 2026-11-28: twelve armoires 4 m
-  round one lamp post, every shadow within 0.002 of the fall). Moonglow
-  at High departs from it by the owner's ruling of 2026-11-28, "high
+  `two_lamps_shadows_over_each_other_take_the_darker`. Whether the
+  client casts every dynamic placeable in a chosen light's reach,
+  however many, is not settled (`batch10_casting_lights`' `ring`,
+  2026-11-28: twelve armoires 4 m round one lamp post, the shadows read
+  within 0.002 of the fall, but the second's under 20 pixels and the
+  commoner's beside them unread, over the client's own pixels alone).
+  Moonglow at High has a cap by the owner's ruling of 2026-11-28, "high
   cost for placeables: cap": each chosen light casts only the six
   placeables and doors nearest it (`mg_render::MAX_CAPPED_LIGHT_SHADOWS`,
   `Instance::light_shadow_capped`), every creature still; Fast casts
@@ -2899,7 +3257,15 @@ only, with the owner's leave as CLAUDE.md's last resort):
   texture-alpha and MTR meshes; there two different keys occur in 6,341
   models (5,505 without water), unread in the client. (Counted
   2026-11-29 from the models alone, by the rule's own means and keys, by a
-  program kept outside the repository. It counted no mesh as an MTR's.)
+  program kept outside the repository. It counted no mesh as an MTR's, and
+  put the 161 of tileset tti01 whose bitmap names one at mean 1: of the
+  seven MTRs of the base game six have an image of their name,
+  `tti01_iceclear`, `tti01_iceclear2d`, `tti01_icefloor`, `tti01_icetrim`,
+  `oldf_head` and `oldm_head`; none of the seven names a `texture0` or
+  `transparency`. The shipped modules and their haks, which that count left
+  out, hold MTRs in one: `doiwd.hak`, 68, of which 58 have an image of
+  their name: 56 of these name that image as `texture0`, 2 no `texture0`,
+  and none another. Counted 2026-12-01.)
 - **Wiki:** missing.
 
 ### See-through meshes of every kind go in one list
@@ -2910,8 +3276,8 @@ with `transparency 1`), its soft texels too, from one list in one
 order: the static geometry's meshes first, by their textures' alpha
 means whatever their kind ([Static placeables' see-through meshes go by
 their textures' alpha means](#static-placeables-see-through-meshes-go-by-their-textures-alpha-means);
-a bitmap that names an MTR, which has no texture of its own, counts as
-of mean 1), then the dynamic objects by their origins, farthest first,
+a bitmap that names an MTR counts as of the mean of the image of its own
+name, where one stands beside the MTR, else of mean 1: below), then the dynamic objects by their origins, farthest first,
 whatever their meshes' kinds. Within one object the meshes go in its
 model's order, those with `transparencyhint` after the others; and
 where an object has more than 16 of those, they go in libstdc++'s
@@ -2923,8 +3289,49 @@ pictures'. It was made from 72 pairs (computed: 24 + 24 + 24, the sets
 `same`, `mixed` and `static`), three pictures. 13 pairs more were then
 predicted from it, and 11 came out as predicted; for the other two (an
 MTR's 2nd and 3rd of 20 meshes, its 19th and 20th) the rule was changed,
-so that the final rule has had no fresh test. Every card is one of ours,
-on tcn01: no stock model or tile was compared.
+so that the rule had no fresh test until 2026-12-01's (below), on pairs it
+was not made from. Every card is one of ours, on tcn01: no stock model or
+tile was compared.
+
+A fresh test (2026-12-01, the predictions committed before the run) came
+out as follows. As the rule predicted: two MTR meshes of a 20-mesh model;
+a hint of 2 and one of 1, whichever is listed first; 17, 16 and 33 hint
+meshes (the 2nd and 3rd, the 2nd and 3rd, the 19th and 20th); a hint mesh
+and a mesh of `alpha` under 1 of two dynamic placeables, whose nearer
+mesh is 2 m before its model's origin. Not as the rule: a static mesh
+whose bitmap names an MTR with a `texture0`, where an image of the
+bitmap's own name stands beside the MTR. It was put by that image's mean
+(0.3), neither by 1 nor by `texture0`'s (0.9): drawn after a static card
+of mean 0.6, which `texture0`'s mean would have put after it, and after
+one of 0.95. Only the first of the two pairs of tests tells the
+image's mean from `texture0`'s. Where no such image stands, nothing new is
+said. A second run the same day (`see_through_mtr`, predictions committed
+before it) asked the three cases the first left, with an own image of mean
+0.7 between plain cards of mean 0.6 and 0.8: the MTR names its own image
+as `texture0`, names no `texture0`, or has no `transparency` (the mesh
+`transparencyhint 1`). In all three the client drew the card before the
+one of 0.6 and after the one of 0.8, as the own image's mean has it; 1 would have
+put it first in both, 0 or 0.5 last in both. The run does not cover: a mean
+of a texture's TXI (`alphamean`), an image of TGA, PLT or DXT1, shiny
+water (a static mesh of its own kind), a renamed bitmap, `materialname`
+and a dynamic holder. (Of an own image that is a PLT Moonglow takes 0.5,
+as of any PLT: our own rule here, not seen in the client.) Neither this rule nor its rival: a dynamic mesh of `alpha` under 1
+and static water (patched `fswater`): two of the four pairs' overlaps
+failed the test's own measure of a mixed color, so no rule is taken from
+it. Those overlaps, read after the run, are within 2 of 255 of the water
+laid over a copy in which the card is already drawn, and 14 or more off
+in one color from the card drawn after the water or not seen: what that rule predicts, but a
+reading made afterwards. The client's picture has the area's fog and
+Moonglow's, from which the measure was tried, has none. Drawn again with
+it (`see_through_fresh_fog`, no client run, the limits as they were),
+Moonglow's picture gives 0 mixed pixels for the two pairs that give 580
+and 609 without it: the measure fails under fog whatever the order, in
+Moonglow's order too, so it can't be read there. In that picture the
+four pairs' colors (both cards alone, the overlap) are the client's
+within 1 of 255, read after the run: the rule isn't contradicted, and
+nothing is changed by it; the test's verdict stays neither. Still untested is the order of
+static textures of one mean: Moonglow takes the depth's (the client's is
+its `std::sort`'s over its whole texture list).
 
 - **Checked:** game client 89.8193.37, `client_render`'s batch10
   (2026-11-28), cards 1 m square on placeables in tcn01, each pair read
@@ -2939,21 +3346,58 @@ on tcn01: no stock model or tile was compared.
   The predictions made before the first two sets and `static` were wrong
   in 12, 14 and 2 of 24. `soft::reading_soft_depth`'s two pairs that looked the
   reverse of each other were of a model of more than 16 hint meshes, as
-  the `std::sort` simulation gives both.
-- **Moonglow:** since 2026-11-28 (`mg-render`'s `renderer.rs`: the
+  the `std::sort` simulation gives both. `see_through_fresh` (2026-12-01,
+  10 tests of 4 pairs each, 5 controls, 4 references and their edges): one
+  run, three pictures alike, the judge and its predictions frozen before.
+  `see_through_mtr` (2026-12-01, eight tests of 4 pairs, two of them
+  controls known from the first run, 4 references and their edges, 5
+  other cards): one run, three pictures read alike, the prediction table,
+  scene and judge committed before it; the judge's middle margin was
+  written after Moonglow's pictures of an earlier scene of it, before any
+  of the client's.
+- **Moonglow:** (a static mesh whose bitmap names an MTR goes by its own
+  image's mean since 2026-12-01, `own_image_mean` in `renderer.rs`; by 1
+  before: of the shipped modules' 1,462 areas, 9,162 pictures, 16 differ
+  by it, in iwd01's di_malador and area013, 1 to 6 pixels each at
+  1280x800; tileset tti01's 161 ice meshes, the base game's only case,
+  draw the same: `tti01_iceclear` reflects an environment map and keeps its
+  own alpha, read in Moonglow's shader only) since 2026-11-28 (`mg-render`'s `renderer.rs`: the
   see-through key, `in_client_hint_order`, `std_sort_order`): of the
   same pictures drawn again, Shaders on 85 of 85 (computed: 24 + 24 + 24
-  + 13); off 83 of 83 read, 2 not readable: the rule was made from 72 of
+  + 13); off 84 of 84 read, 1 not readable: the rule was made from 72 of
   them and altered after the 13 others, so agreement with them is no test
-  of it. The two are `static`'s pairs 16 and 17, a static card before and
-  behind static water, the [deferred list](deferred.md)'s "Static water
-  and a static card". Replayed 2026-11-29 at b78c80d6, e9f82cbb and
-  e89c9cd0, whose picture of `static` with the Shaders off is the same
-  byte for byte. The record of what the client drew first is
+  of it. The one is `static`'s pair 17, a static card behind static
+  water, the [deferred list](deferred.md)'s "Static water and a static
+  card". Replayed 2026-11-29 at b78c80d6, e9f82cbb and e89c9cd0, whose
+  picture of `static` with the Shaders off is the same byte for byte; and
+  at 797a8fcd, the same file still. Pair 16, the card before the water,
+  is the client's since 2026-11-30, read off by the red: Moonglow's own
+  water with `transparencyhint` was drawn with the see-through meshes'
+  solid parts, before every one of them, and the red was laid over it
+  (103 of 255 where it is 117 over the ground; 118 since). It is drawn
+  after them now, its solid parts first, as its water without the hint
+  (`Draw::after_soft`), of an instance drawn whole: the ordinary water
+  (all 83 of ttr01's water meshes have the hint, and 2,013 of the 2,915
+  of the stock tiles, counted 2026-11-30). A soft edge before it now lies
+  over what is under the water, darker where that is darker, as with the
+  Shaders on. No stock water mesh of alpha 1 has a soft part (with the
+  Shaders off and the default reflection: its texture names a
+  `bumpyshinytexture`, so its alpha is the reflection's; placeables whose
+  `Reflection` is overridden were not checked), so its soft parts are
+  only custom content's. Nothing with the Shaders on changed: the
+  replay's picture and three views' are the same files.
+  Moonglow's own water of mesh `alpha` under 1 (ttu01's 80 water meshes,
+  2 other tiles' of the stock ones) goes after them too since 2026-11-30,
+  keeping its blending: no game picture, code read only (with the Shaders
+  on such water is drawn after the copy, `late`, its comment naming the
+  Shrine of Umberlee's). It went among them by its mean, so that a soft
+  card under it was hidden where it wrote its depth first. Test
+  `moonglow_s_own_water_of_alpha_under_1_is_drawn_after_the_see_through_meshes`.
+  Test `moonglow_s_own_water_with_the_hint_is_hidden_behind_a_see_through_card`. The record of what the client drew first is
   `client_render/see_through_client.txt`, made by
   `tools/nwclient/see_through_table.py` from the client runs' logs,
-  and the tests hold Moonglow (and a client's picture) to it, pairs 16
-  and 17 as known. A card that was not drawn would give no mixed
+  and the tests hold Moonglow (and a client's picture) to it, pair 17
+  as known. A card that was not drawn would give no mixed
   pixels either, which reads as the nearer one first: the tests look for
   each card's own color where the other does not stand. Tests
   `see_through_kinds_are_drawn_in_one_list`,
@@ -3037,12 +3481,76 @@ meshes are each their own.
   order, in two static placeables and a tile's model; `MG_UNMARKED=1`
   for the opacity); `programs.rs`'s `program_choice_in_the_client` with
   and without `MG_STATIC=1` (2026-10-29), which first showed it.
+  Across models: `batch8d.rs`'s `batch8d_bucket_across_models`
+  (2026-11-25, 89.8193.37: four sets of two static placeables, one card
+  each, both naming the set's texture, one opaque and one `alpha 0.5`,
+  the models and the area's order varied; a card's `NO_DISCARD` marked
+  in one run, the cards as drawn in another): every card kept its own
+  `NO_DISCARD` and opacity (opaque 1, `alpha 0.5` 0) in all four sets,
+  whichever model or area order. Two static placeables of one texture
+  do not share a bucket: the client keeps each model's meshes apart.
 - **Moonglow:** as the client since 2026-11-02, in a tile and a static
   placeable: a mesh takes the alpha of the first of its model's meshes
   naming the same textures, case not counted (`mg-render`'s
   `GpuMesh::bucket`; `static_geometry_s_meshes_of_one_texture_take_the_first_one_s_alpha`).
-  A bucket of several models' meshes isn't read: each model's are kept
-  apart.
+  Each model's meshes are kept apart from another model's, as the
+  client keeps them.
+- **Wiki:** missing.
+
+### Stock tiles' buckets in an area, by day
+
+By day, the client draws the meshes of a stock tile that share a texture as the
+previous finding says: each tile model has its own bucket, with its first mesh's
+alpha. This is today's order, and Moonglow's (A1).
+
+The other hypotheses all lost:
+- one bucket for the area's tiles of that texture, at its first mesh's alpha,
+  whichever tile is first (Aa or Ab);
+- no bucket on stock tiles, each mesh at its own alpha (A0).
+
+The test area held three of `tdm01`'s crystal tiles: `tdm01_u04_01`,
+`tdm01_u07_01` and `tdm01_u06_01`. All three name `tdm01_crystal01`, with
+`alpha 0.5` on one mesh a tile. Beside them stood a control tile of our own.
+
+Design 5's frozen run read A1 on 2026-12-02. It started the client once and took
+three pictures, each only once the camera check had passed on six reference
+cards. Shaders off and on agreed. The orchestrator judged a full copy of the
+scratch again and got the same lines.
+
+What decided each pair:
+- `u04` alone told A1, A0 and Aa apart: 4,055 px for A1/A0, 5,272 for A1/Aa and
+  1,066 for A0/Aa. No other tile repeats that reading. These are pixels where the
+  two hypotheses' pictures differ, counted after the cards and every pixel the
+  fog changes are taken out. A pair is decided on 400 px at the least.
+- The pairs with Ab were told by `u06` (4,119 px) and by the control tile (3,812).
+- `u07` told nothing where it stood.
+
+The first day run (2026-12-01) could not tell, because of the fog:
+- The client always draws the area's fog. Here it was black, from 30 m to
+  `FogClipDist` 45 (see [Fog](#fog)). A `SunFogAmount` of 0 sets where the fog
+  starts, not whether there is any.
+- The judge drew Moonglow's pictures without fog.
+- The far row's stock tiles stood 34 to 44 m from the eye, so the client drew
+  them at about 0.56 of Moonglow's brightness. The near row's tiles, fogged only
+  at their far edge, were at 0.97.
+- Design 5 drew Moonglow with the area's fog. It kept every stock tile nearer
+  than the fog's start, and judged only pixels the fog leaves alone.
+
+At night, a tile's meshes are keyed by its night animation. The question there
+is whether a keyed mesh keeps its bucket (B1), takes its own animated alpha
+(B0), or takes the bucket's alpha from the file with the animation's alpha left
+out (B2, with B3 meaning the animation is not played). It is not settled. The
+run's only spot that the occlusion search allowed failed its doctored control.
+The night waits for a design of its own ([deferred](deferred.md)).
+
+- **Checked:** game client, `tile_bucket.rs`'s `tile_bucket_day` on the branch
+  tile-order-run, which is never merged (design 5, 2026-12-02, 89.8193.37).
+  - The hypotheses are `mg-render`'s `TileBucket`, on that branch only.
+  - The judge's controls were asserted on Moonglow's side first: each
+    hypothesis's own picture, plain and doctored; a known gain and offset;
+    gains of 0.2 and 5 refused; five wrong cameras voiding; a pair cut to 399
+    px voiding.
+- **Moonglow:** as the client: `mg-render`'s `GpuMesh::bucket`, unchanged.
 - **Wiki:** missing.
 
 ### A face casts the sun's shadow from its front only
@@ -3205,7 +3713,8 @@ cut-out](#which-txi-makes-a-mesh-a-cut-out)).
   texels"): two meshes of one model go in the client's order ("See-through
   meshes of every kind go in one list"). Moonglow's own water (the
   Shaders switch off, or the game's water off) is drawn after the soft
-  parts and the shadows since 2026-11-28 (`Draw::after_soft`): hidden
+  parts and the shadows since 2026-11-28 (`Draw::after_soft`; read with a
+  pool without the hint, water with it only since 2026-11-30): hidden
   behind a card's soft texels as the client's (`reading_soft_depth`'s
   cards over ttr01's pool, its Shaders-off picture looked at before and
   after: the pool's gray no longer under the cards), and taking no
@@ -3540,6 +4049,50 @@ and for how long:
 - **Wiki:** differs. visualeffects.2da asks whether `Imp_Root_S_Node`
   works at all: it does not. Model Special Nodes says a missing node
   "should default to the root node": a missing hook draws nothing.
+
+### Palettes of more than 176 rows
+
+A `pal_*` texture of 256 rows in the user folder's `override` is drawn in
+all of them: a color is the row of its number counted from the top (color
+0 is the top row), 176, 200, 254 and 255 among them. So it is for the ten
+layers of a PLT (four of the body's, six of the armor's), each in a flat
+palette of its own, and for a part's own color to 254. A part's 255 is
+none, and drawn in the armor's, as one with no field.
+
+The server reads such colors from a blueprint as they are and keeps them
+through `ObjectToJson` and `JsonToObject`. A script's go to 175:
+`CopyItemAndModify` with 176 to 254 or 256 gives a valid copy with the
+color unchanged, and `SetColor` with 176 to 256 or -1 does nothing. 255 is
+refused for an armor's color. For a part's it takes the color away. -1 is
+255 to `CopyItemAndModify`: it takes a part's away, and an armor's is
+written as 255. So a script reaches the rows past 175 only through a
+blueprint or JSON. (The server had the game's own palettes. Whether a
+larger one there would let a script past 175 was not tried.)
+
+Not shown by the run: palettes that are not flat, 24-bit ones (it was 32-bit
+TGA), one with fewer rows than the color, a hak's, the inventory's icons,
+the game's own color choosers, cloaks, robes, wings and tails, and other
+versions of the game.
+
+- **Checked:** game client 89.8193.37, one start on 2026-12-01 with the
+  palettes, a skeleton and flat boards of our own, three pictures judged by
+  a program and a specification frozen before it (judge's output sha256
+  `35fd2335f6028cbdced6a2b310fa5d693a1fe3ed8eca2ee415bf16e6ed85f1ed`, the
+  run's log `249146bdf89c3cb2a99cb7b6b80fbec7175c7235a6ed8a9537bbb28642f9eefb`,
+  the client's `cda1eb4b14d70ca6cfe4a4713311aef613c1001492f46f037643097e80a498a4`,
+  the pictures at 3 and 8 seconds
+  `6e4b77c1332a7211e45aeaec248bc795dc25d4975267928fbe968dc2e16c0671`, at 15
+  `947d47386664d90b92d67a67f43527a22dbfa5de33f1a221ff8c8eb57fabccd0`, the
+  frozen files' list
+  `1e17c47ffc48c194170ef8788c92cee8bc63fbef9171606936cfdb101b2e7325`).
+  Looked at afterwards: the 14 boards are in place and none is covered. The
+  picture at 15 seconds differs from the first only in the compass and, by
+  at most 11 levels, in the ground. The server: `engine_palette_rows.rs`,
+  which holds all of it, with the game's own palettes.
+- **Moonglow:** `mg_image::plt::Plt::colorize` and the color lists
+  (`widgets::palette_color`), which have the palette's rows.
+- **Wiki:** wrong ([the edit](wiki-corrections/14618045-plt-palette-rows.md)):
+  "always 176 (0 - 175)", "no more than 176 entries".
 
 ## Talk tables and 2DAs
 
@@ -3935,9 +4488,10 @@ or not and Useable or not, and the older single `VisualTransform` struct
 (floats `ScaleX`… `RotateX`… directly) too: `GetObjectVisualTransform`
 returns what the file says for each. Its own save writes a transform a
 script set the same way, with `ScaleX` holding the script's one scale and
-`ScaleY` and `ScaleZ` left 1. The client draws it on every one of them
-but a static placeable, which it draws upright and at full size; what
-the rotations turn is in "What a visual transform's rotations turn".
+`ScaleY` and `ScaleZ` left 1. The client draws it on a placed placeable,
+Useable or not, but not on a static one, which it draws upright and at
+full size (an item's whole transform was not looked at there); what the
+rotations turn is in "What a visual transform's rotations turn".
 Saved as a `.mod`, as a folder or through a nasher project (Moonglow's
 JSON, packed by neverwinter.nim's `nwn_gff`), the fields are the same.
 
@@ -3948,6 +4502,65 @@ JSON, packed by neverwinter.nim's `nwn_gff`), the fields are the same.
 - **Wiki:** "Placeables and the Toolset" says transforms are for "a
   usable placeable or a creature"; the engine applies them to placeables
   that aren't Useable as well, and to doors and items.
+- **Wiki:** missing.
+
+### A creature blueprint's visual transform is not read
+
+A creature made with `CreateObject` from a blueprint (UTC) that has a
+visual transform for the whole model (scope 0, scale 2), as
+`VisTransformList` or as the older `VisualTransform` struct, has none:
+`GetObjectVisualTransform` returns 1, and a save has none of it. The same
+fields copied onto a placed creature (the GIT) are read, both of them, and
+a save keeps the 2. What an encounter brings is not settled (its area
+entered by a creature, with no player on the server, it brought nothing,
+in two runs), nor are a blueprint's entries for its parts (scopes other
+than 0). Placeables' and items' blueprints are read (the next finding).
+
+- **Checked:** engine, `engine_visual_transforms.rs`
+  (`the_engine_and_a_blueprint_s_visual_transform`, and the next
+  finding's test with the list as the engine writes it).
+- **Wiki:** missing.
+
+### Which blueprints' visual transforms are read, and what carries one
+
+Set by script (`SetObjectVisualTransform`: Scale 2, Z rotation 30°, Z
+translation 0.5 m), an object's transform is one field, `VisTransformList`,
+in its `ObjectToJson` (with its state or without: no other field differs
+from before) and in a save's GIT. Its one struct (id 6) has `Scope` and,
+for each axis, a struct of `TimerType`, `ValueTo` and `LerpType`. The
+scale is `ScaleX` alone: `ScaleY` and `ScaleZ` stay 1.
+
+A blueprint with the three values, in any of four forms (the list as
+Moonglow writes it, the older `VisualTransform` struct, the list as the
+engine saved it, the engine's whole JSON of a scaled object), gives an
+object made from it:
+
+| | Creature | Placeable | Item | Door |
+|---|---|---|---|---|
+| Its fields placed in the GIT | all three | all three | all three | all three |
+| `CreateObject` | none | all three | all three | makes no door |
+| `JsonToObject` of `TemplateToJson` | all three | all three | all three | all three |
+
+From a placed object that has the transform, or one a script gave it to,
+all four kinds keep all three values in each of: `CopyObject`,
+`JsonToObject` of `ObjectToJson`, and `RetrieveCampaignObject` of
+`StoreCampaignObject`, saved and loaded with the object's state or
+without. A transform read is the same two seconds later. So a
+creature made by a script comes scaled by `JsonToObject` of its
+blueprint's JSON, or by a call in its spawn script.
+
+An entry at rest (every axis at 1 or 0) is read as 1, and carried as 1 by
+`CopyObject` and `JsonToObject`. Of an object with both the list and the
+older struct, the list is read, an entry at rest too.
+
+The server's readings alone: no client was run, and scopes other than 0
+were not tried. The placeables tried are not static.
+
+- **Checked:** engine, `engine_visual_transforms.rs`
+  (`the_engine_s_own_visual_transform_and_what_carries_it`,
+  `the_engine_reads_an_entry_at_rest_as_1`).
+- **Moonglow:** `crates/mg-area/src/edit.rs` (`scale_fields_over`),
+  `crates/mg-module/src/instances.rs` (`remade`).
 - **Wiki:** missing.
 
 ### A visual transform doesn't move a walkmesh
@@ -4221,7 +4834,7 @@ missing. A store gets its five pages; a sound's `Priority` is recomputed; a
 placeable without `Static` gets !`Useable`; an encounter's `CreatureList`
 is sorted by CR, then resref. Triggers and encounters stand at the
 outline's first point clicked, with relative X/Y and absolute heights
-(ground + 0.025 m); a trigger's points are saved in Aurora's own order
+(ground + 0.025 m); their points are saved in Aurora's own order
 ([A trigger's outline](#a-triggers-outline-its-points-order-its-heights-and-trigger-type)).
 Everything faces north.
 
@@ -4236,11 +4849,25 @@ Everything faces north.
 the order of the clicks: a clockwise drawing is reversed (five corners
 P1…P5 clicked clockwise are saved P1 P5 P4 P3 P2, which no rotation
 gives), and the list then starts at the point of smallest X relative to
-the trigger's position (of two alike, the one of smaller Y; one case).
+the trigger's position; of two at exactly the same X, the one clicked
+first, whatever its Y (four ties: the encounters ENC_HALF and ENC_TWO,
+the triggers TRG_TWO and TRG_ONE, `encounter-redraw/`; TRG_ONE's first
+and second clicks tied, and the first, of the greater Y, starts it).
 The comparison is exact: a corner clicked 1.9e-6 west of the first is
 saved first. A concave outline is kept as drawn (no hull). The trigger
 stands at the first click, so (0, 0) is among the points but not
-always the first. Generic, trap and transition triggers alike.
+always the first. Generic, trap and transition triggers alike, and
+encounters: their outline is saved in the same order.
+
+**Redraw Polygon** puts the object at its new first click and at height
+0, the points relative to it at the ground + 0.025, triggers and
+encounters alike: gamma's pasted trigger at 5.53 m (`35` to `36`), and
+`encounter-redraw/00-raised` to `01-redrawn` (2026-12-05): ENC_HALF at
+`ZPosition` 0.5, redrawn clockwise from (18, 17), saved at (18.02,
+17.03, 0) with points (-4.04, -3.98), (0, -3.98), (0, 0), (-4.04, 0);
+ENC_TWO at 2.0, counterclockwise from (30, 13), saved at (30.03, 13.05,
+0) with points (-3.98, 3.98), (-3.98, 0), (0, 0), (0, 3.98); every point
+Z 5.025 on ground 5 m up.
 
 **Heights.** Painting, Redraw Polygon and a drag with the mouse each put
 every point at the ground (walkmesh) under it + 0.025, point by point;
@@ -4266,12 +4893,18 @@ all the same.
 - **Checked:** Aurora, `transition-triggers/01-painted.mod`,
   `04-base.mod`, `05-concave.mod` (eight drawings of known clicks),
   `06-typechange.mod`, and `24` to `48` (round two, the heights;
-  2026-11-12); `aurora_trigger_order.rs` holds every trigger of `04`,
-  `05` and `23` to Moonglow's order and its points to the ground.
+  2026-11-12); `encounter-redraw/` (`00-raised` to `01-redrawn`, the
+  encounters; `02-triggers` to `04-triggers-tied`, the tied triggers;
+  2026-12-05, the module `encprobe` with its objects written by hand);
+  `aurora_trigger_order.rs` holds every trigger of `04`, `05` and `23`
+  to Moonglow's order and its points to the ground, and the redrawn ones
+  to the position, the order (fed the clicks), and the heights.
 - **Moonglow:** the order is `mg_module::instances::outline_order`,
-  taken by placing, the Alt rectangle and Redraw Polygon
-  (`crates/mg-ui/src/area_view.rs`, `place`, `redraw_outline`); Redraw
-  Polygon puts the trigger at height 0 as Aurora's; a trigger moved (a
+  taken by placing, the Alt rectangle, Redraw Polygon and the corner
+  handles, for triggers and encounters (`crates/mg-ui/src/area_view.rs`,
+  `place`, `redraw_outline`); Redraw Polygon puts the object on its
+  first click at height 0 as Aurora's, a corner edit on its first corner
+  as saved; a trigger moved (a
   drag, the arrows, Adjust Location, Q and E, a paste) keeps its
   `ZPosition` and has each point put on the ground against it (`PointZ`
   = the ground + 0.025 − `ZPosition`, `mg_area::edit::move_edits_on`,
@@ -4487,6 +5120,35 @@ hasn't) is left out by Refresh Palette, and put in the first category
 - **Checked:** Aurora, the captures `wave1/saveas.mod`,
   `wave1/refresh-items.mod`, `wave1/pal2-refresh2.mod`,
   `wave1/pal2-newcat.mod` and `wave1/pal2-saveas.mod`.
+
+Aurora has no command that adds, renames, or deletes a palette category:
+its only palette category dialog is Select Category
+(`TdlgPaletteChooser`), and a skeleton is changed outside it. So a
+category deleted from a module's skeleton leaves its blueprints as said
+above: out of a Refresh Palette, and into the first category at an Edit
+and OK. Moonglow's Delete Category (on the Custom palette's menu, for a
+category the module added) asks instead where the module's blueprints
+go, so that none leaves the palette.
+
+- **Checked:** the Aurora form inventory
+  (`docs/parity/aurora-ui-inventory.md`, decoded from Aurora's forms).
+- **Moonglow:** `crates/mg-ui/src/palette_categories.rs` (`delete`).
+
+A module skeleton made anew (Moonglow's New Palette: one category from
+nothing, `NAME` and `ID` 0, `RESTYPE` and `NEXT_USEABLE_ID` at the
+root, no "assign to new category" node; or a skeleton file kept as it
+is) reads in Aurora as any skeleton of the module's: the Custom tab
+shows the custom palette's categories by name with their entries, a
+save writes the skeleton back byte for byte and keeps every entry, and
+Refresh Palette makes the same entries (a hak's blueprint in a category
+the skeleton lacks left out, a hidden one too). Aurora writes a
+category's `NAME` before its `ID`.
+
+- **Checked:** Aurora, `aurora_new_palette.rs` (the captures
+  `newpal/`, made by `examples/new_palette_probe_module.rs`).
+- **Moonglow:** `crates/mg-module/src/palette.rs` (`new_palette`,
+  `empty_skeleton`, `skeleton_file`), `palette_categories.rs`
+  (`new_window`).
 
 ### Build › Compile › Encounters
 

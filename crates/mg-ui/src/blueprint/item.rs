@@ -7,6 +7,7 @@
 //! Every change also stores the item's recomputed `Cost` (in the same
 //! undoable command), as Aurora does on OK.
 
+use mg_uikit::scrolling::NestedScroll as _;
 use std::sync::Arc;
 
 use egui::Ui;
@@ -85,6 +86,44 @@ fn worn_by_either(game: &GameData, row: usize) -> bool {
     t.get_int(row, "ModelType") == Some(3)
         || t.get(row, "ItemClass").is_some_and(|c| c.eq_ignore_ascii_case("cloak"))
         || t.get_int(row, "GenderSpecific") == Some(1)
+}
+
+/// Whether an item of base item `row` is drawn on a body: armor and
+/// cloaks, which the race and the phenotype change too.
+fn worn_on_a_body(game: &GameData, row: usize) -> bool {
+    game.table("baseitems").is_ok_and(|t| {
+        t.get_int(row, "ModelType") == Some(3)
+            || t.get(row, "ItemClass").is_some_and(|c| c.eq_ignore_ascii_case("cloak"))
+    })
+}
+
+/// Whose body the item is shown on: armor and cloaks on the one chosen,
+/// another item on a human's, a woman's where it looks different on one.
+fn wearer(f: &Form<'_>) -> mg_preview::Wearer {
+    match f.app.game.as_deref().is_some_and(|g| worn_on_a_body(g, base_row(f))) {
+        true => f.app.wearer(),
+        false => mg_preview::Wearer::human(on_woman(f)),
+    }
+}
+
+/// What the Appearance page says under Shown on where the item names
+/// models the game has not for the body shown: which, and nothing of what
+/// the game draws in their place.
+fn missing_said(game: &GameData, item: &Struct, wearer: &mg_preview::Wearer) -> Option<String> {
+    let mut named: Vec<String> = Vec::new();
+    for m in mg_preview::missing_models(game, item, wearer) {
+        if m.as_a_man_s {
+            return Some(format!("No model of cloak {} made for a woman: a man's shown", m.number));
+        }
+        let part = PART_PIECES.iter().position(|pieces| pieces.contains(&m.piece));
+        // (A part's right and left of one list are said once.)
+        let name = part.map_or("cloak".into(), |i| ARMOR_TITLES[i].to_lowercase());
+        let name = format!("{name} {}", m.number);
+        if !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    (!named.is_empty()).then(|| format!("No model made for this body: {}", named.join(", ")))
 }
 
 /// Whether the item is shown on a woman (Options › General, or the
@@ -355,7 +394,7 @@ fn part_choice(
 fn pick_part(f: &mut Form<'_>, ui: &mut Ui, what: &str, labels: &[&str], choices: &[Choice]) {
     let current = part_number(&f.root, labels[0]).unwrap_or(0);
     f.mark_mixed(ui, labels[0]);
-    if let Some(v) = pictured(f, ui, (what, choices, current), (labels, &|row| row), true) {
+    if let Some(v) = pictured(f, ui, (what, choices, current), (labels, &|row| row), (true, None)) {
         set_part(f, what, labels, v);
     }
 }
@@ -366,14 +405,14 @@ fn pick_part(f: &mut Form<'_>, ui: &mut Ui, what: &str, labels: &[&str], choices
 /// part `part(row)` beside the row the pointer rests on (on a woman where
 /// the page shows it on one), made as the palette's are and kept. The row
 /// chosen.
-fn pictured(
+fn pictured<'c>(
     f: &mut Form<'_>,
     ui: &mut Ui,
-    (name, choices, current): (&str, &[Choice], i64),
+    (name, choices, current): (&str, &'c [Choice], i64),
     (labels, part): (&[&str], &dyn Fn(i64) -> i64),
-    wheel: bool,
+    (wheel, spoken): (bool, Option<&'c str>),
 ) -> Option<i64> {
-    let female = on_woman(f);
+    let wearer = wearer(f);
     let picks = f.picks();
     let (app, root) = (&mut *f.app, &f.root);
     // (An armor's part: that part alone too.)
@@ -383,10 +422,16 @@ fn pictured(
     let mut shown = move |ui: &mut Ui, row: usize| {
         let n = part(row as i64).clamp(0, i64::from(u16::MAX)) as u16;
         let item = labels.iter().fold(root.clone(), |item, label| with_model(&item, label, n));
-        super::item_part_picture(app, ui, &item, female, pieces);
+        super::item_part_picture(app, ui, &item, wearer, pieces);
     };
     let list = super::situated::pick_list(picks, name, choices, current, PART_WIDTH).ordered();
     let list = if wheel { list.wheel() } else { list };
+    // (Named where the label beside it names the field before it: a
+    // composite part's color, beside its model.)
+    let list = match spoken {
+        Some(spoken) => list.name(spoken),
+        None => list,
+    };
     list.about(&mut shown).show(ui)
 }
 
@@ -489,8 +534,10 @@ fn part_colors(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
             super::row(ui, |ui| {
                 f.mark_mixed(ui, &label);
                 // Without one of its own: the armor's, as it shows.
-                let shown = color.unwrap_or(f.int(channel.field()).clamp(0, 175) as u8);
+                let shown = color.unwrap_or(f.int(channel.field()).clamp(0, 255) as u8);
                 let text = color.is_none().then_some("Default");
+                // (Not 255: that is none of its own.)
+                let palette = (palette, 254);
                 if let Some(v) = f.palette_pick(ui, game, &what, &label, palette, shown, text)
                     && Some(v) != color
                 {
@@ -567,6 +614,16 @@ fn part_icon(
 /// in sight: a line out of sight is skipped whole, nothing of it made (a
 /// base item with a thousand icons had them all read and drawn at once,
 /// then each given its room one by one every frame).
+/// A picture grid's cell `at`: a Tab stop only if it is the one chosen
+/// (`on`), the one the arrows went to, or the first where none is shown.
+fn pick_sense(on: bool, at: usize, any_on: bool, refocus: Option<usize>) -> egui::Sense {
+    if on || refocus == Some(at) || (at == 0 && !any_on) {
+        egui::Sense::click()
+    } else {
+        egui::Sense::CLICK
+    }
+}
+
 fn icon_grid(f: &mut Form<'_>, ui: &mut Ui, game: &GameData, numbers: &[u16]) {
     let label = "ModelPart1";
     let current = part_number(&f.root, label).unwrap_or(0);
@@ -588,8 +645,13 @@ fn icon_grid(f: &mut Form<'_>, ui: &mut Ui, game: &GameData, numbers: &[u16]) {
     let lines_tall = ((ICON_GRID_TALL + gap.y) / step.y).floor().max(1.0);
     let mut largest = cell;
     let mut chosen = None;
+    // (One Tab stop, the icon chosen: the arrows go through the others.)
+    let focus_id = id.with("focus");
+    let refocus: Option<usize> = ui.data_mut(|d| d.remove_temp(focus_id));
+    let current_shown = numbers.iter().any(|&n| i64::from(n) == current);
+    let mut stepped = None;
     let scroll = egui::ScrollArea::vertical().max_height(lines_tall * step.y - gap.y).id_salt(id);
-    scroll.show(ui, |ui| {
+    scroll.show_nested(ui, |ui| {
         let per = (((ui.available_width() + gap.x) / step.x).floor() as usize).max(1);
         let lines = numbers.len().div_ceil(per);
         let size = egui::vec2(ui.available_width(), (lines as f32 * step.y - gap.y).max(0.0));
@@ -597,7 +659,15 @@ fn icon_grid(f: &mut Form<'_>, ui: &mut Ui, game: &GameData, numbers: &[u16]) {
         let clip = ui.clip_rect();
         let first = ((clip.top() - grid.top()) / step.y).floor().max(0.0) as usize;
         let last = (((clip.bottom() - grid.top()) / step.y).ceil().max(0.0) as usize).min(lines);
-        for (i, &n) in numbers.iter().enumerate().take(last * per).skip(first * per) {
+        // (The icon chosen and the one the arrows went to are drawn out of
+        // sight too: the grid's Tab stop, and the one to scroll to.)
+        let chosen_at = numbers.iter().position(|&n| i64::from(n) == current);
+        let shown = first * per..(last * per).min(numbers.len());
+        let extra = [chosen_at, refocus].into_iter().flatten();
+        let extra: Vec<usize> =
+            extra.filter(|i| *i < numbers.len() && !shown.contains(i)).collect();
+        for i in shown.chain(extra) {
+            let n = numbers[i];
             let (line, column) = (i / per, i % per);
             let at = grid.min + egui::vec2(column as f32 * step.x, line as f32 * step.y);
             let rect = egui::Rect::from_min_size(at, cell);
@@ -607,8 +677,16 @@ fn icon_grid(f: &mut Form<'_>, ui: &mut Ui, game: &GameData, numbers: &[u16]) {
             let item = with_model(&f.root, label, n);
             let alt = format!("Appearance {n}");
             let layers = icon(f, &ui, game, &item);
-            let r = crate::images::stacked_drawn(&mut ui, &layers, (1.0, CHOICE_TALLEST), &alt)
-                .on_hover_text(alt);
+            let sense = pick_sense(i64::from(n) == current, i, current_shown, refocus);
+            let r =
+                crate::images::stacked_drawn(&mut ui, &layers, (1.0, CHOICE_TALLEST), &alt, sense)
+                    .on_hover_text(alt);
+            if refocus == Some(i) {
+                r.request_focus();
+                r.scroll_to_me(None);
+            }
+            // (The arrows step one icon either way, along the lines.)
+            stepped = stepped.or(crate::widgets::grid_arrow_pick(&ui, &r, i, numbers.len(), 1));
             largest = largest.max(r.rect.size());
             if i64::from(n) == current {
                 let stroke = egui::Stroke::new(1.0, mg_uikit::tokens(ui.ctx()).accent);
@@ -619,6 +697,10 @@ fn icon_grid(f: &mut Form<'_>, ui: &mut Ui, game: &GameData, numbers: &[u16]) {
             }
         }
     });
+    if let Some(i) = stepped {
+        chosen = Some(numbers[i]);
+        ui.data_mut(|d| d.insert_temp(focus_id, i));
+    }
     if kept != Some((numbers_key, largest)) {
         ui.data_mut(|d| d.insert_temp(cell_id, (numbers_key, largest)));
         ui.ctx().request_repaint();
@@ -682,9 +764,14 @@ fn part_grid(
     type Sizes = std::collections::HashMap<u16, egui::Vec2>;
     let mut sizes: Sizes = ui.data(|d| d.get_temp(sizes_id)).unwrap_or_default();
     let mut learned = false;
-    egui::ScrollArea::vertical().max_height(height).id_salt(id).show(ui, |ui| {
+    // (One Tab stop, the part chosen: the arrows go through the others.)
+    let focus_id = egui::Id::unique(id).with("focus");
+    let refocus: Option<usize> = ui.data_mut(|d| d.remove_temp(focus_id));
+    let current_shown = numbers.iter().any(|&n| i64::from(n) == current);
+    let mut stepped = None;
+    egui::ScrollArea::vertical().max_height(height).id_salt(id).show_nested(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for &n in numbers {
+            for (i, &n) in numbers.iter().enumerate() {
                 if let Some(size) = sizes.get(&n).copied() {
                     // (In this line of them or, this one full, the next.)
                     let top = ui.cursor().min.y;
@@ -692,20 +779,32 @@ fn part_grid(
                         ui.max_rect().x_range(),
                         top..=top + tallest.max(size.y) + gap + size.y,
                     );
-                    if !ui.is_rect_visible(lines) {
-                        ui.allocate_exact_size(size, egui::Sense::click());
+                    if !ui.is_rect_visible(lines) && refocus != Some(i) {
+                        // (The part chosen keeps the grid's Tab stop out of
+                        // sight too.)
+                        let sense = pick_sense(i64::from(n) == current, i, current_shown, None);
+                        let stop = if sense == egui::Sense::click() {
+                            sense
+                        } else {
+                            egui::Sense::hover()
+                        };
+                        let (_, r) = ui.allocate_exact_size(size, stop);
+                        if r.gained_focus() {
+                            r.scroll_to_me(None);
+                        }
                         tallest = tallest.max(size.y);
                         continue;
                     }
                 }
                 let item = with_model(&f.root, label, n);
                 let alt = format!("{what} {n}");
+                let sense = pick_sense(i64::from(n) == current, i, current_shown, refocus);
                 let r = match part_icon(f, ui, game, &item, (label, letter)) {
-                    Some(p) => crate::images::cropped(ui, &p, PART_TALLEST, &alt),
+                    Some(p) => crate::images::cropped(ui, &p, PART_TALLEST, &alt, sense),
                     // A part with a model and no icon: its number.
                     None => {
                         let text = egui::RichText::new(n.to_string()).weak();
-                        let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                        let r = ui.add(egui::Label::new(text).sense(sense));
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &alt));
                         r
                     }
@@ -724,9 +823,19 @@ fn part_grid(
                 if r.clicked() {
                     chosen = Some(n);
                 }
+                if refocus == Some(i) {
+                    r.request_focus();
+                    r.scroll_to_me(None);
+                }
+                // (In a wrapped row: the arrows step one part either way.)
+                stepped = stepped.or(crate::widgets::grid_arrow_pick(ui, &r, i, numbers.len(), 1));
             }
         });
     });
+    if let Some(i) = stepped {
+        chosen = Some(numbers[i]);
+        ui.data_mut(|d| d.insert_temp(focus_id, i));
+    }
     if learned {
         ui.data_mut(|d| d.insert_temp(sizes_id, sizes));
     }
@@ -820,7 +929,7 @@ fn armor_part_gallery(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
     let &(text, labels, table) = all[at];
     let choices = armor_part_choices(ui.ctx(), f.app.load_order, game, table);
     let current = part_number(&f.root, labels[0]).unwrap_or(0);
-    let (female, pieces) = (on_woman(f), PART_PIECES[at]);
+    let (wearer, pieces) = (wearer(f), PART_PIECES[at]);
     // (Its number as the name, a torso's armor class the detail under it:
     // the board's "23" over "AC 8".)
     let detailed = table == "parts_chest";
@@ -877,12 +986,12 @@ fn armor_part_gallery(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
         labels.first().is_some_and(|l| slim.get(&wide_label(l)).is_some()),
         labels.get(1).is_some_and(|l| slim.get(&wide_label(l)).is_some()),
     ];
-    let shown = area.show(ui, |ui| {
+    let shown = area.show_nested(ui, |ui| {
         let mut key_of = |f: &mut Form<'_>, n: u16| {
             for (j, l) in labels.iter().enumerate() {
                 set_model_in_place(&mut slim, l, n, had_wide[j]);
             }
-            f.app.thumbnails.item_part(&slim, female, Some(pieces))
+            f.app.thumbnails.item_part(&slim, wearer, Some(pieces))
         };
         let out = grid.show(ui, |ui, i, rect, tile, r, cell| {
             let c = &choices[i];
@@ -931,7 +1040,7 @@ fn appearance(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
     // panel's, M4's U11.)
     let root = f.root.clone();
     let layers = icon(f, ui, game, &root);
-    crate::images::stacked_drawn(ui, &layers, (1.5, ICON_TALLEST), "Icon");
+    crate::images::stacked_drawn(ui, &layers, (1.5, ICON_TALLEST), "Icon", egui::Sense::click());
     // Who wears it in the model and the icon shown: armor, cloaks and the
     // items the game has an icon of for each have a man's and a woman's.
     // (Options › General has the choice too, kept: inventories and the
@@ -946,6 +1055,21 @@ fn appearance(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
         })
         .response
         .on_hover_text("The body the item is shown on, here, in inventories and in the palette");
+    }
+    if worn_on_a_body(game, row) {
+        super::row(ui, |ui| {
+            crate::widgets::field_label(ui, "Race");
+            let s = &mut f.app.settings;
+            let kept = (&mut s.armor_race, &mut s.armor_phenotype);
+            crate::worn::body_lists(ui, game, s.armor_on_woman, kept);
+        });
+        if let Some(said) = missing_said(game, &f.root, &wearer(f)) {
+            ui.add(egui::Label::new(egui::RichText::new(said).weak()).wrap());
+        }
+    }
+    if super::scale::offered(f) {
+        super::row(ui, |ui| _ = super::scale::row(f, ui));
+        super::scale::note(f, ui);
     }
     let load_order = f.app.load_order;
     match kind {
@@ -985,7 +1109,9 @@ fn appearance(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
                             }
                         };
                         let list = (&*format!("{label}-shape"), &shape_choices[..], shape);
-                        if let Some(s) = pictured(f, ui, list, (&[label], &with_shape), false) {
+                        if let Some(s) =
+                            pictured(f, ui, list, (&[label], &with_shape), (false, None))
+                        {
                             set_part(f, text, &[label], with_shape(s));
                         }
                         let color_choices: Vec<Choice> = numbers
@@ -998,7 +1124,9 @@ fn appearance(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
                             .collect();
                         let list = (&*format!("{label}-color"), &color_choices[..], color);
                         let with_color = |c: i64| shape * 10 + c;
-                        if let Some(c) = pictured(f, ui, list, (&[label], &with_color), false) {
+                        let spoken = format!("{text} color");
+                        let named = (false, Some(spoken.as_str()));
+                        if let Some(c) = pictured(f, ui, list, (&[label], &with_color), named) {
                             set_part(f, text, &[label], with_color(c));
                         }
                         ui.end_row();
@@ -1131,85 +1259,181 @@ fn properties(f: &mut Form<'_>, ui: &mut Ui, game: &GameData) {
             ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
             let needle = mg_core::text::Needle::new(&search);
             let has = |text: &str| needle.finds(text);
-            egui::ScrollArea::vertical().id_salt(("uti-available", key)).max_height(380.0).show(
+            // The kinds found, each with the choices shown under it.
+            let mut kinds = Vec::new();
+            for t in &*available {
+                // A kind's choices by name, as Aurora's tree has
+                // them (Specific Alignment's Chaotic Evil first,
+                // where its table begins with Lawful Good).
+                // (The list the game's data keeps, sorted once:
+                // not named and sorted again each frame.)
+                let mut subtypes = game.property_subtypes_by_name(t, base);
+                // (A kind found by its own name shows all of its
+                // choices; else those found.)
+                if !needle.is_empty() && !has(&t.name) {
+                    let found: Vec<mg_rules::Choice> = (subtypes.iter())
+                        .filter(|s| has(&format!("{} {}", t.name, s.text)))
+                        .cloned()
+                        .collect();
+                    if found.is_empty() {
+                        continue;
+                    }
+                    subtypes = std::sync::Arc::new(found);
+                }
+                kinds.push((t, subtypes));
+            }
+            // (One Tab stop: the arrows go along the rows shown, Right
+            // and Left open and fold a kind, Enter adds.)
+            use crate::list_keys::TreeRow;
+            let tree_id = egui::Id::unique(("uti-available-keys", key));
+            let cursor_id = tree_id.with("cursor");
+            let fold_id = |path: &[usize]| tree_id.with(("branch", path));
+            let mut cursor: Option<Vec<usize>> = ui.data(|d| d.get_temp(cursor_id)).flatten();
+            let mut rows: Vec<TreeRow<(u16, Option<u16>)>> = Vec::new();
+            let mut names: Vec<&str> = Vec::new();
+            for (t, subtypes) in &kinds {
+                // (A kind's path is its row, not its place among those
+                // found: a search's openings stay with their kinds.)
+                let i = usize::from(t.row);
+                names.push(&t.name);
+                if subtypes.is_empty() {
+                    rows.push(TreeRow::Leaf(Vec::new(), (t.row, None)));
+                    continue;
+                }
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    fold_id(&[i]),
+                    false,
+                );
+                // (A search opens out the kinds it finds.)
+                if !needle.is_empty() && !state.is_open() {
+                    state.set_open(true);
+                    state.store(ui.ctx());
+                }
+                rows.push(TreeRow::Branch(vec![i], state.is_open()));
+                if state.is_open() {
+                    for s in subtypes.iter() {
+                        rows.push(TreeRow::Leaf(vec![i], (t.row, Some(s.row as u16))));
+                        names.push(&s.text);
+                    }
+                }
+            }
+            let picked = chosen.map(|c| (c, chosen_sub));
+            let at = crate::list_keys::tree_at(&rows, cursor.as_deref(), picked.as_ref());
+            let mut keys = crate::list_keys::ListKeys::begin(
                 ui,
-                |ui| {
+                tree_id,
+                "Available properties",
+                &names,
+                at,
+                None,
+            )
+            .tree(ui);
+            let owns = keys.owns(ui);
+            match crate::list_keys::tree_keys(ui, &keys, &rows, at, fold_id)
+                .and_then(|i| rows.get(i))
+            {
+                Some(TreeRow::Branch(p, _)) => cursor = Some(p.clone()),
+                Some(TreeRow::Leaf(_, (t, s))) => {
+                    (chosen, chosen_sub, cursor) = (Some(*t), *s, None);
+                }
+                None => {}
+            }
+            let enter = owns
+                && cursor.is_none()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if enter && let Some(t) = chosen.and_then(|c| kinds.iter().find(|k| k.0.row == c)) {
+                add = Some((t.0.clone(), chosen_sub));
+            }
+            let out = egui::ScrollArea::vertical()
+                .id_salt(("uti-available", key))
+                .max_height(380.0)
+                .show_nested(ui, |ui| {
                     mg_uikit::list_rows(ui);
-                    let mut found = 0;
-                    for t in &*available {
-                        // A kind's choices by name, as Aurora's tree has
-                        // them (Specific Alignment's Chaotic Evil first,
-                        // where its table begins with Lawful Good).
-                        // (The list the game's data keeps, sorted once:
-                        // not named and sorted again each frame.)
-                        let all = game.property_subtypes_by_name(t, base);
-                        let mut subtypes = std::borrow::Cow::Borrowed(&all[..]);
-                        // (A kind found by its own name shows all of its
-                        // choices; else those found.)
-                        if !needle.is_empty() && !has(&t.name) {
-                            let found: Vec<mg_rules::Choice> = (all.iter())
-                                .filter(|s| has(&format!("{} {}", t.name, s.text)))
-                                .cloned()
-                                .collect();
-                            if found.is_empty() {
-                                continue;
-                            }
-                            subtypes = std::borrow::Cow::Owned(found);
-                        }
-                        found += 1;
+                    for (t, subtypes) in &kinds {
+                        let i = usize::from(t.row);
                         if subtypes.is_empty() {
-                            let r = ui.selectable_label(
-                                chosen == Some(t.row) && chosen_sub.is_none(),
-                                &t.name,
-                            );
+                            let on = chosen == Some(t.row) && chosen_sub.is_none();
+                            let r = mg_uikit::list_row(ui, on, &t.name);
+                            keys.row(ui, &r, on);
                             if r.clicked() {
-                                (chosen, chosen_sub) = (Some(t.row), None);
+                                (chosen, chosen_sub, cursor) = (Some(t.row), None, None);
                             }
                             if r.double_clicked() {
-                                add = Some((t.clone(), None));
+                                add = Some(((*t).clone(), None));
                             }
                         } else {
-                            egui::CollapsingHeader::new(&t.name)
-                                .icon(mg_uikit::collapsing_icon)
-                                .id_salt(("uti-type", key, t.row))
-                                .open((!needle.is_empty()).then_some(true))
-                                .show(ui, |ui| {
-                                    for s in subtypes.iter() {
-                                        let sub = s.row as u16;
-                                        let on = chosen == Some(t.row) && chosen_sub == Some(sub);
-                                        let r = ui.selectable_label(on, &s.text);
-                                        if r.clicked() {
-                                            (chosen, chosen_sub) = (Some(t.row), Some(sub));
-                                        }
-                                        if r.double_clicked() {
-                                            add = Some((t.clone(), Some(sub)));
-                                        }
+                            let mut state =
+                                egui::collapsing_header::CollapsingState::load_with_default_open(
+                                    ui.ctx(),
+                                    fold_id(&[i]),
+                                    false,
+                                );
+                            let lit = owns && cursor.as_deref() == Some(&[i][..]);
+                            let r = crate::list_keys::branch_row(ui, &mut state, lit, &t.name);
+                            keys.row(ui, &r, lit);
+                            if r.clicked() {
+                                cursor = Some(vec![i]);
+                            }
+                            state.show_body_indented(&r, ui, |ui| {
+                                for s in subtypes.iter() {
+                                    let sub = s.row as u16;
+                                    let on = chosen == Some(t.row) && chosen_sub == Some(sub);
+                                    let on = on && !(owns && cursor.is_some());
+                                    let r = mg_uikit::list_row(ui, on, &s.text);
+                                    keys.row(ui, &r, on);
+                                    if r.clicked() {
+                                        (chosen, chosen_sub, cursor) =
+                                            (Some(t.row), Some(sub), None);
                                     }
-                                });
+                                    if r.double_clicked() {
+                                        add = Some(((*t).clone(), Some(sub)));
+                                    }
+                                }
+                            });
                         }
                     }
-                    if found == 0 {
+                    if kinds.is_empty() {
                         ui.weak("No property has that.");
                     }
-                },
-            );
+                });
+            keys.end(ui, out.inner_rect);
+            ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
         } else {
             crate::widgets::section_heading(ui, "Assigned Properties");
-            egui::ScrollArea::vertical().id_salt(("uti-assigned", key)).max_height(200.0).show(
+            // (One Tab stop, the arrows inside.)
+            let texts: Vec<String> = assigned.iter().map(|a| game.property_text(&a.p)).collect();
+            let names: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let list_id = egui::Id::unique(("uti-assigned-keys", key));
+            let mut keys = crate::list_keys::ListKeys::begin(
                 ui,
-                |ui| {
+                list_id,
+                "Assigned properties",
+                &names,
+                selected,
+                None,
+            );
+            if keys.to().is_some() {
+                selected = keys.to();
+            }
+            let out = egui::ScrollArea::vertical()
+                .id_salt(("uti-assigned", key))
+                .max_height(200.0)
+                .show_nested(ui, |ui| {
                     mg_uikit::list_rows(ui);
                     for (i, a) in assigned.iter().enumerate() {
                         super::row(ui, |ui| {
-                            let text = game.property_text(&a.p);
-                            if ui.selectable_label(selected == Some(i), text).clicked() {
+                            let on = selected == Some(i);
+                            let r = crate::list_keys::grid_row(ui, on, texts[i].as_str());
+                            keys.row(ui, &r, on);
+                            if r.clicked() {
                                 selected = Some(i);
                             }
                             super::entry_mark(ui, a.having, total);
                         });
                     }
-                },
-            );
+                });
+            keys.end(ui, out.inner_rect);
             super::row(ui, |ui| {
                 let can_add = chosen.is_some();
                 if ui.add_enabled(can_add, egui::Button::new("Add")).clicked()
@@ -1432,6 +1656,71 @@ fn description(f: &mut Form<'_>, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the Appearance page says of a body's missing models, from
+    /// tables and names of our own: a part's right and left of one number
+    /// once, a cloak, the human woman's shown as a man's; and which items
+    /// are on a body at all.
+    #[test]
+    fn a_body_s_missing_models_are_said() {
+        use mg_preview::Wearer;
+        let mut c = mg_resman::MemContainer::new();
+        let mut put = |name: &str, t: ResType, text: &str| {
+            c.insert(mg_resman::ResKey::parse(name, t).unwrap(), text.as_bytes().to_vec());
+        };
+        for (name, rows) in [
+            (
+                "baseitems",
+                "  label ItemClass ModelType DefaultModel\n0 cloak Cloak 1 ****\n\
+                 1 armor AArCl 3 ****\n2 helm helm 1 ****\n",
+            ),
+            (
+                "appearance",
+                "  LABEL RACE MODELTYPE\n0 Dwarf D P\n1 a A S\n2 a A S\n3 a A S\n4 a A S\n\
+                 5 a A S\n6 Human H P\n",
+            ),
+            ("gender", "  NAME GENDER\n0 Male M\n1 Female F\n"),
+            ("phenotype", "  Label DefaultPhenoType\n0 Normal 0\n"),
+            ("cloakmodel", "  LABEL MODEL TEXTURE\n0 a 1 1\n1 b 2 1\n"),
+            (
+                "capart",
+                "  NAME MDLNAME NODENAME\n0 Torso chest torso_g\n1 RFoot footr rfoot_g\n\
+                 2 LFoot footl lfoot_g\n",
+            ),
+        ] {
+            put(name, ResType::TWODA, &format!("2DA V2.0\n\n{rows}"));
+        }
+        for model in ["pmh0", "pmd0", "pfh0", "pmh0_chest005", "pmh0_cloak_002"] {
+            put(model, ResType::MDL, "");
+        }
+        let mut rm = mg_resman::ResMan::new();
+        rm.add(mg_resman::priority::KEY, "mem", mg_resman::LayerClass::Key, c);
+        let game = GameData::new(rm, mg_tlk::Tlk::new(mg_core::Language::ENGLISH));
+        let item = |base: i32, fields: &[(&str, u8)]| {
+            let mut s = Struct::new(0);
+            s.set("BaseItem", Value::Int(base));
+            for (label, n) in fields {
+                s.set(label, Value::Byte(*n));
+            }
+            s
+        };
+        let (man, woman, dwarf) =
+            (Wearer::human(false), Wearer::human(true), Wearer::new(0, false, 0));
+        let chest = item(1, &[("ArmorPart_Torso", 5)]);
+        assert_eq!(missing_said(&game, &chest, &man), None);
+        let said = missing_said(&game, &chest, &dwarf).unwrap();
+        assert_eq!(said, "No model made for this body: torso 5");
+        let feet = item(1, &[("ArmorPart_RFoot", 7), ("ArmorPart_LFoot", 7)]);
+        let said = missing_said(&game, &feet, &dwarf).unwrap();
+        assert_eq!(said.matches('7').count(), 1, "right and left once: {said}");
+        let cloak = item(0, &[("ModelPart1", 1)]);
+        assert_eq!(missing_said(&game, &cloak, &man), None);
+        let said = missing_said(&game, &cloak, &dwarf).unwrap();
+        assert_eq!(said, "No model made for this body: cloak 2");
+        let said = missing_said(&game, &cloak, &woman).unwrap();
+        assert_eq!(said, "No model of cloak 2 made for a woman: a man's shown");
+        assert_eq!([0, 1, 2].map(|row| worn_on_a_body(&game, row)), [true, true, false]);
+    }
 
     /// The numbers a part has models and icons of were listed once a
     /// session (the review's B13): a part added to a hak or the override

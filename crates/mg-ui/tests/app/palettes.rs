@@ -985,6 +985,280 @@ fn a_module_gets_palette_categories_of_its_own() {
     assert_eq!(category_of(&mut h), Some(i64::from(id)), "and the chest in it");
 }
 
+/// Add Category… on the Custom palette's right-click menus: Palette
+/// Categories opens with the keyboard in an empty Name and the new one's
+/// place chosen, a category's and a group's and, in the room under the
+/// list, the top. Nothing changes until it is added and OK; a window up
+/// keeps its changes. The Standard palette, a blueprint's row and a
+/// project's groupings have none.
+#[test]
+fn add_category_opens_the_window_at_its_place() {
+    use mg_module::palette::BlueprintKind;
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::scratch_dir("ui-palette-add-category");
+    let path = sample_module(&dir);
+    std::fs::write(dir.join("sample.moonglow.toml"), GROUPINGS).unwrap();
+    std::fs::write(dir.join("palette_kinds.toml"), "").unwrap();
+    let mut app = game_app(&root, None);
+    app.open_module(&path);
+    let game = app.game.as_deref().unwrap();
+    let mut g = Gff::read(&game.resman.get_named("nw_waypoint001", ResType::UTW).unwrap()).unwrap();
+    let key = ResKey::parse("mg_gate", ResType::UTW).unwrap();
+    g.root.set("TemplateResRef", mg_gff::Value::resref(key.resref));
+    let ls = LocString::from_text(Language::ENGLISH, Gender::Male, "Gate");
+    g.root.set("LocalizedName", mg_gff::Value::LocString(ls));
+    g.root.set("PaletteID", mg_gff::Value::Byte(0));
+    let edit = mg_edit::Edit::SetResource { key, data: Some(g.to_bytes().unwrap()) };
+    app.ws.as_mut().unwrap().apply(mg_edit::Command::new("setup", vec![edit])).unwrap();
+    show_palette(&mut app);
+    app.palette.kind = BlueprintKind::Waypoint;
+    app.palette.tiles = false;
+    app.palette.custom = true;
+    let mut h = harness(app, 1800.0, 900.0);
+    settle(&mut h);
+    let fold = |h: &mut Harness<'_, Moonglow>, button: &str| {
+        let search = search_rect(h, "Search name, tag, resref");
+        let below = |n: &egui_kittest::Node<'_>| (n.rect().top() - search.bottom()).abs();
+        let all = h
+            .get_all_by_label(button)
+            .filter(|n| n.accesskit_node().bounding_box().is_some())
+            .min_by(|a, b| below(a).total_cmp(&below(b)));
+        all.expect(button).click();
+        settle(h);
+    };
+    let expand = |h: &mut Harness<'_, Moonglow>| fold(h, "Expand All");
+    expand(&mut h);
+    const ADD: &str = "Add Category…";
+    let menu = |h: &mut Harness<'_, Moonglow>, row: &str| {
+        // (Not the window's rows, which say what they are.)
+        let mut rows = headers(h, row).into_iter().filter(|r| !r.0.contains("  ("));
+        let label = rows.next().expect("the row").0;
+        palette_row(h, &label).click_secondary();
+        h.run();
+    };
+    let dismiss = |h: &mut Harness<'_, Moonglow>| {
+        h.key_press(egui::Key::Escape);
+        settle(h);
+    };
+    // The window at its place: the node chosen, as named in its list.
+    let chosen = |h: &Harness<'_, Moonglow>| {
+        let w = h.state().palette_categories.as_ref().expect("the window");
+        assert_eq!(w.name, "");
+        let mut list = w.skeleton.root.list("MAIN").unwrap();
+        let mut ids = Vec::new();
+        for &i in w.selected.iter().flatten() {
+            ids.push(list[i].integer("ID"));
+            list = list[i].list("LIST").unwrap_or(&[]);
+        }
+        ids
+    };
+    let typed_in = |h: &Harness<'_, Moonglow>| {
+        let focused = egui_kittest::kittest::by()
+            .predicate(|n: &egui_kittest::kittest::AccessKitNode<'_>| n.is_focused());
+        h.query_all(focused)
+            .next()
+            .and_then(|n| n.accesskit_node().placeholder().map(str::to_owned))
+    };
+    let shot = |h: &mut Harness<'_, Moonglow>, name: &str, scales: &[f32]| {
+        let Some(dir) = shot_dir("ui-add-category") else { return };
+        mg_testkit::gpu::hold();
+        let dir = dir.parent().unwrap().join("ui-add-category-kept");
+        std::fs::create_dir_all(&dir).unwrap();
+        for &ppp in scales {
+            h.set_pixels_per_point(ppp);
+            h.run();
+            let _ = h.render().map(|img| img.save(dir.join(format!("{name}-{ppp}x.png"))));
+        }
+    };
+    let name_hint = "a category's or group's name";
+
+    // (A menu closes as the scale changes: it is opened at each.)
+    if shot_dir("ui-add-category").is_some() {
+        for ppp in [2.0, 1.0] {
+            h.set_pixels_per_point(ppp);
+            settle(&mut h);
+            menu(&mut h, "Custom 1 (");
+            shot(&mut h, "menu", &[ppp]);
+            dismiss(&mut h);
+        }
+    }
+
+    // A category: beside it.
+    menu(&mut h, "Custom 1 (");
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    assert_eq!(chosen(&h).last(), Some(&Some(0)));
+    assert!(chosen(&h).len() > 1, "in its group");
+    assert_eq!(typed_in(&h).as_deref(), Some(name_hint), "the keyboard is in Name");
+    shot(&mut h, "window", &[2.0, 1.0]);
+    // Enter adds nothing, and the keyboard is not held there.
+    let skeleton = h.state().palette_categories.as_ref().unwrap().skeleton.clone();
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(typed_in(&h), None, "taken once");
+    assert!(
+        h.state().palette_categories.as_ref().unwrap().skeleton.to_bytes().unwrap()
+            == skeleton.to_bytes().unwrap()
+    );
+    // Up with a category added: another place, what was added kept.
+    type_into_hint(&mut h, name_hint, "Ruins");
+    h.get_by_label("Add Category").click();
+    settle(&mut h);
+    let ruins = h.state().palette_categories.as_ref().unwrap().selected.clone().unwrap();
+    menu(&mut h, "Special");
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    assert_eq!(chosen(&h), [None], "the group");
+    assert_eq!(
+        ruins[..ruins.len() - 1],
+        h.state().palette_categories.as_ref().unwrap().selected.clone().unwrap()[..]
+    );
+    h.get_by_label_contains("Ruins  (category ");
+    assert_eq!(typed_in(&h).as_deref(), Some(name_hint));
+    // Another kind, with changes here: they stay.
+    h.state_mut().palette.kind = BlueprintKind::Store;
+    settle(&mut h);
+    expand(&mut h);
+    menu(&mut h, "Special");
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    assert_eq!(h.state().palette_categories.as_ref().unwrap().kind, BlueprintKind::Waypoint);
+    // Cancel leaves nothing.
+    h.state_mut().palette.kind = BlueprintKind::Waypoint;
+    settle(&mut h);
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(h.state().palette_categories.is_none());
+    let own = |h: &mut Harness<'_, Moonglow>| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.doc(&BlueprintKind::Waypoint.skeleton_key()).is_ok()
+    };
+    assert!(!own(&mut h), "nothing written");
+
+    // A blueprint's row has none; the room under the list, the top.
+    palette_row(&h, "Gate").click_secondary();
+    h.run();
+    h.get_by_label("New Waypoint…");
+    assert!(h.query_by_label(ADD).is_none(), "a blueprint's row");
+    dismiss(&mut h);
+    let dock = right_dock_rect(&h);
+    // (At the list's end, over the Properties: under its last row.)
+    let room = egui::pos2(dock.center().x, 490.0);
+    let secondary = |h: &mut Harness<'_, Moonglow>| {
+        h.hover_at(room);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: room,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+    };
+    // Another kind's that can't be opened (its skeleton is no GFF): the
+    // window up stays as it is.
+    menu(&mut h, "Special");
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    type_into_hint(&mut h, name_hint, "Typed");
+    let was = h.state().palette_categories.as_ref().unwrap().selected.clone();
+    h.state_mut().palette.kind = BlueprintKind::Store;
+    settle(&mut h);
+    expand(&mut h);
+    let broken = BlueprintKind::Store.skeleton_key();
+    let set = |h: &mut Harness<'_, Moonglow>, data| {
+        let edit = mg_edit::Edit::SetResource { key: broken, data };
+        h.state_mut()
+            .ws
+            .as_mut()
+            .unwrap()
+            .apply(mg_edit::Command::new("broken", vec![edit]))
+            .unwrap();
+        settle(h);
+    };
+    set(&mut h, Some(b"no GFF".to_vec()));
+    // (From the room: without a skeleton the palette has no rows.)
+    secondary(&mut h);
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    let w = h.state().palette_categories.as_ref().unwrap();
+    assert_eq!((w.kind, &w.name[..], &w.selected), (BlueprintKind::Waypoint, "Typed", &was));
+    set(&mut h, None);
+    h.state_mut().palette.kind = BlueprintKind::Waypoint;
+    settle(&mut h);
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+
+    secondary(&mut h);
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    assert!(chosen(&h).is_empty(), "the top");
+    // The whole of it, as a builder does it: a name, Add Category, OK.
+    type_into_hint(&mut h, name_hint, "Camps");
+    h.get_by_label("Add Category").click();
+    settle(&mut h);
+    h.get_by_label("OK").click();
+    settle(&mut h);
+    assert!(own(&mut h));
+    assert!(!headers(&h, "Camps").is_empty(), "shown in the palette");
+
+    // The Standard palette has none.
+    h.state_mut().palette.custom = false;
+    settle(&mut h);
+    expand(&mut h);
+    let row = headers(&h, "Waypoints (").first().expect("the category").0.clone();
+    palette_row(&h, &row).click_secondary();
+    h.run();
+    assert!(h.query_by_label(ADD).is_none(), "the Standard palette's row");
+    dismiss(&mut h);
+    // (Folded, its rows end over the room.)
+    fold(&mut h, "Collapse All");
+    secondary(&mut h);
+    assert!(h.query_by_label("New Waypoint…").is_some(), "the room's menu");
+    assert!(h.query_by_label(ADD).is_none(), "the Standard palette's room");
+    dismiss(&mut h);
+
+    // A project's grouping: none on its groups, the categories in them as
+    // ever.
+    h.state_mut().palette.custom = true;
+    h.state_mut().settings.palette_group_by.insert("utw".into(), "kind".into());
+    settle(&mut h);
+    expand(&mut h);
+    menu(&mut h, "Gates (");
+    h.get_by_label("New Waypoint…");
+    assert!(h.query_by_label(ADD).is_none(), "a project's group");
+    dismiss(&mut h);
+    menu(&mut h, "Custom 1 (");
+    h.get_by_label(ADD).click();
+    settle(&mut h);
+    assert_eq!(chosen(&h).last(), Some(&Some(0)));
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+
+    // The Gallery's rows have it as the List's.
+    h.state_mut().settings.palette_group_by.clear();
+    h.state_mut().settings.palette_gallery = true;
+    settle(&mut h);
+    expand(&mut h);
+    menu(&mut h, "Custom 1 (");
+    h.get_by_label(ADD);
+    dismiss(&mut h);
+
+    // The brush's palette has none.
+    h.state_mut().settings.palette_gallery = false;
+    h.state_mut().palette.kind = BlueprintKind::Placeable;
+    for brush in [false, true] {
+        h.state_mut().paint = brush;
+        settle(&mut h);
+        fold(&mut h, "Collapse All");
+        menu(&mut h, "Battlefield");
+        h.get_by_label("Update Instances");
+        assert_eq!(h.query_by_label(ADD).is_some(), !brush, "the brush {brush}");
+        dismiss(&mut h);
+    }
+}
+
 /// Palette › Categories…: a category named by a talk-table string, shown
 /// in each player's language as the game's own are: by a StrRef typed,
 /// or by the name typed, moved into the module's own talk table.
@@ -2727,17 +3001,34 @@ fn the_palette_s_item_pictures_are_kept_by_who_wears_them() {
         app.palette.filter = "nw_aarcl001".into();
         show_palette(app);
     }
-    h.run_steps(30);
+    // (Each time until the pictures asked for are made: `settle` waits
+    // for them, however many frames that takes.)
+    settle(&mut h);
     let drawn = |h: &Harness<'_, Moonglow>| h.state().thumbnails.drawn;
     let his = drawn(&h);
     assert!(his > 0, "the man's pictures");
     h.state_mut().settings.armor_on_woman = true;
-    h.run_steps(30);
+    settle(&mut h);
     let hers = drawn(&h);
     assert!(hers > his, "the woman's, made");
     h.state_mut().settings.armor_on_woman = false;
-    h.run_steps(30);
+    settle(&mut h);
     assert_eq!(drawn(&h), hers, "the man's, kept");
+    h.state_mut().settings.armor_race = Some(0);
+    settle(&mut h);
+    let dwarf = drawn(&h);
+    assert!(dwarf > hers, "a dwarf's, made");
+    h.state_mut().settings.armor_race = None;
+    settle(&mut h);
+    assert_eq!(drawn(&h), dwarf, "the human's, kept");
+    h.state_mut().settings.armor_phenotype = 2;
+    settle(&mut h);
+    let large = drawn(&h);
+    assert!(large > dwarf, "a large human's, made");
+    h.state_mut().settings.armor_phenotype = 0;
+    h.state_mut().settings.armor_race = Some(9999);
+    settle(&mut h);
+    assert_eq!(drawn(&h), large, "a race the game lacks is shown as a human: kept ones");
 }
 
 /// Next Pane (F6) to the palettes puts the palette's cursor at its first
@@ -2905,18 +3196,19 @@ fn the_palette_s_blueprint_menu_groups_its_commands_in_submenus() {
     h.get_by_label("Gate A").click_secondary();
     h.run_steps(3);
     let top = menu_items(&h, "Delete");
-    assert!(top[0].starts_with("New "), "the type's wizard first: {top:?}");
+    // (The type's wizard in the New group, after the row's own commands.)
+    assert!(top[6].starts_with("New "), "the type's wizard: {top:?}");
     assert_eq!(
-        top[1..],
+        [&top[..6], &top[7..]].concat(),
         [
             "Edit",
-            "Export…",
-            "Edit Copy…",
-            "Replace Selected",
-            "Add to Favorites",
             "Find References",
-            "Copy",
+            "Replace Selected",
             "Update Instances",
+            "Copy",
+            "Edit Copy…",
+            "Add to Favorites",
+            "Export…",
             "Delete"
         ],
         "{top:?}"
@@ -3265,20 +3557,14 @@ fn the_palette_groups_blueprints_by_the_project_s_groupings() {
     assert!(open(&h).iter().any(|k| k == "utp/standard/@kind/Treasure"), "{:?}", open(&h));
     assert!(!open(&h).iter().any(|k| k.starts_with("utp/standard/0")), "no category's");
 
-    // Each palette type its own: the doors have no grouping (no Group
-    // by; in the narrow dock, Narrow's row with Category alone, grayed);
+    // Each palette type its own: the doors have none of the project's
+    // groupings (Group by offers Category and the built-in Source alone);
     // the waypoints are by Category until asked.
     h.state_mut().palette.kind = BlueprintKind::Door;
     settle(&mut h);
-    // (Narrow, the row is there, its one choice grayed; wide, no row.)
     let rows: Vec<bool> =
         h.query_all_by_value("Category").map(|n| n.accesskit_node().is_disabled()).collect();
-    match palette_types(&h)
-        .is_some_and(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
-    {
-        true => assert_eq!(rows, [true], "no grouping among the doors: Category alone, grayed"),
-        false => assert!(rows.is_empty(), "no grouping among the doors: no Group by"),
-    }
+    assert_eq!(rows, [false], "among the doors, Group by has Source to offer");
     h.state_mut().palette.kind = BlueprintKind::Waypoint;
     h.state_mut().palette.custom = true;
     settle(&mut h);
@@ -3304,6 +3590,274 @@ fn the_palette_groups_blueprints_by_the_project_s_groupings() {
     settle(&mut h);
     assert_eq!(h.query_all_by_label("Edit").count(), menus + 1, "its menu has Edit");
     h.query_all_by_label("Edit Copy…").next().expect("and Edit Copy");
+}
+
+/// Two groupings for the Filter: Kind (the chests, the barrels, and
+/// plc_chest1 in a group of its own as well) and Ends
+/// (the ResRefs ending in 1).
+const FILTERED: &str = r#"
+[palette.kind]
+types = ["utp"]
+[[palette.kind.group]]
+name = "Chests"
+names = ["chest"]
+[[palette.kind.group]]
+name = "Barrels"
+names = ["barrel"]
+[[palette.kind.group]]
+name = "Firsts"
+resrefs = ["plc_chest1"]
+[palette.ends]
+title = "Ends"
+types = ["utp"]
+[[palette.ends.group]]
+name = "One"
+resrefs = ["*1"]
+"#;
+
+/// Filter (the owner's ruling of 6 December 2026, "1A 2A 3A 4A 5A 6A 7A
+/// 8A"): groups chosen in its popover narrow the palette, OR within a
+/// grouping and AND across them; the toolbar says how many of the
+/// palette's pass; the search and the keys work within what passes;
+/// Favorites hold what passes alone; a chip's cross takes its group out;
+/// Group by counts what each group shows, and a blueprint shows under
+/// each of its groups; a group that is gone matches nothing, and the list
+/// says so, with Clear Filter; the selection stays when its row is
+/// filtered out.
+#[test]
+fn the_palette_s_filter_narrows_by_groups_of_several_groupings() {
+    use mg_module::palette::BlueprintKind;
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::scratch_dir("ui-palette-filter");
+    let path = sample_module(&dir);
+    std::fs::write(dir.join("sample.moonglow.toml"), FILTERED).unwrap();
+    let mut app = game_app(&root, None);
+    app.open_module(&path);
+    assert!(app.ws.as_ref().unwrap().module.project_file.warnings.is_empty());
+    show_palette(&mut app);
+    app.palette.kind = BlueprintKind::Placeable;
+    (app.palette.tiles, app.palette.custom) = (false, false);
+    app.palette.filter.clear();
+    app.settings.name_resrefs = true;
+    app.settings.palette_favorites = vec!["utp:plc_chest1".into(), "utp:plc_chest2".into()];
+    let mut h = harness(app, 900.0, 1000.0);
+    settle(&mut h);
+    let chosen = |h: &Harness<'_, Moonglow>| h.state().settings.palette_filter.get("utp").cloned();
+    // "N of M items" (filtered) or "N items": N and M.
+    let items = |h: &Harness<'_, Moonglow>| -> (usize, Option<usize>) {
+        let label = h
+            .query_all_by_label_contains(" item")
+            .filter_map(|n| n.accesskit_node().label().or_else(|| n.accesskit_node().value()))
+            .find(|l| l.ends_with(" items") || l.ends_with(" item"))
+            .expect("the toolbar's count");
+        let words: Vec<&str> = label.split_whitespace().collect();
+        let n = words[0].parse().unwrap();
+        (n, (words[1] == "of").then(|| words[2].parse().unwrap()))
+    };
+    let (all, none) = items(&h);
+    assert_eq!(none, None, "no filter yet");
+    assert_eq!(headers(&h, "Favorites (").first().map(|x| x.0.as_str()), Some("Favorites (2)"));
+
+    // Kind: Chests, chosen in Filter's popover.
+    h.get_by_label("Filter").click();
+    settle(&mut h);
+    h.get_by_label("Kind: Chests").click();
+    settle(&mut h);
+    assert_eq!(chosen(&h), Some(vec!["kind/Chests".to_string()]));
+    let (chests, of) = items(&h);
+    assert_eq!(of, Some(all));
+    assert!(chests > 2 && chests < all, "{chests} of {all}");
+    // OR within Kind: the barrels as well.
+    h.get_by_label("Kind: Barrels").click();
+    settle(&mut h);
+    let (either, _) = items(&h);
+    assert!(either > chests, "{either} against {chests}");
+    h.get_by_label("Kind: Barrels").click();
+    // AND across groupings: the chests ending in 1.
+    h.get_by_label("Ends: One").click();
+    settle(&mut h);
+    assert_eq!(chosen(&h), Some(vec!["kind/Chests".to_string(), "ends/One".to_string()]));
+    let (both, _) = items(&h);
+    assert!(both > 0 && both < chests, "{both} of the {chests} chests");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    h.get_by_label("Filter (2)");
+    // Favorites: plc_chest1 alone passes.
+    assert_eq!(headers(&h, "Favorites (").first().map(|x| x.0.as_str()), Some("Favorites (1)"));
+
+    // The search within it: every row shown a chest ending in 1.
+    h.state_mut().palette.filter = "chest".into();
+    settle(&mut h);
+    let rows = |h: &Harness<'_, Moonglow>| -> Vec<String> {
+        let mut rows: Vec<(String, f32)> = h
+            .query_all_by_label_contains("(plc_")
+            .filter_map(|n| Some((n.accesskit_node().label()?, n.rect().top())))
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows.into_iter().map(|r| r.0).collect()
+    };
+    let shown = rows(&h);
+    assert!(!shown.is_empty());
+    assert!(
+        shown.iter().all(|r| r.to_lowercase().contains("chest") && r.ends_with("1)")),
+        "{shown:?}"
+    );
+    // The keys go from row to row of those alone.
+    h.get_by_label(&shown[0]).click();
+    settle(&mut h);
+    for _ in 0..3 {
+        h.key_press(egui::Key::ArrowDown);
+        settle(&mut h);
+        let at = h.state().palette.selected.expect("a blueprint selected");
+        assert!(at.resref.to_string().ends_with('1'), "{at:?}");
+    }
+    h.state_mut().palette.filter.clear();
+    settle(&mut h);
+
+    // A chip's cross takes its group out.
+    h.get_by_label("Remove Ends: One from the filter").click();
+    settle(&mut h);
+    assert_eq!(chosen(&h), Some(vec!["kind/Chests".to_string()]));
+    assert_eq!(items(&h).0, chests);
+
+    // Group by Kind with Ends: One on top: Chests counts what it shows.
+    {
+        let s = &mut h.state_mut().settings;
+        s.palette_group_by.insert("utp".into(), "kind".into());
+        s.palette_filter.insert("utp".into(), vec!["ends/One".into()]);
+    }
+    settle(&mut h);
+    let counted = headers(&h, "Chests (").first().map(|x| x.0.clone()).unwrap_or_default();
+    assert_eq!(counted, format!("Chests ({both})"));
+    // The same grouping in both (ruling 4A): with Kind: Chests chosen,
+    // plc_chest1 shows under Firsts too, a group not chosen.
+    h.state_mut().settings.palette_filter.insert("utp".into(), vec!["kind/Chests".into()]);
+    settle(&mut h);
+    let firsts = headers(&h, "Firsts (").first().map(|x| x.0.clone());
+    assert_eq!(firsts.as_deref(), Some("Firsts (1)"));
+    h.state_mut().settings.palette_group_by.clear();
+
+    // A group gone since: nothing passes, and the list says why. What
+    // was selected stays selected, its row out of sight.
+    let selected = h.state().palette.selected;
+    assert!(selected.is_some());
+    h.state_mut().settings.palette_filter.insert("utp".into(), vec!["kind/Desks".into()]);
+    settle(&mut h);
+    assert_eq!(items(&h), (0, Some(all)));
+    assert_eq!(h.state().palette.selected, selected, "the selection kept");
+    h.get_by_label("No blueprints in Kind: Desks.");
+    h.get_by_label("Clear Filter").click();
+    settle(&mut h);
+    assert_eq!(chosen(&h), None);
+    assert_eq!(items(&h), (all, None));
+}
+
+/// How long a Filter change takes in the pane, on TDoD's placeables
+/// where `MOONGLOW_HAKS` has `tdod_blueprints.hak` (else the game's),
+/// with `palette_combined_filter`'s two groupings: the first frame of a
+/// palette filtered (its sorts made), a change of the groups chosen, and
+/// a frame with nothing changed. A timing: run it alone, under the quiet
+/// lock (`tools/locks.sh hold quiet -- cargo test -p mg-ui --release
+/// --test app palette_filter_timing -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn palette_filter_timing() {
+    use mg_module::palette::BlueprintKind;
+    use mg_schema::{ExoString, StructExt, ifo};
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::scratch_dir("ui-palette-filter-timing");
+    let user = dir.join("user");
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    let tdod = (mg_testkit::builder_hak_dirs().into_iter())
+        .map(|d| d.join("tdod_blueprints.hak"))
+        .find(|h| h.is_file());
+    let mut m = mg_module::Module::new();
+    let mut info = mg_gff::Gff::new(*b"IFO ");
+    if let Some(hak) = &tdod {
+        mg_testkit::link_or_copy(hak, &user.join("hak/tdod_blueprints.hak")).unwrap();
+        let mut item = ifo::MOD_HAK_LIST.new_item();
+        item.write(&ifo::mod_hak_list::MOD_HAK, ExoString::from("tdod_blueprints"));
+        info.root.set(ifo::MOD_HAK_LIST.label, mg_gff::Value::List(vec![item]));
+    }
+    m.set_info(&info).unwrap();
+    let path = dir.join("kinds.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    let words = r"^.*?:\s*(.*?)\s*(?:,\s*after\b.*?)?\s*(?:\(|\[|$)";
+    let kinds = [
+        ("Plants", "plant bush fern flower flowers ivy tree grass shrub weed"),
+        ("Containers", "chest barrel barrels crate crates box sack basket urn"),
+        ("Food", "food bread cheese meat fish fruit apple ham pie"),
+        ("Lights", "lamp lantern candle candles torch brazier chandelier"),
+        ("Seats", "chair chairs stool bench throne"),
+        ("Tables", "table tables desk counter"),
+        ("Beds", "bed beds cot bedroll"),
+    ];
+    let sizes = [
+        ("Large", "large big huge long tall"),
+        ("Small", "small tiny short"),
+        ("Broken", "broken ruined damaged rotten"),
+    ];
+    let mut toml = String::new();
+    for (id, groups) in [("kind", &kinds[..]), ("property", &sizes[..])] {
+        toml += &format!("[palette.{id}]\ntypes = [\"utp\"]\nwords_of = '{words}'\n");
+        for (name, names) in groups {
+            let names: Vec<String> = names.split(' ').map(|n| format!("\"{n}\"")).collect();
+            toml += &format!(
+                "[[palette.{id}.group]]\nname = \"{name}\"\nnames = [{}]\n",
+                names.join(", ")
+            );
+        }
+    }
+    std::fs::write(dir.join("kinds.moonglow.toml"), toml).unwrap();
+    let mut app = game_app(&root, Some(user));
+    app.open_module(&path);
+    assert!(app.ws.as_ref().unwrap().module.project_file.warnings.is_empty());
+    show_palette(&mut app);
+    app.palette.kind = BlueprintKind::Placeable;
+    (app.palette.tiles, app.palette.custom) = (false, false);
+    app.palette.filter.clear();
+    let mut h = harness(app, 1400.0, 1000.0);
+    settle(&mut h);
+    let frame = |h: &mut Harness<'_, Moonglow>, chosen: &[&str]| {
+        let specs: Vec<String> = chosen.iter().map(|s| s.to_string()).collect();
+        h.state_mut().settings.palette_filter.insert("utp".into(), specs);
+        let started = std::time::Instant::now();
+        h.step();
+        started.elapsed()
+    };
+    let first = frame(&mut h, &["kind/Tables"]);
+    settle(&mut h);
+    let picks = [
+        &["kind/Tables", "property/Large"][..],
+        &["kind/Seats"],
+        &["kind/Containers", "kind/Food", "property/Small"],
+        &["property/Other"],
+    ];
+    let mut changes = Vec::new();
+    for round in 0..5 {
+        for p in picks {
+            changes.push(frame(&mut h, p));
+            settle(&mut h);
+        }
+        let _ = round;
+    }
+    let mut still = Vec::new();
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        h.step();
+        still.push(started.elapsed());
+    }
+    changes.sort();
+    still.sort();
+    let total = h.state().palette.filter.len();
+    let _ = total;
+    eprintln!(
+        "TIMING tdod={} first(sorts+filter)={first:?} change median={:?} max={:?} still median={:?}",
+        tdod.is_some(),
+        changes[changes.len() / 2],
+        changes.last().unwrap(),
+        still[still.len() / 2],
+    );
 }
 
 /// Raise/Lower is offered where the tileset's palette lists it, whatever
@@ -3360,4 +3914,734 @@ fn raise_lower_is_offered_where_the_tileset_s_palette_lists_it() {
             assert_eq!(brush.as_deref(), Some("Raise/Lower"), "{tileset} ({i})");
         }
     }
+}
+
+/// The palette's Delete of the module's blueprints with objects placed
+/// from them: a module of two areas, Field and Second, with the
+/// waypoint blueprints `mg_del_gate` ("Del Gate": two in Field, one in
+/// Second), `mg_del_post` ("Del Post": one in Second) and `mg_del_lone`
+/// ("Del Lone", placed nowhere), the script `mg_del_note`, and the item
+/// blueprint `mg_del_torch` ("Del Torch": one lying in Field, one in a
+/// chest and one in a store in Second), beside Field's two of the
+/// game's `nw_waypoint001`. With `read_only`, Second is another
+/// builder's, kept read-only (claims). The waypoints' palette shown.
+struct DeleteWorld {
+    h: Harness<'static, Moonglow>,
+    field: ResRef,
+    second: ResRef,
+}
+
+fn delete_world(name: &str, read_only: bool) -> Option<DeleteWorld> {
+    use mg_gff::{Struct, Value};
+    use mg_module::instances::{Placement, Placing, instance};
+    let prepare = |m: &mut Module, game: &mg_rules::GameData, field: ResRef| {
+        use mg_module::new::{AreaSpec, add_area};
+        let mut rng = fastrand::Rng::with_seed(13);
+        let spec = AreaSpec {
+            name: "Second".into(),
+            tileset: ResRef::from_str("ttr01").unwrap(),
+            width: 4,
+            height: 4,
+        };
+        let second = add_area(m, game, &spec, &mut rng).unwrap();
+        let mut named = |stock: &str, t: ResType, resref: &str, name: &str| {
+            let data = game.resman.get(&ResKey::parse(stock, t).unwrap()).unwrap();
+            let mut g = Gff::read(&data).unwrap();
+            g.root.set("TemplateResRef", Value::resref(ResRef::from_str(resref).unwrap()));
+            let text = LocString::from_text(Language::ENGLISH, Gender::Male, name);
+            g.root.set("LocalizedName", Value::LocString(text));
+            g.root.set("Tag", Value::String(name.to_uppercase().replace(' ', "_").into_bytes()));
+            m.set_gff(ResKey::parse(resref, t).unwrap(), &g).unwrap();
+            g.root
+        };
+        let gate = named("nw_waypoint001", ResType::UTW, "mg_del_gate", "Del Gate");
+        let post = named("nw_waypoint001", ResType::UTW, "mg_del_post", "Del Post");
+        named("nw_waypoint001", ResType::UTW, "mg_del_lone", "Del Lone");
+        let torch = named("nw_it_torch001", ResType::UTI, "mg_del_torch", "Del Torch");
+        m.set(ResKey::parse("mg_del_note", ResType::NSS).unwrap(), b"void main() {}\n".to_vec());
+        // (In the module's custom palettes, as Aurora's Save writes them.)
+        use mg_module::palette::{BlueprintKind, rebuild_custom_palette};
+        for kind in [BlueprintKind::Waypoint, BlueprintKind::Item] {
+            let palette = rebuild_custom_palette(m, game, kind).unwrap();
+            m.set_gff(kind.custom_key(), &palette).unwrap();
+        }
+        let item = |r: ResRef| (r.to_string() == "mg_del_torch").then(|| torch.clone());
+        let p = Placing { game, item: &item };
+        let at = |x: f32| Placement { position: [x, 10.0, 0.0], rotation: 0.0 };
+        let place = |t: ResType, bp: &Struct, x: f32| instance(&p, t, bp, at(x), &[]).unwrap();
+        let entry = || {
+            let mut e = Struct::new(0);
+            e.set("InventoryRes", Value::resref(ResRef::from_str("mg_del_torch").unwrap()));
+            e.set("Repos_PosX", Value::Word(0));
+            e.set("Repos_Posy", Value::Word(0));
+            e
+        };
+        let chest = game.resman.get(&ResKey::parse("plc_chest1", ResType::UTP).unwrap()).unwrap();
+        let mut chest = Gff::read(&chest).unwrap().root;
+        chest.set("ItemList", Value::List(vec![entry()]));
+        let mut store = Struct::new(0);
+        store.set("ResRef", Value::resref(ResRef::from_str("mg_del_store").unwrap()));
+        let mut page = Struct::new(0);
+        page.set("ItemList", Value::List(vec![entry()]));
+        store.set("StoreList", Value::List(vec![page]));
+        let add = |m: &mut Module, area: ResRef, lists: Vec<(&str, Vec<Struct>)>| {
+            let key = ResKey::new(area, ResType::GIT);
+            let mut git = m.gff(&key).unwrap().unwrap();
+            for (list, mut items) in lists {
+                let mut all = git.root.list(list).unwrap_or(&[]).to_vec();
+                all.append(&mut items);
+                git.root.set(list, Value::List(all));
+            }
+            m.set_gff(key, &git).unwrap();
+        };
+        let (utw, uti) = (ResType::UTW, ResType::UTI);
+        add(
+            m,
+            field,
+            vec![
+                ("WaypointList", vec![place(utw, &gate, 5.0), place(utw, &gate, 8.0)]),
+                ("List", vec![place(uti, &torch, 12.0)]),
+            ],
+        );
+        add(
+            m,
+            second,
+            vec![
+                ("WaypointList", vec![place(utw, &gate, 5.0), place(utw, &post, 8.0)]),
+                ("Placeable List", vec![place(ResType::UTP, &chest, 12.0)]),
+                ("StoreList", vec![place(ResType::UTM, &store, 16.0)]),
+            ],
+        );
+    };
+    let (mut h, field) = area_ui_harness_with(name, "ttr01", None, 4, None, &prepare)?;
+    let second = h.state().ws.as_ref()?.module.areas().ok()?.into_iter().find(|a| *a != field)?;
+    if read_only {
+        // The same module as a project folder whose claims table gives
+        // Second to `cd`, the builder being `ab`.
+        let mut m = h.state().ws.as_ref()?.module.clone();
+        drop(h);
+        let dir = mg_testkit::scratch_dir(&format!("ui-area-{name}-project"));
+        m.save_as(&ModuleLocation::Folder(dir.clone())).unwrap();
+        let rules = "[claims]\nfile = \"claims.2da\"\nothers = \"read-only\"\n";
+        std::fs::write(dir.join("moonglow.toml"), rules).unwrap();
+        let table = format!(
+            "2DA V2.0\n\n    Area             Builder  Status   Date        Tag\n\
+             0   {:<16} cd       claimed  2026-10-20  ****\n",
+            second.to_string()
+        );
+        std::fs::write(dir.join("claims.2da"), table).unwrap();
+        mg_module::project_file::ProjectFile::set_builder_code(&dir, Some("ab")).unwrap();
+        let root = mg_testkit::nwn_root()?;
+        let mut app = game_app(&root, None);
+        app.settings.game_shaders = Some(false);
+        app.open_module(&dir);
+        app.actions.push(mg_ui::Action::OpenTab(Tab::Area(field)));
+        h = harness(app, 1160.0, 800.0);
+    }
+    {
+        let app = h.state_mut();
+        show_palette(app);
+        app.palette.kind = mg_module::palette::BlueprintKind::Waypoint;
+        (app.palette.tiles, app.palette.custom) = (false, true);
+        app.palette.filter = "Del ".into();
+    }
+    settle(&mut h);
+    Some(DeleteWorld { h, field, second })
+}
+
+fn del_key(resref: &str, t: ResType) -> ResKey {
+    ResKey::parse(resref, t).unwrap()
+}
+
+/// The two areas' GITs as the module has them now.
+fn both_gits(h: &mut Harness<'_, Moonglow>, areas: [ResRef; 2]) -> Vec<mg_gff::Struct> {
+    let ws = h.state_mut().ws.as_mut().unwrap();
+    areas.map(|a| ws.doc(&ResKey::new(a, ResType::GIT)).unwrap().root.clone()).to_vec()
+}
+
+/// The templates of an area's waypoints, in their order.
+fn waypoints_of(h: &mut Harness<'_, Moonglow>, area: ResRef) -> Vec<String> {
+    let ws = h.state_mut().ws.as_mut().unwrap();
+    let git = ws.doc(&ResKey::new(area, ResType::GIT)).unwrap();
+    let list = git.root.list("WaypointList").unwrap_or(&[]);
+    list.iter().map(|w| w.resref("TemplateResRef").unwrap().to_string()).collect()
+}
+
+/// The palette's Delete on the blueprint named `name` (its row's menu).
+fn palette_delete(h: &mut Harness<'static, Moonglow>, name: &str, item: &str) {
+    palette_row(h, name).click_secondary();
+    h.run();
+    h.get_by_label(item).click();
+    settle(h);
+}
+
+/// A blueprint placed in two areas: Delete asks, counting them (three, in
+/// two areas, listed as Update Instances lists them); Delete with 3
+/// Instances takes the blueprint and every one of them, the open
+/// area's view following, as one command whose Undo puts back each area's
+/// objects as they were.
+#[test]
+fn deleting_a_blueprint_takes_its_instances_in_every_area() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-instances", false) else {
+        return;
+    };
+    let gate = del_key("mg_del_gate", ResType::UTW);
+    let before = both_gits(&mut h, [field, second]);
+    let shown_before = h.state().area_views[&field].model.as_ref().map(|m| m.objects.len());
+    // (A waypoint after the gates selected in the open view: its place in
+    // the list is another's once they go.)
+    let selected = (mg_area::ObjectKind::Waypoint, 3);
+    h.state_mut().area_views.get_mut(&field).unwrap().selection = vec![selected];
+    palette_delete(&mut h, "Del Gate", "Delete");
+    let draft = h.state().palette_delete.clone().expect("the Delete Blueprint window");
+    assert_eq!((draft.found.removed(), draft.found.areas()), (3, 2));
+    assert!(h.query_by_label("mg_del_gate has 3 instances in 2 areas:").is_some());
+    assert_eq!(
+        h.get_all_by_label_contains("(mg_del_gate)").count(),
+        3,
+        "each listed: area › waypoint TAG (blueprint)"
+    );
+    let in_field = format!("{field} › waypoint DEL_GATE (mg_del_gate)");
+    assert_eq!(h.get_all_by_label(&in_field).count(), 2, "{in_field}");
+    assert!(h.query_by_label("Items held in inventories and stores are not removed.").is_none());
+    h.get_by_label("Delete with 3 Instances").click();
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none(), "closed");
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(waypoints_of(&mut h, field), ["nw_waypoint001", "nw_waypoint001"]);
+    assert_eq!(waypoints_of(&mut h, second), ["mg_del_post"], "another blueprint's stays");
+    // The open area's view lets go of its selection, and shows two fewer.
+    assert!(h.state().area_views[&field].selection.is_empty());
+    let shown = h.state().area_views[&field].model.as_ref().map(|m| m.objects.len());
+    assert_eq!(shown, shown_before.map(|n| n - 2));
+    // One step back: the blueprint and every object as they were.
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(both_gits(&mut h, [field, second]), before);
+}
+
+/// Delete, Keep Instances (the main action) deletes the blueprint alone,
+/// its objects left where they are; Cancel (and Escape) changes nothing.
+#[test]
+fn deleting_a_blueprint_only_or_cancelling_leaves_its_instances() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-only", false) else {
+        return;
+    };
+    let gate = del_key("mg_del_gate", ResType::UTW);
+    let before = both_gits(&mut h, [field, second]);
+    let revision = h.state().ws.as_ref().unwrap().revision();
+    palette_delete(&mut h, "Del Gate", "Delete");
+    // (It asks as the module tree's Delete does.)
+    h.get_by_label("Delete mg_del_gate.utw?");
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none());
+    palette_delete(&mut h, "Del Gate", "Delete");
+    assert!(h.state().palette_delete.is_some());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none(), "Escape is Cancel");
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision, "nothing changed");
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&gate));
+    palette_delete(&mut h, "Del Gate", "Delete");
+    h.get_by_label("Delete, Keep Instances").click();
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none());
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(both_gits(&mut h, [field, second]), before, "its objects stay");
+}
+
+/// Two blueprints chosen (Ctrl+click) and deleted together: one window,
+/// their instances counted together, one command.
+#[test]
+fn deleting_several_blueprints_asks_once_for_them_all() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-several", false) else {
+        return;
+    };
+    let before = both_gits(&mut h, [field, second]);
+    palette_row(&h, "Del Gate").click();
+    h.run();
+    palette_row(&h, "Del Post").click_modifiers(egui::Modifiers::COMMAND);
+    h.run();
+    use egui::accesskit::Toggled;
+    for name in ["Del Gate", "Del Post"] {
+        let marked = palette_row(&h, name).accesskit_node().toggled();
+        assert_eq!(marked, Some(Toggled::True), "{name} chosen");
+    }
+    palette_delete(&mut h, "Del Post", "Delete 2");
+    let draft = h.state().palette_delete.clone().expect("one window");
+    assert_eq!(draft.blueprints.len(), 2);
+    h.get_by_label("Delete these 2 blueprints?");
+    assert!(h.query_by_label("These 2 blueprints have 4 instances in 2 areas:").is_some());
+    h.get_by_label("Delete with 4 Instances").click();
+    settle(&mut h);
+    let ws = &h.state().ws.as_ref().unwrap().module;
+    assert!(!ws.contains(&del_key("mg_del_gate", ResType::UTW)));
+    assert!(!ws.contains(&del_key("mg_del_post", ResType::UTW)));
+    assert!(waypoints_of(&mut h, second).is_empty());
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(both_gits(&mut h, [field, second]), before, "one step");
+}
+
+/// An item blueprint: the window says items held stay, and they do (in
+/// a chest, in a store); the one lying in the area goes.
+#[test]
+fn deleting_an_item_blueprint_leaves_the_items_held() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-item", false) else {
+        return;
+    };
+    let torch = del_key("mg_del_torch", ResType::UTI);
+    let held = |h: &mut Harness<'_, Moonglow>, area: ResRef| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        let git = ws.doc(&ResKey::new(area, ResType::GIT)).unwrap();
+        let of = |r: ResRef| r.to_string() == "mg_del_torch";
+        let held = mg_module::instances::held_items(&git.root, &of).len();
+        (held, git.root.list("List").map_or(0, <[_]>::len))
+    };
+    assert_eq!(held(&mut h, second), (2, 0), "in the chest and the store");
+    assert_eq!(held(&mut h, field), (0, 1), "lying in Field");
+    h.state_mut().palette.kind = mg_module::palette::BlueprintKind::Item;
+    settle(&mut h);
+    palette_delete(&mut h, "Del Torch", "Delete");
+    assert!(h.query_by_label("mg_del_torch has 1 instance in 1 area:").is_some());
+    assert!(h.query_by_label("Items held in inventories and stores are not removed.").is_some());
+    h.get_by_label("Delete with 1 Instance").click();
+    settle(&mut h);
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&torch));
+    assert_eq!(held(&mut h, field), (0, 0), "the one lying went");
+    assert_eq!(held(&mut h, second), (2, 0), "those held stay");
+}
+
+/// A blueprint nothing is placed from is deleted at once, as before: no
+/// window, one step.
+#[test]
+fn deleting_a_blueprint_placed_nowhere_asks_nothing() {
+    let Some(DeleteWorld { mut h, .. }) = delete_world("del-nowhere", false) else { return };
+    let lone = del_key("mg_del_lone", ResType::UTW);
+    palette_delete(&mut h, "Del Lone", "Delete");
+    assert!(h.state().palette_delete.is_none(), "no window");
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&lone));
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&lone));
+}
+
+/// An area read-only here (another builder's): its objects stay, said in
+/// the window and counted apart; those of the other area go with the
+/// blueprint, the command not refused for it.
+#[test]
+fn deleting_a_blueprint_leaves_a_read_only_area_s_instances() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-read-only", true) else {
+        return;
+    };
+    let gate = del_key("mg_del_gate", ResType::UTW);
+    let second_before = both_gits(&mut h, [second, second]).remove(0);
+    palette_delete(&mut h, "Del Gate", "Delete");
+    let draft = h.state().palette_delete.clone().expect("the window");
+    assert_eq!((draft.found.removed(), draft.found.total()), (2, 3));
+    let said = format!("Not removed: 1 instance in {second}, which is read-only here");
+    assert!(h.query_by_label_contains(&said).is_some(), "said apart");
+    h.get_by_label("Delete with 2 Instances").click();
+    settle(&mut h);
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(waypoints_of(&mut h, field), ["nw_waypoint001", "nw_waypoint001"]);
+    assert_eq!(both_gits(&mut h, [second, second]).remove(0), second_before, "left as it was");
+}
+
+/// The module tree's Delete… of `keys` (one, or those chosen), its window
+/// open with what names them read.
+fn tree_delete(h: &mut Harness<'static, Moonglow>, keys: &[ResKey]) {
+    let action = match keys {
+        [key] => mg_ui::Action::DeleteDialog(*key),
+        many => mg_ui::Action::DeleteChosenDialog(many.to_vec()),
+    };
+    h.state_mut().actions.push(action);
+    settle(h);
+    assert!(h.state().confirm_delete.is_some(), "Delete from Module");
+}
+
+/// The module tree's Delete of a blueprint placed in two areas offers
+/// what the palette's does: Delete with 3 Instances takes the blueprint
+/// and every one of them as one command, which one Undo puts back.
+#[test]
+fn the_tree_s_delete_takes_a_blueprint_s_instances_in_every_area() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-tree", false) else {
+        return;
+    };
+    let gate = del_key("mg_del_gate", ResType::UTW);
+    let before = both_gits(&mut h, [field, second]);
+    tree_delete(&mut h, &[gate]);
+    assert!(h.query_by_label("mg_del_gate has 3 instances in 2 areas:").is_some());
+    assert!(h.query_by_label("Delete").is_none(), "the choice instead");
+    // (The objects listed are not said again as places that name it.)
+    assert!(h.query_by_label("Nothing else in the module names it.").is_some());
+    h.get_by_label("Delete with 3 Instances").click();
+    settle(&mut h);
+    assert!(h.state().confirm_delete.is_none(), "closed");
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(waypoints_of(&mut h, field), ["nw_waypoint001", "nw_waypoint001"]);
+    assert_eq!(waypoints_of(&mut h, second), ["mg_del_post"]);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(both_gits(&mut h, [field, second]), before, "one step");
+}
+
+/// The tree's Delete, Keep Instances deletes the blueprint alone; Cancel
+/// changes nothing.
+#[test]
+fn the_tree_s_delete_blueprint_only_or_cancel_leaves_the_instances() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-tree-only", false) else {
+        return;
+    };
+    let gate = del_key("mg_del_gate", ResType::UTW);
+    let before = both_gits(&mut h, [field, second]);
+    let revision = h.state().ws.as_ref().unwrap().revision();
+    tree_delete(&mut h, &[gate]);
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(h.state().confirm_delete.is_none());
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision, "nothing changed");
+    tree_delete(&mut h, &[gate]);
+    h.get_by_label("Delete, Keep Instances").click();
+    settle(&mut h);
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
+    assert_eq!(both_gits(&mut h, [field, second]), before, "its objects stay");
+}
+
+/// Resources chosen together in the tree, a blueprint with instances and
+/// a script among them: one window, one command, one Undo.
+#[test]
+fn the_tree_s_delete_of_several_with_a_blueprint_asks_once() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-tree-mixed", false) else {
+        return;
+    };
+    let (gate, note) = (del_key("mg_del_gate", ResType::UTW), del_key("mg_del_note", ResType::NSS));
+    let before = both_gits(&mut h, [field, second]);
+    tree_delete(&mut h, &[gate, note]);
+    h.get_by_label("Delete these 2 resources (mg_del_note.nss with its compiled script)?");
+    assert!(h.query_by_label("mg_del_gate has 3 instances in 2 areas:").is_some());
+    h.get_by_label("Edit › Undo brings back what is deleted.");
+    h.get_by_label("Delete with 3 Instances").click();
+    settle(&mut h);
+    let gone =
+        |h: &Harness<'_, Moonglow>, k: &ResKey| !h.state().ws.as_ref().unwrap().module.contains(k);
+    assert!(gone(&h, &gate) && gone(&h, &note));
+    assert!(waypoints_of(&mut h, second) == ["mg_del_post"]);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert!(!gone(&h, &gate) && !gone(&h, &note), "both back");
+    assert_eq!(both_gits(&mut h, [field, second]), before, "one step");
+}
+
+/// A blueprint placed nowhere: the tree's Delete window as before, its
+/// one Delete.
+#[test]
+fn the_tree_s_delete_of_a_blueprint_placed_nowhere_is_as_before() {
+    let Some(DeleteWorld { mut h, .. }) = delete_world("del-tree-nowhere", false) else { return };
+    let lone = del_key("mg_del_lone", ResType::UTW);
+    tree_delete(&mut h, &[lone]);
+    assert!(h.query_by_label("Delete mg_del_lone.utw?").is_some());
+    assert!(h.query_by_label_contains("Delete with").is_none());
+    assert!(h.query_by_label("Delete, Keep Instances").is_none());
+    assert!(h.query_by_label("Don't ask when nothing else names them").is_some());
+    h.get_by_label("Delete").click();
+    settle(&mut h);
+    assert!(!h.state().ws.as_ref().unwrap().module.contains(&lone));
+}
+
+/// Delete Category, on a category's menu in the Custom palette: only for
+/// one the builder made. An empty one goes at once; one the module's
+/// blueprints are in asks first, how many and where they go (the first
+/// category left in its group), and Cancel changes nothing. One step to
+/// undo: the skeleton and every blueprint as they were, byte for byte,
+/// and a save after Undo writes the custom palette as it was.
+#[test]
+fn delete_category_takes_the_builder_s_own() {
+    use mg_module::palette::{self, BlueprintKind, Palette};
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::scratch_dir("ui-palette-delete-category");
+    let path = sample_module(&dir);
+    std::fs::write(dir.join("palette_kinds.toml"), "").unwrap();
+    let mut app = game_app(&root, None);
+    app.open_module(&path);
+    let kind = BlueprintKind::Waypoint;
+    let skeleton_key = kind.skeleton_key();
+    let custom_key = kind.custom_key();
+    let game = app.game.as_deref().unwrap();
+    let cp = game.codepage();
+    // The game's categories, with a group of the builder's: Ruins (empty),
+    // Shrines (two waypoints) and Camps.
+    let mut skeleton = palette::skeleton(&app.ws.as_ref().unwrap().module, game, kind).unwrap();
+    let game_ids = Palette::read(&skeleton).ids();
+    let group = palette::add_group(&mut skeleton, &[], "Mine", cp).unwrap();
+    let (_, ruins) = palette::add_category(&mut skeleton, &group, "Ruins", cp).unwrap();
+    let (_, shrines) = palette::add_category(&mut skeleton, &group, "Shrines", cp).unwrap();
+    let (_, camps) = palette::add_category(&mut skeleton, &group, "Camps", cp).unwrap();
+    let mut edits = vec![mg_edit::Edit::SetResource {
+        key: skeleton_key,
+        data: Some(skeleton.to_bytes().unwrap()),
+    }];
+    let waypoint = game.resman.get_named("nw_waypoint001", ResType::UTW).unwrap().into_owned();
+    let mut blueprints = Vec::new();
+    for (resref, name) in [("mg_altar", "Altar"), ("mg_idol", "Idol")] {
+        let mut g = Gff::read(&waypoint).unwrap();
+        let key = ResKey::parse(resref, ResType::UTW).unwrap();
+        g.root.set("TemplateResRef", mg_gff::Value::resref(key.resref));
+        let ls = LocString::from_text(Language::ENGLISH, Gender::Male, name);
+        g.root.set("LocalizedName", mg_gff::Value::LocString(ls));
+        g.root.set("PaletteID", mg_gff::Value::Byte(shrines));
+        edits.push(mg_edit::Edit::SetResource { key, data: Some(g.to_bytes().unwrap()) });
+        blueprints.push(key);
+    }
+    app.ws.as_mut().unwrap().apply(mg_edit::Command::new("setup", edits)).unwrap();
+    show_palette(&mut app);
+    app.palette.kind = kind;
+    app.palette.tiles = false;
+    app.palette.custom = true;
+    let mut h = harness(app, 1800.0, 900.0);
+    settle(&mut h);
+    // Saved: the custom palette written with the builder's categories.
+    h.state_mut().actions.push(mg_ui::Action::Save);
+    settle(&mut h);
+    let bytes = |h: &Harness<'_, Moonglow>, key: &ResKey| {
+        h.state().ws.as_ref().unwrap().module.get(key).map(<[u8]>::to_vec)
+    };
+    let on_disk = |key: &ResKey| Module::open(&path).unwrap().get(key).map(<[u8]>::to_vec);
+    let saved_palette = on_disk(&custom_key).expect("the custom palette saved");
+    let before: Vec<_> = [skeleton_key].iter().chain(&blueprints).map(|k| bytes(&h, k)).collect();
+    let now = |h: &Harness<'_, Moonglow>| {
+        [skeleton_key].iter().chain(&blueprints).map(|k| bytes(h, k)).collect::<Vec<_>>()
+    };
+    let ids = |h: &Harness<'_, Moonglow>| {
+        let ws = h.state().ws.as_ref().unwrap();
+        Palette::read(&ws.module.gff(&skeleton_key).unwrap().unwrap()).ids()
+    };
+
+    let search = search_rect(&h, "Search name, tag, resref");
+    let below = |n: &egui_kittest::Node<'_>| (n.rect().top() - search.bottom()).abs();
+    let expand = |h: &mut Harness<'_, Moonglow>| {
+        let all = h
+            .get_all_by_label("Expand All")
+            .filter(|n| n.accesskit_node().bounding_box().is_some())
+            .min_by(|a, b| below(a).total_cmp(&below(b)));
+        all.expect("Expand All").click();
+        settle(h);
+    };
+    expand(&mut h);
+    const DELETE: &str = "Delete Category";
+    let menu = |h: &mut Harness<'_, Moonglow>, row: &str| {
+        let Some((label, _)) = headers(h, row).into_iter().next() else {
+            let all: Vec<_> = h
+                .query_all_by_label_contains(" (")
+                .filter_map(|n| n.accesskit_node().label())
+                .collect();
+            panic!("no row {row}: {all:?}");
+        };
+        palette_row(h, &label).click_secondary();
+        h.run();
+    };
+    let dismiss = |h: &mut Harness<'_, Moonglow>| {
+        h.key_press(egui::Key::Escape);
+        settle(h);
+    };
+
+    // The game's: not offered.
+    let game_row = {
+        let ws = h.state().ws.as_ref().unwrap();
+        let game = h.state().game.as_deref().unwrap();
+        let first = Palette::read(&palette::skeleton(&ws.module, game, kind).unwrap());
+        let mut names = Vec::new();
+        fn walk(
+            n: &[mg_module::palette::PaletteNode],
+            out: &mut Vec<(u8, mg_module::palette::PaletteName)>,
+        ) {
+            for n in n {
+                if let Some(id) = n.id {
+                    out.push((id, n.name.clone()));
+                }
+                walk(&n.children, out);
+            }
+        }
+        walk(&first.nodes, &mut names);
+        let (_, name) = names.into_iter().find(|(id, _)| game_ids.contains(id)).unwrap();
+        name.text(game)
+    };
+    menu(&mut h, &game_row);
+    assert!(h.query_by_label("Add Category…").is_some(), "the menu is up");
+    assert!(h.query_by_label(DELETE).is_none(), "not for the game's category {game_row}");
+    dismiss(&mut h);
+
+    // An empty one of the builder's: gone at once, one step to undo.
+    menu(&mut h, "Ruins");
+    h.get_by_label(DELETE).click();
+    settle(&mut h);
+    assert!(h.state().palette_category_delete.is_none(), "nothing to ask");
+    assert!(!ids(&h).contains(&ruins));
+    assert!(headers(&h, "Ruins").is_empty(), "the row is gone");
+    assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Delete category Mine › Ruins"));
+    h.state_mut().ws.as_mut().unwrap().undo().unwrap();
+    settle(&mut h);
+    assert_eq!(now(&h), before, "undone as it was");
+
+    // One with blueprints: asked first; Cancel changes nothing.
+    let undo_label =
+        |h: &Harness<'_, Moonglow>| h.state().ws.as_ref().unwrap().can_undo().map(str::to_string);
+    let last = undo_label(&h);
+    menu(&mut h, "Shrines");
+    h.get_by_label(DELETE).click();
+    settle(&mut h);
+    let q = h.state().palette_category_delete.clone().expect("asked");
+    assert_eq!((q.id, q.blueprints, q.to), (shrines, 2, Some(ruins)), "to its group's first");
+    assert!(q.choices.iter().all(|c| c.0 != shrines));
+    h.get_by_label("Delete the category Mine › Shrines?");
+    h.get_by_label("2 of the module's blueprints are in it. They move to:");
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(h.state().palette_category_delete.is_none());
+    assert_eq!(now(&h), before, "Cancel changes nothing");
+    assert_eq!(undo_label(&h), last, "no step");
+
+    // Delete: they move to Ruins, as one step.
+    menu(&mut h, "Shrines");
+    h.get_by_label(DELETE).click();
+    settle(&mut h);
+    h.get_by_label("Delete").click();
+    settle(&mut h);
+    assert!(h.state().palette_category_delete.is_none());
+    assert!(!ids(&h).contains(&shrines) && ids(&h).contains(&camps));
+    for key in &blueprints {
+        let ws = h.state().ws.as_ref().unwrap();
+        let g = ws.module.gff(key).unwrap().unwrap();
+        assert_eq!(g.root.integer("PaletteID"), Some(i64::from(ruins)), "{key} moved");
+    }
+    assert!(headers(&h, "Ruins (2)").len() == 1, "Ruins holds them");
+    assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Delete category Mine › Shrines"));
+    // Undo: the skeleton and the blueprints as they were, byte for byte;
+    // a save leaves the custom palette as it was. Redo deletes again.
+    h.state_mut().ws.as_mut().unwrap().undo().unwrap();
+    settle(&mut h);
+    assert_eq!(now(&h), before);
+    assert!(headers(&h, "Shrines (2)").len() == 1);
+    h.state_mut().actions.push(mg_ui::Action::Save);
+    settle(&mut h);
+    assert_eq!(on_disk(&custom_key), Some(saved_palette));
+    h.state_mut().ws.as_mut().unwrap().redo().unwrap();
+    settle(&mut h);
+    assert!(!ids(&h).contains(&shrines));
+    assert!(headers(&h, "Ruins (2)").len() == 1);
+    // Saved: the custom palette has no Shrines, and its entries in Ruins.
+    h.state_mut().actions.push(mg_ui::Action::Save);
+    settle(&mut h);
+    fn find(n: &[mg_module::palette::PaletteNode], out: &mut Vec<(u8, Vec<String>)>) {
+        for n in n {
+            if let Some(id) = n.id {
+                out.push((id, n.blueprints.iter().map(|b| b.resref.to_string()).collect()));
+            }
+            find(&n.children, out);
+        }
+    }
+    let written = || {
+        let g = Module::open(&path).unwrap().gff(&custom_key).unwrap().unwrap();
+        let mut found = Vec::new();
+        find(&Palette::read(&g).nodes, &mut found);
+        found
+    };
+    let in_category = |found: &[(u8, Vec<String>)], id: u8| {
+        found.iter().find(|(c, _)| *c == id).map(|(_, b)| b.clone())
+    };
+    let both = Some(vec!["mg_altar".to_string(), "mg_idol".to_string()]);
+    let found = written();
+    assert_eq!(in_category(&found, shrines), None, "no Shrines in the palette");
+    assert_eq!(in_category(&found, ruins), both);
+    // Undone after the save, and saved: the entries back in Shrines.
+    h.state_mut().ws.as_mut().unwrap().undo().unwrap();
+    settle(&mut h);
+    assert_eq!(now(&h), before);
+    h.state_mut().actions.push(mg_ui::Action::Save);
+    settle(&mut h);
+    let found = written();
+    assert_eq!(in_category(&found, shrines), both);
+    assert_eq!(in_category(&found, ruins), Some(Vec::new()));
+}
+
+/// With a tile chosen in the tiles palette (its Gallery's picture or its
+/// list's row clicked), W, A, S, and D still move the area's camera: the
+/// picture grid's focus keeps the arrows, not the letters (br88).
+#[test]
+fn wasd_moves_the_camera_with_a_tile_chosen_in_the_tiles_palette() {
+    use egui::accesskit::Role;
+    let Some((mut h, area)) = area_harness("tiles-gallery-wasd") else { return };
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    h.state_mut().palette.tiles = true;
+    h.state_mut().settings.palette_gallery = true;
+    show_palette(h.state_mut());
+    settle(&mut h);
+    h.state_mut().palette.filter = "wall".into();
+    settle(&mut h);
+    let target = |h: &Harness<'_, Moonglow>| h.state().area_views[&area].orbit.unwrap().target;
+    let hold = |h: &mut Harness<'_, Moonglow>, key: egui::Key| {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(event(true));
+        h.run_steps(4);
+        h.event(event(false));
+        h.run_steps(1);
+    };
+    // The pointer in the area's view: its camera takes the keys.
+    let centre = screen(&h, area, glam::Vec3::new(20.0, 20.0, 0.0));
+    h.hover_at(centre);
+    h.run_steps(2);
+    // A picture of the Gallery clicked: the tile chosen, its grid focused.
+    let count = h
+        .query_all_by(|n| n.role() == Role::List && n.label().as_deref() == Some("Tiles"))
+        .next()
+        .and_then(|g| g.accesskit_node().data().size_of_set())
+        .expect("a grid of tiles");
+    h.get_by(|n| {
+        n.role() != Role::List
+            && n.data().size_of_set() == Some(count)
+            && n.data().position_in_set() == Some(1)
+    })
+    .click();
+    settle(&mut h);
+    assert!(h.state().palette.tile_brush.is_some(), "a tile chosen");
+    let palette_at = h.ctx.pointer_hover_pos().unwrap();
+    for at in [palette_at, centre] {
+        h.hover_at(at);
+        h.run_steps(2);
+        for key in [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D] {
+            let start = target(&h);
+            hold(&mut h, key);
+            let moved = target(&h) - start;
+            assert!(moved.length() > 0.1, "{key:?} moves the camera (pointer at {at:?})");
+        }
+    }
+    assert!(h.state().palette.tile_brush.is_some(), "the tile still chosen");
+    // The arrows stay the grid's while it has the focus.
+    let start = target(&h);
+    hold(&mut h, egui::Key::ArrowUp);
+    assert_eq!(target(&h), start, "the arrows are the grid's");
+    // The list: a tile's row clicked, the same.
+    h.state_mut().settings.palette_gallery = false;
+    settle(&mut h);
+    h.query_all_by(|n| {
+        n.role() != Role::List && n.label().is_some_and(|l| l.to_lowercase().contains("wall"))
+    })
+    .find(|n| n.rect().left() > centre.x)
+    .expect("a row of the list")
+    .click();
+    settle(&mut h);
+    h.hover_at(centre);
+    h.run_steps(2);
+    let start = target(&h);
+    hold(&mut h, egui::Key::W);
+    assert!((target(&h) - start).length() > 0.1, "W moves the camera after the list's click");
 }

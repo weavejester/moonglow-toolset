@@ -81,7 +81,10 @@ fn browse_view_and_copy_a_game_resource() {
     h.run();
     h.get_by_label("nw_it_torch001.uti").click_secondary();
     h.run();
-    apart(&h, "Open").click();
+    // The row's menu in the shared groups: what opens it (a game resource is
+    // only viewed), then what writes it out.
+    assert_eq!(menu_items(&h, "Save As…"), ["View", "Preview", "Save As…"]);
+    popup_item(&h, "View").click();
     h.run();
     let key = ResKey::parse("nw_it_torch001", ResType::UTI).unwrap();
     assert!(h.state().dock.find_tab(&Tab::Resource(key)).is_some());
@@ -196,7 +199,7 @@ fn a_hak_s_table_is_edited_by_the_window_s_own_buttons() {
     let rows: Vec<_> = h.get_all_by_label("portraits.2da").collect();
     rows[1].click_secondary();
     h.run();
-    apart(&h, "Open").click();
+    popup_item(&h, "View").click();
     h.run();
     h.get_by_label("Edit in mg_low.hak").click();
     h.run_steps(3);
@@ -277,7 +280,7 @@ fn the_browser_lists_the_copies_a_higher_layer_overrides() {
     // The lower hak's, opened: its own row, said to be overridden.
     rows[1].click_secondary();
     h.run();
-    apart(&h, "Open").click();
+    popup_item(&h, "View").click();
     h.run();
     let key = ResKey::parse("portraits", ResType::TWODA).unwrap();
     let tab = Tab::ResourceCopy { key, layer: "hak:mg_low".into() };
@@ -1372,6 +1375,71 @@ fn a_hak_s_extract_asks_about_files_there_and_runs_as_a_job() {
     assert_eq!(mg_module::hak_edit::Hak::open(&saved).unwrap().items().len(), 2);
 }
 
+/// A row's menu acts on the selection where the row is in it: with three
+/// rows selected, its Extract… wrote only the row clicked (a builder's
+/// report). A row outside the selection is acted on alone; Remove the
+/// same.
+#[test]
+fn a_hak_row_s_menu_acts_on_the_selected_rows() {
+    let dir = mg_testkit::scratch_dir("ui-hak-row-menu");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let files: Vec<_> = ["mg_a", "mg_b", "mg_c", "mg_d"]
+        .iter()
+        .map(|n| {
+            let file = src.join(format!("{n}.2da"));
+            std::fs::write(&file, format!("2DA V2.0\n\n   Label\n0  {n}\n")).unwrap();
+            file
+        })
+        .collect();
+    let (many, one) = (dir.join("many"), dir.join("one"));
+    // (Asked for in turn, the last first.)
+    let dialogs = NoDialogs {
+        open_many: vec![files],
+        folders: vec![one.clone(), many.clone()],
+        ..Default::default()
+    };
+    let app = Moonglow::new(None, Box::new(dialogs));
+    let mut h = harness(app, 1100.0, 760.0);
+    mg_ui::hak_view::new_hak(h.state_mut());
+    h.run();
+    h.get_by_label("Add Files…").click();
+    settle(&mut h);
+    let key = |n: &str| ResKey::parse(n, ResType::TWODA).unwrap();
+    let menu = |h: &mut Harness<'_, Moonglow>, row: &str, item: &str| {
+        let at = h.get_all_by_label(row).last().unwrap().rect().center();
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Secondary, Default::default());
+            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers });
+        }
+        h.run_steps(2);
+        // (The hak row's menu in the shared groups: what opens it, Rename…,
+        // Extract…, Remove.)
+        assert_eq!(
+            menu_items(h, mg_ui::hak_view::REMOVE),
+            ["View", "Edit Table", "Rename…", "Extract…", "Remove"]
+        );
+        h.get_all_by_label(item).last().unwrap().click();
+        settle(h);
+    };
+    let wrote = |d: &std::path::Path| {
+        let mut n: Vec<String> = std::fs::read_dir(d)
+            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        n.sort();
+        n
+    };
+    h.state_mut().haks[0].selected = [key("mg_a"), key("mg_b"), key("mg_c")].into();
+    menu(&mut h, "mg_b.2da", mg_ui::hak_view::EXTRACT);
+    assert_eq!(wrote(&many), ["mg_a.2da", "mg_b.2da", "mg_c.2da"]);
+    // A row outside the selection: that row alone.
+    menu(&mut h, "mg_d.2da", mg_ui::hak_view::EXTRACT);
+    assert_eq!(wrote(&one), ["mg_d.2da"]);
+    menu(&mut h, "mg_a.2da", mg_ui::hak_view::REMOVE);
+    let left: Vec<ResKey> = h.state().haks[0].hak.items().iter().map(|i| i.key).collect();
+    assert_eq!(left, [key("mg_d")]);
+}
+
 /// A hak tab's OK, and Save in the question a tab closed with unsaved
 /// changes asks, write the hak as a job and close the tab once it is
 /// written: a hak of gigabytes was written inside the frame, the window
@@ -2351,6 +2419,15 @@ fn the_resource_browser_s_filter_and_list_take_the_keys() {
     h.run_steps(2);
     h.key_press(egui::Key::Home);
     h.run_steps(2);
+    // Page Down: the rows in sight less one, or the last row (review 5.16
+    // WG1).
+    h.key_press(egui::Key::PageDown);
+    h.run_steps(2);
+    let page = h.state().browser.cursor.unwrap();
+    assert!(page >= 3, "a page down: row {page}");
+    h.key_press(egui::Key::PageUp);
+    h.run_steps(2);
+    assert_eq!(h.state().browser.cursor, Some(0), "and a page back up");
     h.key_press(egui::Key::ArrowDown);
     h.run_steps(2);
     assert_eq!(h.state().browser.cursor, Some(1));

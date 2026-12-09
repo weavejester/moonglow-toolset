@@ -753,10 +753,10 @@ impl Moonglow {
 
 /// A row of a table, chosen by name (a long list has a filter); `any`
 /// names the choice of none. With no names (no game data), a number.
-pub(crate) fn row_picker(
+pub(crate) fn row_picker<'c>(
     ui: &mut Ui,
     id: &str,
-    choices: &[Choice],
+    choices: impl Into<crate::widgets::ChoiceRows<'c>>,
     row: &mut Option<usize>,
     any: Option<&str>,
 ) {
@@ -766,14 +766,15 @@ pub(crate) fn row_picker(
 /// [`row_picker`], in the order given where `ordered` (an item
 /// property's values, as the item editor's Cost Parameter has them: +2
 /// before +10).
-fn row_picker_in(
+fn row_picker_in<'c>(
     ui: &mut Ui,
     id: &str,
-    choices: &[Choice],
+    choices: impl Into<crate::widgets::ChoiceRows<'c>>,
     row: &mut Option<usize>,
     any: Option<&str>,
     ordered: bool,
 ) {
+    let choices = choices.into();
     if choices.is_empty() {
         let mut on = row.is_some() || any.is_none();
         if any.is_some() {
@@ -1579,9 +1580,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                                 copy = Some((row_copy::Asked::Row, i));
                             }
                             let actions = &mut menu_actions;
-                            let asked = row_copy::row_menu(ui, &row, keyed, |ui| {
-                                if !fits {
-                                    return false;
+                            let asked = row_copy::row_menu(ui, &row, keyed, |ui, group| {
+                                if !fits || group != crate::menu::MenuGroup::Plugins {
+                                    return;
                                 }
                                 let on: Vec<mg_plugin::Selected> = if is_ticked {
                                     let mut on: Vec<mg_plugin::Selected> =
@@ -1595,7 +1596,6 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                                     vec![hit_selected(h)]
                                 };
                                 crate::plugins::menu_on(ui, &commands, &on, actions);
-                                true
                             });
                             if asked.is_some() {
                                 copy = asked.map(|a| (a, i));

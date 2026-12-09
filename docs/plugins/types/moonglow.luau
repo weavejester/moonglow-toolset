@@ -1,5 +1,5 @@
 --!strict
--- The types of Moonglow's plugin API, version 0.11, for editors that check
+-- The types of Moonglow's plugin API, version 0.15, for editors that check
 -- Luau (luau-lsp): point the alias "moonglow" at this file in a `.luaurc`
 -- in or above your plugin's folder, and `require("@moonglow")` is typed
 -- and completed:
@@ -83,6 +83,45 @@ export type Module = Reader & {
     text: (self: Module, name: string) -> string,
     bytes: (self: Module, name: string) -> string,
     new_name: (self: Module, name: string, kind: string) -> string,
+    -- The module's haks in its order, each where it is found (API 0.13);
+    -- nil without a game install.
+    haks: (self: Module) -> { ModuleHak }?,
+}
+
+-- One of the module's haks (API 0.13): where it is found ("user",
+-- "workshop", "game" or "nwsync", which the manifest's origins file
+-- names), and its file on disk.
+export type ModuleHak = {
+    name: string,
+    found: boolean,
+    from: string?,
+    path: string?,
+    size: number?,
+    modified: number?,
+}
+
+-- A row of the claims table (API 0.13): every cell by column name
+-- (`****` is nil), whether the area is merged, and the builder's code
+-- that holds it.
+export type ClaimRow = { [string]: any } & {
+    merged: boolean,
+    holder: string?,
+}
+
+-- The claims table (API 0.13).
+export type Claims = {
+    file: string,
+    columns: { string },
+    rows: { ClaimRow },
+}
+
+-- What the module's project says (API 0.13).
+export type Project = {
+    claims: (self: Project) -> Claims?,
+    claim: (self: Project, area: string) -> ClaimRow?,
+    -- Sets one cell of the claims table, in a command only (API 0.14):
+    -- true, or nil and the reason it was not set.
+    set_claim: (self: Project, area: string, column: string, value: (string | number)?) -> (boolean?, string?),
 }
 
 export type Game = Reader & {
@@ -149,6 +188,11 @@ export type Ui = {
     form: (self: Ui, form: Form) -> { [string]: any }?,
     open_file: (self: Ui, options: { title: string?, extensions: { string }? }?) -> File?,
     open_folder: (self: Ui, options: { title: string? }?) -> Folder?,
+    -- Text to the clipboard, at most 1 MB, in a command (API 0.12).
+    copy: (self: Ui, text: string) -> (),
+    -- The plugin's line in the status bar, until set again; nil takes it
+    -- away (API 0.13).
+    status: (self: Ui, text: string?) -> (),
 }
 
 -- Resources for a hak of the user's hak folder (they are asked once for
@@ -297,6 +341,8 @@ export type Context = {
     edit: Edit,
     hak: Hak,
     terrain: Terrain,
+    -- What the module's project says (API 0.13).
+    project: Project,
     log: Log,
     ui: Ui,
     progress: (done: number, total: number, note: string?) -> (),
@@ -373,9 +419,21 @@ export type Element = string | {
     variable: string?,
 }
 
+-- What a layer adds to an area's view (API 0.12): a model or a row of
+-- visualeffects.2da, at a point or on a placed object.
+export type LayerEntry = {
+    model: string?,
+    vfx: number?,
+    at: { number }?,
+    on: Entry?,
+    turn: number?,
+    scale: number?,
+    offset: { number }?,
+}
+
 local mg = {}
 
-mg.api = "0.11"
+mg.api = "0.15"
 
 -- A command's handler may return what Undo calls the change:
 -- { label = "..." }, or the text alone.
@@ -399,6 +457,9 @@ function mg.importer(id: string, handler: (ctx: Context, source: File | Folder) 
 function mg.wizard(id: string, wizard: Wizard) end
 -- A panel (API 0.6): what it shows, drawn by Moonglow; it only reads.
 function mg.panel(id: string, handler: (ctx: Context) -> { Element }?) end
+-- A layer (API 0.12): what it adds to the view of the area, by its resref;
+-- it only reads.
+function mg.layer(id: string, handler: (ctx: Context, area: string) -> { LayerEntry }?) end
 
 local function typed(type: string, value: any): Value
     return { type = type, value = value }
@@ -475,6 +536,15 @@ export type VarDescription = {
     min: number?,
     max: number?,
     runtime: boolean,
+    requires: { string },
+    default: string?,
+    -- Its field on Properties › Project Variables (API 0.15): shown
+    -- there, the kind of object whose tag it is, the resource type it
+    -- names, and the field's name.
+    form: boolean,
+    tag: string?,
+    resref: string?,
+    label: string?,
 }
 
 -- The project's described variables: a variable's description (of its

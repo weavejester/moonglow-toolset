@@ -5428,7 +5428,7 @@ fn placement_tools_turn_ground_arrange_lock_and_make_prefabs() {
     assert!(waypoints(&mut h).iter().all(|s| s.get(mg_area::LOCKED).is_none()));
 
     // With a 1 m grid, a dragged object lands on whole meters.
-    h.state_mut().settings.snap_grid = Some(100);
+    h.state_mut().settings.snapping.set_grid(Some(100));
     h.state_mut().area_views.get_mut(&area).unwrap().selection = vec![(Waypoint, 1)];
     let from = screen(&h, area, Vec3::new(20.0, 20.0, 0.02));
     let to = from + egui::vec2(37.0, 23.0);
@@ -6242,7 +6242,9 @@ fn a_read_only_area_is_looked_at_and_its_tools_are_off() {
     }
     h.run_steps(3);
     h.get_by_label(&format!("{area} is claimed by cd since 2026-10-20: read-only here"));
-    for item in ["Delete", "Adjust Location…", "Make Static", "Variables…"] {
+    // (Delete and the clipboard's rows named with their keys.)
+    let changes = ["Delete Delete", "Cut Ctrl+X", "Paste Ctrl+V", "Adjust Location…"];
+    for item in changes.into_iter().chain(["Make Static", "Variables…"]) {
         assert!(h.query_by_label(item).is_none(), "no {item}");
     }
     apart(&h, "Properties").click();
@@ -6354,8 +6356,11 @@ fn the_area_header_s_controls_can_be_hidden() {
     }
     assert!(places.iter().any(|(n, _)| n == "Minimap"), "the rest stays: {places:?}");
     // Its right-click menu, anywhere on the row: Night ticked back.
+    // (On the row's empty stretch, left of the lighting's group: its
+    // middle is a control's once the row is full enough.)
     let row = mg_uikit::header::records(&h.ctx, AREA_HEADER)[0].row;
-    let at = egui::pos2(row.center().x, row.center().y);
+    let lighting = h.get_by_label(AREA_HEADER).get_by_label("Use the area's lighting").rect();
+    let at = egui::pos2(lighting.left() - 30.0, row.center().y);
     h.hover_at(at);
     h.run_steps(2);
     for pressed in [true, false] {
@@ -6992,7 +6997,7 @@ fn properties_is_the_last_item_of_the_area_and_tree_menus() {
     right_click(&mut h, on_it);
     let items = menu_items(&h, "Properties");
     assert_eq!(tail(&items, 2), ["Variables…", "Properties"], "{items:?}");
-    assert!(items.contains(&"Delete".to_string()), "{items:?}");
+    assert!(items.contains(&"Delete Delete".to_string()), "{items:?}");
     assert!(items.contains(&"Reuse".to_string()), "{items:?}");
     let reuse = submenu_items(&mut h, "Reuse", "Export as Blueprint…");
     assert!(reuse.contains(&"Export as Blueprint…".to_string()), "{reuse:?}");
@@ -7010,11 +7015,13 @@ fn properties_is_the_last_item_of_the_area_and_tree_menus() {
         items,
         [
             "Go To",
-            "Adjust Location…",
             "Find in Palette",
+            // (Nothing leads to it: in sight, gray.)
+            "Go to What Leads Here",
+            "Adjust Location…",
             "Copy",
-            "Delete",
             "Export as Blueprint…",
+            "Delete",
             "Variables…",
             "Properties"
         ]
@@ -7028,7 +7035,7 @@ fn properties_is_the_last_item_of_the_area_and_tree_menus() {
     right_click(&mut h, row.expect("the area's row").center());
     let items = menu_items(&h, "Properties");
     assert_eq!(items.last().map(String::as_str), Some("Properties"), "{items:?}");
-    assert!(items.contains(&"View Area".to_string()), "the area's menu: {items:?}");
+    assert_eq!(items.first().map(String::as_str), Some("Edit"), "the area's menu: {items:?}");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     // A tile, in tile mode.
@@ -7040,10 +7047,11 @@ fn properties_is_the_last_item_of_the_area_and_tree_menus() {
     assert_eq!(
         items,
         [
-            "Next Tile Appearance",
-            "Previous Tile Appearance",
-            "Rotate Tile",
+            "Next Tile Appearance N",
+            "Previous Tile Appearance Shift+N",
+            "Rotate Tile R",
             "Shift Height…",
+            "Show Another Tile…",
             "Delete",
             "Tile Properties"
         ]
@@ -7086,19 +7094,23 @@ fn the_area_menus_group_related_commands_in_submenus() {
     assert_eq!(
         top,
         [
-            "Preview",
+            // (A waypoint has no Preview, and one object no Arrange:
+            // left out.)
             "Find in Palette",
+            "Go to What Leads Here",
+            "Focus Selection F",
             "Adjust Location…",
-            "Focus Selection (F)",
             "Position",
-            "Arrange",
             "Lock",
-            "Add Light Here",
-            "Reuse",
             "Create Set…",
-            "Delete",
+            "Cut Ctrl+X",
+            "Copy Ctrl+C",
+            "Paste Ctrl+V",
+            "Add Light Here",
             "Set Start Location Here",
             "Test",
+            "Reuse",
+            "Delete Delete",
             "Variables…",
             "Properties"
         ]
@@ -7106,10 +7118,10 @@ fn the_area_menus_group_related_commands_in_submenus() {
     assert_eq!(
         submenu_items(&mut h, "Position", "Random Facing"),
         [
-            "Drop to Ground (G)",
-            "Drop onto Object (Shift+G)",
-            "Up to the Next Surface (PageUp)",
-            "Down to the Next Surface (PageDown)",
+            "Drop to Ground G",
+            "Drop onto Object Shift+G",
+            "Up to the Next Surface PageUp",
+            "Down to the Next Surface PageDown",
             "Random Facing"
         ]
     );
@@ -7134,7 +7146,7 @@ fn the_area_menus_group_related_commands_in_submenus() {
     h.run_steps(3);
     assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Random Facing"));
     assert_ne!(facing(&mut h), before);
-    assert!(h.query_by_label("Drop to Ground (G)").is_none(), "the menu closed");
+    assert!(h.query_by_label("Drop to Ground G").is_none(), "the menu closed");
     // Both waypoints: Arrange's six, and Reuse has a prefab of them alone.
     h.state_mut().area_views.get_mut(&area).unwrap().selection =
         vec![(mg_area::ObjectKind::Waypoint, 0), (mg_area::ObjectKind::Waypoint, 1)];
@@ -7152,16 +7164,16 @@ fn the_area_menus_group_related_commands_in_submenus() {
     assert_eq!(
         top,
         [
-            "New Area…",
+            "Edit",
             "Edit Areas Together…",
-            "View Area",
-            "Placeables",
-            "Fields",
             "Find References",
+            "Fields",
             "Rename…",
-            "Copy…",
-            "Delete…",
+            "Placeables",
+            "Edit Copy…",
+            "New Area…",
             "Export",
+            "Delete…",
             "Properties"
         ]
     );
@@ -7176,10 +7188,10 @@ fn the_area_menus_group_related_commands_in_submenus() {
         [
             "Export…",
             "Export as Files…",
+            "Copy to Scratch Folder",
             "Export Model Files…",
             "Export Minimap…",
-            "Export Minimap with Map Notes…",
-            "Copy to Scratch Folder"
+            "Export Minimap with Map Notes…"
         ]
     );
     // Fields › Fields of the .git opens its fields.
@@ -10414,4 +10426,675 @@ fn adjust_location_follows_a_drag_in_the_view() {
     assert!((moved - 23.0).abs() < 0.3, "the waypoint was dragged: {moved}");
     assert!((x(&h) - 23.0).abs() < 0.3, "the dialog's X followed the drag: {}", x(&h));
     assert!(!h.state().adjust.as_ref().unwrap().has_changes(), "still clean");
+}
+
+/// A placed creature's Scale (its Properties, Appearance): the slider
+/// shows in the area's view as it is dragged and is one undoable step when
+/// let go; the number sets it on each of several, the rest of each one's
+/// own transform left. At 1 nothing is left of it. A blueprint has none,
+/// and says so.
+#[test]
+fn a_placed_creature_s_scale_is_set_in_its_properties() {
+    use glam::Vec3;
+    use mg_area::ObjectKind::Creature;
+    let badgers = |m: &mut mg_module::Module, game: &mg_rules::GameData, area: ResRef| {
+        use mg_module::instances::{Placement, Placing, instance};
+        let key = ResKey::parse("nw_badger", ResType::UTC).unwrap();
+        let bp = Gff::read(&game.resman.get(&key).unwrap()).unwrap().root;
+        let none = |_: ResRef| None;
+        let placing = Placing { game, item: &none };
+        let mut items = Vec::new();
+        for x in [12.0, 17.0] {
+            let at = Placement { position: [x, 20.0, 0.0], rotation: 0.0 };
+            items.push(instance(&placing, ResType::UTC, &bp, at, &[]).unwrap());
+        }
+        let turned =
+            mg_area::VisualTransform { rotate: Vec3::new(30.0, 0.0, 0.0), ..Default::default() };
+        items[1].set("VisTransformList", mg_area::edit::visual_transform_list(turned));
+        let git_key = ResKey::new(area, ResType::GIT);
+        let mut git = m.gff(&git_key).unwrap().unwrap();
+        git.root.set("Creature List", mg_gff::Value::List(items));
+        m.set_gff(git_key, &git).unwrap();
+    };
+    let Some((mut h, area)) = area_harness_with("scale-field", "ttr01", None, 4, None, &badgers)
+    else {
+        return;
+    };
+    h.set_size(egui::vec2(1500.0, 1200.0));
+    unfold_right_dock(&mut h);
+    h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Properties));
+    settle(&mut h);
+    let git_key = ResKey::new(area, ResType::GIT);
+    let list = |h: &mut Harness<'_, Moonglow>| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.doc(&git_key).unwrap().root.list("Creature List").unwrap().to_vec()
+    };
+    let scales = |h: &mut Harness<'_, Moonglow>| -> Vec<f32> {
+        list(h).iter().map(mg_area::edit::scale_of).collect()
+    };
+    let was = list(&mut h);
+    let select = |h: &mut Harness<'_, Moonglow>, which: &[usize]| {
+        let path = mg_edit::GffPath::root().item("Creature List", which[0]);
+        h.state_mut().blueprint_pages.insert((git_key, path), "Appearance");
+        let view = h.state_mut().area_views.get_mut(&area).unwrap();
+        view.selection = which.iter().map(|&i| (Creature, i)).collect();
+        settle(h);
+        let at = h.get_by_label("Pages").get_by_label("Appearance").rect().center();
+        press(h, at, true, egui::Modifiers::NONE);
+        press(h, at, false, egui::Modifiers::NONE);
+        settle(h);
+        h.run_steps(20);
+    };
+    if let Some(o) = h.state_mut().area_views.get_mut(&area).unwrap().orbit.as_mut() {
+        (o.target, o.distance, o.yaw, o.pitch) = (Vec3::new(14.0, 20.0, 0.5), 9.0, -1.57, 0.6);
+    }
+    fn field<'a>(h: &'a Harness<'_, Moonglow>) -> egui_kittest::Node<'a> {
+        let slider =
+            |n: &egui_kittest::Node<'_>| n.accesskit_node().role() == egui::accesskit::Role::Slider;
+        h.get_all_by_label("Scale").find(slider).expect("its slider")
+    }
+    select(&mut h, &[0]);
+    field(&h).scroll_to_me();
+    h.run_steps(20);
+    let slider = field(&h).rect();
+    let at = screen(&h, area, Vec3::new(12.0, 20.0, 1.0));
+    let before = h.render().expect("render");
+    press(&h, slider.center(), true, egui::Modifiers::NONE);
+    h.run_steps(2);
+    h.hover_at(slider.center() + egui::vec2(slider.width() * 0.3, 0.0));
+    h.run_steps(10);
+    assert_eq!(list(&mut h), was, "held: nothing written");
+    let held = h.render().expect("render");
+    if let Some(dir) = shot_dir("ui-scale-field") {
+        before.save(dir.join("before.png")).unwrap();
+        held.save(dir.join("held.png")).unwrap();
+    }
+    let ppp = before.width() as f32 / 1500.0;
+    let mut differ = 0;
+    for dy in -60..60 {
+        for dx in -60..60 {
+            let (x, y) = ((at.x * ppp) as i32 + dx, (at.y * ppp) as i32 + dy);
+            let (p, q) = (before.get_pixel(x as u32, y as u32), held.get_pixel(x as u32, y as u32));
+            differ += i32::from((0..3).any(|c| p[c].abs_diff(q[c]) > 40));
+        }
+    }
+    assert!(differ > 300, "shown larger as it is dragged: {differ} pixels");
+    press(
+        &h,
+        slider.center() + egui::vec2(slider.width() * 0.3, 0.0),
+        false,
+        egui::Modifiers::NONE,
+    );
+    settle(&mut h);
+    let now = scales(&mut h);
+    assert!(now[0] > 1.1 && now[1] == 1.0, "{now:?}");
+    assert_eq!(list(&mut h)[1], was[1]);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(list(&mut h), was, "one step");
+
+    // Past the slider's ends (0.25 and 4): shown there, changed by neither
+    // looking nor the pointer over it.
+    for x in [10.0, 0.1] {
+        let (label, value) = mg_area::edit::scale_fields(&was[0], x).remove(0);
+        let path = mg_edit::GffPath::root().item("Creature List", 0);
+        let edit = mg_edit::Edit::SetField { key: git_key, path, label: label.into(), value };
+        h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("x", vec![edit])));
+        settle(&mut h);
+        let set = list(&mut h);
+        assert_eq!(scales(&mut h)[0], x);
+        h.hover_at(field(&h).rect().center());
+        h.run_steps(20);
+        assert_eq!(list(&mut h), set, "{x}: looked at");
+        let shown = format!("{x:.2}");
+        assert!(h.get_all_by_value(&shown).next().is_some(), "{shown}");
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        settle(&mut h);
+    }
+    assert_eq!(list(&mut h), was);
+    // Dragged to its end, the slider goes no further.
+    let end = slider.right_center() - egui::vec2(1.0, 0.0);
+    press(&h, slider.center(), true, egui::Modifiers::NONE);
+    h.run_steps(2);
+    h.hover_at(end + egui::vec2(30.0, 0.0));
+    h.run_steps(4);
+    press(&h, end + egui::vec2(30.0, 0.0), false, egui::Modifiers::NONE);
+    settle(&mut h);
+    assert_eq!(scales(&mut h)[0], 4.0);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+
+    // The number, on both, each its own transform.
+    select(&mut h, &[0, 1]);
+    field(&h).scroll_to_me();
+    h.run_steps(20);
+    let up = h.get_by_label("ScaleX: One More").rect().center();
+    press(&h, up, true, egui::Modifiers::NONE);
+    press(&h, up, false, egui::Modifiers::NONE);
+    h.run_steps(60);
+    settle(&mut h);
+    assert_eq!(scales(&mut h), [1.1, 1.1]);
+    let turned = |s: &mg_gff::Struct| mg_area::VisualTransform::read(s).unwrap().rotate.x;
+    assert_eq!(list(&mut h).iter().map(turned).collect::<Vec<_>>(), [0.0, 30.0]);
+    let down = h.get_by_label("ScaleX: One Less").rect().center();
+    press(&h, down, true, egui::Modifiers::NONE);
+    press(&h, down, false, egui::Modifiers::NONE);
+    h.run_steps(60);
+    settle(&mut h);
+    assert_eq!(list(&mut h)[0], was[0], "nothing left of it at 1");
+    assert_eq!(list(&mut h)[1], was[1], "and the other's turn stays");
+}
+
+/// A creature's blueprint has no Scale, and its page says why.
+#[test]
+fn a_creature_s_blueprint_says_it_has_no_scale() {
+    let Some((mut h, key)) = blueprint_harness("nw_badger", "scale_blueprint", ResType::UTC) else {
+        return;
+    };
+    h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), "Appearance");
+    settle(&mut h);
+    assert!(h.query_by_label("ScaleX: One More").is_none());
+    assert!(h.query_by_label_contains("A creature's blueprint has no Scale").is_some());
+    if let Some(dir) = shot_dir("scale_bp_utc") {
+        h.get_by_label_contains("A creature's blueprint has no Scale").scroll_to_me();
+        h.run_steps(20);
+        h.render().expect("render").save(dir.join("page.png")).unwrap();
+    }
+}
+
+/// A placeable's and an item's blueprint have Scale, as one step each way
+/// and with nothing left at 1; a static placeable's is off and says why; a
+/// door's has none.
+#[test]
+fn a_placeable_s_and_an_item_s_blueprint_have_a_scale() {
+    for (name, t, page) in [
+        ("plc_chest1", ResType::UTP, "Basic"),
+        ("nw_wswss001", ResType::UTI, "Appearance"),
+        ("nw_door_ttr_01", ResType::UTD, "Basic"),
+    ] {
+        let copy = format!("scale_bp_{}", t.extension().unwrap());
+        let Some((mut h, key)) = blueprint_harness(name, &copy, t) else { return };
+        h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+        settle(&mut h);
+        if t == ResType::UTD {
+            assert!(h.query_by_label("ScaleX: One More").is_none(), "a door has none");
+            continue;
+        }
+        let root = |h: &mut Harness<'_, Moonglow>| {
+            h.state_mut().ws.as_mut().unwrap().doc(&key).unwrap().root.clone()
+        };
+        let was = root(&mut h);
+        let step = |h: &mut Harness<'_, Moonglow>, label: &str| {
+            h.get_by_label(label).scroll_to_me();
+            h.run_steps(20);
+            let at = h.get_by_label(label).rect().center();
+            press(h, at, true, egui::Modifiers::NONE);
+            press(h, at, false, egui::Modifiers::NONE);
+            h.run_steps(60);
+            settle(h);
+        };
+        step(&mut h, "ScaleX: One More");
+        // (The harness's frames are long: a press there repeats, alike each
+        // way.)
+        assert!(mg_area::edit::scale_of(&root(&mut h)) > 1.0, "{name}");
+        if let Some(dir) = shot_dir(&copy) {
+            h.render().expect("render").save(dir.join("page.png")).unwrap();
+        }
+        step(&mut h, "ScaleX: One Less");
+        assert!(!root(&mut h).contains("VisTransformList"), "{name}: nothing left at 1");
+        if t == ResType::UTI {
+            continue;
+        }
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        settle(&mut h);
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        settle(&mut h);
+        assert_eq!(root(&mut h), was, "each one step");
+        let edit = mg_edit::Edit::SetField {
+            key,
+            path: mg_edit::GffPath::root(),
+            label: "Static".into(),
+            value: Some(mg_gff::Value::Byte(1)),
+        };
+        h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("x", vec![edit])));
+        settle(&mut h);
+        assert!(h.query_by_label_contains("Uncheck Static to set one.").is_some());
+        let off = h.get_by_label("ScaleX: One More").accesskit_node().is_disabled();
+        assert!(off, "off for a static one");
+        step(&mut h, "ScaleX: One More");
+        assert_eq!(mg_area::edit::scale_of(&root(&mut h)), 1.0, "off for a static one");
+        if let Some(dir) = shot_dir("scale_bp_static") {
+            h.render().expect("render").save(dir.join("page.png")).unwrap();
+        }
+    }
+}
+
+/// A blueprint's three scales with their lock: on where they are alike,
+/// where a number sets all three; off, one axis alone; off as the row opens
+/// on scales that differ. The lock writes nothing, and each change is one
+/// step of Undo, named by the row and by the axis set alone.
+#[test]
+fn the_scale_s_lock_sets_the_three_axes_together_or_one() {
+    use egui::accesskit::Toggled;
+    let Some((mut h, key)) = blueprint_harness("plc_chest1", "scale_lock", ResType::UTP) else {
+        return;
+    };
+    settle(&mut h);
+    let root = |h: &mut Harness<'_, Moonglow>| field(h, &key);
+    let axes = |h: &mut Harness<'_, Moonglow>| mg_area::edit::scale_axes_of(&root(h)).to_array();
+    let click = |h: &mut Harness<'_, Moonglow>, label: &str| {
+        let at = h.get_by_label(label).rect().center();
+        press(h, at, true, egui::Modifiers::NONE);
+        press(h, at, false, egui::Modifiers::NONE);
+        h.run_steps(60);
+        settle(h);
+    };
+    let locked = |h: &Harness<'_, Moonglow>| {
+        h.get_by_label("Lock Scale").accesskit_node().toggled() == Some(Toggled::True)
+    };
+    let was = root(&mut h);
+    for name in ["ScaleX", "ScaleY", "ScaleZ"] {
+        assert!(h.query_by_label(&format!("{name}: One More")).is_some(), "{name}");
+    }
+    assert!(locked(&h), "alike: on");
+    click(&mut h, "ScaleY: One More");
+    let [x, y, z] = axes(&mut h);
+    assert!(x > 1.0 && x == y && y == z, "all three: {x} {y} {z}");
+    assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Scale"));
+    let alike = root(&mut h);
+    click(&mut h, "Lock Scale");
+    assert!(!locked(&h));
+    assert_eq!(root(&mut h), alike, "the lock writes nothing");
+    click(&mut h, "ScaleZ: One More");
+    let [x2, y2, z2] = axes(&mut h);
+    assert!((x2, y2) == (x, y) && z2 > z, "ScaleZ alone: {x2} {y2} {z2}");
+    assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Scale Z"));
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(root(&mut h), alike, "one step");
+    assert!(!locked(&h), "stays as set while the row is shown");
+    h.state_mut().actions.push(mg_ui::Action::Redo);
+    settle(&mut h);
+    // Another page and back: the row opens again, its axes unequal.
+    for page in ["Lock", "Basic"] {
+        h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+        settle(&mut h);
+    }
+    assert!(!locked(&h), "unequal: off");
+    // On over unequal axes writes nothing. The next number sets the three.
+    let unequal = root(&mut h);
+    click(&mut h, "Lock Scale");
+    assert!(locked(&h));
+    assert_eq!(root(&mut h), unequal);
+    click(&mut h, "ScaleX: One Less");
+    let [x, y, z] = axes(&mut h);
+    assert!(x == y && y == z, "all three: {x} {y} {z}");
+    for _ in 0..3 {
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        settle(&mut h);
+    }
+    assert_eq!(root(&mut h), was, "each one step");
+}
+
+/// Placed placeables edited together, differing in ScaleY alone: that
+/// number is marked, the lock opens off as one has unequal axes, and an
+/// axis set leaves each object its own other two.
+#[test]
+fn the_scale_s_axes_edited_together_are_marked_and_set_one_by_one() {
+    use egui::accesskit::Toggled;
+    use mg_area::ObjectKind::Placeable;
+    let uneven = |m: &mut mg_module::Module, game: &mg_rules::GameData, area: ResRef| {
+        scaled_chests(m, game, area);
+        let key = ResKey::new(area, ResType::GIT);
+        let mut git = m.gff(&key).unwrap().unwrap();
+        let mut list = git.root.list("Placeable List").unwrap().to_vec();
+        let v = mg_area::VisualTransform {
+            scale: glam::Vec3::new(2.0, 3.0, 2.0),
+            ..Default::default()
+        };
+        list[1].set("VisTransformList", mg_area::edit::visual_transform_list(v));
+        git.root.set("Placeable List", mg_gff::Value::List(list));
+        m.set_gff(key, &git).unwrap();
+    };
+    let Some((mut h, area)) =
+        area_ui_harness_with("scale-axes-together", "ttr01", None, 4, None, &uneven)
+    else {
+        return;
+    };
+    h.set_size(egui::vec2(1500.0, 1200.0));
+    unfold_right_dock(&mut h);
+    h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Properties));
+    settle(&mut h);
+    let git = ResKey::new(area, ResType::GIT);
+    let axes = |h: &mut Harness<'_, Moonglow>| -> Vec<[f32; 3]> {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        let list = ws.doc(&git).unwrap().root.list("Placeable List").unwrap();
+        list.iter().map(|s| mg_area::edit::scale_axes_of(s).to_array()).collect()
+    };
+    let path = mg_edit::GffPath::root().item("Placeable List", 0);
+    h.state_mut().blueprint_pages.insert((git, path), "Basic");
+    let select = |h: &mut Harness<'_, Moonglow>, which: &[usize]| {
+        let view = h.state_mut().area_views.get_mut(&area).unwrap();
+        view.selection = which.iter().map(|&i| (Placeable, i)).collect();
+        settle(h);
+        h.run_steps(20);
+    };
+    let marks = |h: &Harness<'_, Moonglow>| -> Vec<f32> {
+        h.query_all_by_value("mixed").map(|n| n.rect().center().y).collect()
+    };
+    let locked = |h: &Harness<'_, Moonglow>| {
+        h.get_by_label("Lock Scale").accesskit_node().toggled() == Some(Toggled::True)
+    };
+    select(&mut h, &[0]);
+    assert!(locked(&h), "one with its axes alike");
+    // (The same row for another selection opens anew.)
+    select(&mut h, &[0, 1]);
+    assert!(!locked(&h), "one of them has unequal axes");
+    h.get_by_label("ScaleY: One More").scroll_to_me();
+    h.run_steps(20);
+    // (Whole in a Right Dock at its narrowest, the marks' room and all.)
+    right_dock_width(&mut h, 280.0);
+    settle(&mut h);
+    h.get_by_label("ScaleZ: One More").scroll_to_me();
+    h.run_steps(20);
+    let (arrow, dock) = (h.get_by_label("ScaleZ: One More").rect(), right_dock_rect(&h));
+    if let Some(dir) = shot_dir("scale_axes_together") {
+        h.render().expect("render").save(dir.join("dock.png")).unwrap();
+    }
+    assert!(arrow.right() <= dock.right() - 8.0, "{arrow:?} of {dock:?}");
+    // (A number's two arrows meet at its middle: under the upper one.)
+    let marked = |h: &Harness<'_, Moonglow>, name: &str| {
+        let middle = h.get_by_label(&format!("{name}: One More")).rect().bottom();
+        marks(h).iter().any(|at| (at - middle).abs() < 8.0)
+    };
+    let all = ["ScaleX", "ScaleY", "ScaleZ"].map(|name| marked(&h, name));
+    assert_eq!(all, [false, true, false], "ScaleY alone: {:?}", marks(&h));
+    let was = axes(&mut h);
+    h.get_by_label("ScaleZ: One More").scroll_to_me();
+    h.run_steps(10);
+    let at = h.get_by_label("ScaleZ: One More").rect().center();
+    press(&h, at, true, egui::Modifiers::NONE);
+    press(&h, at, false, egui::Modifiers::NONE);
+    h.run_steps(60);
+    settle(&mut h);
+    let now = axes(&mut h);
+    for i in 0..2 {
+        assert_eq!(now[i][..2], was[i][..2], "{i}: its own ScaleX and ScaleY");
+        assert!(now[i][2] > 2.0, "{i}: ScaleZ set");
+    }
+    assert_eq!(now[0][2], now[1][2]);
+    assert_eq!(now[2..], was[2..], "those not selected");
+    assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Scale Z"));
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(axes(&mut h), was, "one step");
+}
+
+/// Four chests: one of a plain blueprint, one of a blueprint at 2, one of a
+/// blueprint there is none of (the three at 2), and a static one.
+fn scaled_chests(m: &mut mg_module::Module, game: &mg_rules::GameData, area: ResRef) {
+    use mg_module::instances::{Placement, Placing, instance};
+    let none = |_: ResRef| None;
+    let placing = Placing { game, item: &none };
+    let chest = ResKey::parse("plc_chest1", ResType::UTP).unwrap();
+    let mut plain = Gff::read(&game.resman.get(&chest).unwrap()).unwrap();
+    plain.root.set("Static", mg_gff::Value::Byte(0));
+    let two = mg_area::VisualTransform { scale: glam::Vec3::splat(2.0), ..Default::default() };
+    let list = mg_area::edit::visual_transform_list(two);
+    let mut scaled = plain.clone();
+    let of = |n: &str| ResKey::parse(n, ResType::UTP).unwrap();
+    for (gff, name) in [(&mut plain, "mg_sc_one"), (&mut scaled, "mg_sc_two")] {
+        gff.root.set("TemplateResRef", mg_gff::Value::resref(of(name).resref));
+    }
+    scaled.root.set("VisTransformList", list.clone());
+    m.set_gff(of("mg_sc_one"), &plain).unwrap();
+    m.set_gff(of("mg_sc_two"), &scaled).unwrap();
+    let entry = |n: &str| {
+        let mut e = mg_gff::Struct::new(0);
+        e.set("NAME", mg_gff::Value::String(n.into()));
+        e.set("RESREF", mg_gff::Value::resref(of(n).resref));
+        e
+    };
+    let mut category = mg_gff::Struct::new(0);
+    category.set("NAME", mg_gff::Value::String("Chests".into()));
+    category.set("ID", mg_gff::Value::Byte(1));
+    let chests = ["mg_sc_one", "mg_sc_two"].map(entry);
+    category.set("LIST", mg_gff::Value::List(chests.into()));
+    let mut palette = Gff::new(*b"ITP ");
+    palette.root.set("MAIN", mg_gff::Value::List(vec![category]));
+    m.set_gff(ResKey::parse("placeablepalcus", ResType::ITP).unwrap(), &palette).unwrap();
+    let sword = ResKey::parse("nw_wswls001", ResType::UTI).unwrap();
+    let mut sword = Gff::read(&game.resman.get(&sword).unwrap()).unwrap();
+    sword.root.set("VisTransformList", list.clone());
+    let at = Placement { position: [14.0, 14.0, 0.0], rotation: 0.0 };
+    let sword = instance(&placing, ResType::UTI, &sword.root, at, &[]).unwrap();
+    let mut gone = plain.clone();
+    gone.root.set("TemplateResRef", mg_gff::Value::resref(of("mg_sc_gone").resref));
+    let mut fixed = plain.clone();
+    fixed.root.set("Static", mg_gff::Value::Byte(1));
+    let mut items = Vec::new();
+    for (i, bp) in [&plain, &scaled, &gone, &fixed].into_iter().enumerate() {
+        let at = Placement { position: [10.0 + 3.0 * i as f32, 20.0, 0.0], rotation: 0.0 };
+        let mut s = instance(&placing, ResType::UTP, &bp.root, at, &[]).unwrap();
+        if i < 3 {
+            s.set("VisTransformList", list.clone());
+        }
+        items.push(s);
+    }
+    let key = ResKey::new(area, ResType::GIT);
+    let mut git = m.gff(&key).unwrap().unwrap();
+    git.root.set("Placeable List", mg_gff::Value::List(items));
+    git.root.set("List", mg_gff::Value::List(vec![sword]));
+    m.set_gff(key, &git).unwrap();
+}
+
+/// What would be placed is boxed as big as its blueprint's scale draws it.
+#[test]
+fn a_scaled_blueprint_s_ghost_has_its_box_scaled() {
+    let Some((mut h, area)) =
+        area_harness_with("scale-ghost", "ttr01", None, 4, None, &scaled_chests)
+    else {
+        return;
+    };
+    let sizes: Vec<glam::Vec3> = ["mg_sc_one", "mg_sc_two"]
+        .map(|name| {
+            show_palette(h.state_mut());
+            h.state_mut().palette.selected = ResKey::parse(name, ResType::UTP);
+            settle(&mut h);
+            let at = screen(&h, area, glam::Vec3::new(14.0, 12.0, 0.0));
+            h.hover_at(at);
+            h.run_steps(5);
+            let (t, (min, max)) = h.state().area_views[&area].ghost_box.expect("a ghost");
+            t.transform_vector3(max - min).abs()
+        })
+        .into();
+    assert!(sizes[0].min_element() > 0.1, "{sizes:?}");
+    assert!((sizes[1] - sizes[0] * 2.0).length() < 1e-3, "{sizes:?}");
+}
+
+/// Pieces of a row stand end to end by the size their blueprint's scale
+/// draws them at.
+#[test]
+fn a_row_s_pieces_stand_by_their_blueprint_s_scale() {
+    use glam::Vec3;
+    let Some((mut h, area)) =
+        area_harness_with("scale-row", "ttr01", None, 4, None, &scaled_chests)
+    else {
+        return;
+    };
+    let steps = ["mg_sc_one", "mg_sc_two"].map(|name| {
+        let app = h.state_mut();
+        app.palette.tiles = false;
+        app.palette.kind = mg_module::palette::BlueprintKind::Placeable;
+        app.palette.selected = ResKey::parse(name, ResType::UTP);
+        app.paint = true;
+        app.settings.paint.row = true;
+        app.settings.paint.gap_cm = 0;
+        settle(&mut h);
+        let (from, to) = (Vec3::new(8.0, 12.0, 0.0), Vec3::new(30.0, 12.0, 0.0));
+        let (from, to) = (screen(&h, area, from), screen(&h, area, to));
+        h.hover_at(from);
+        h.run_steps(1);
+        press(&h, from, true, egui::Modifiers::NONE);
+        for k in 1..=6 {
+            h.hover_at(from + (to - from) * (k as f32 / 6.0));
+        }
+        h.run_steps(1);
+        press(&h, to, false, egui::Modifiers::NONE);
+        h.run_steps(3);
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        let git = ws.doc(&ResKey::new(area, ResType::GIT)).unwrap();
+        let x: Vec<f32> = (git.root.list("Placeable List").unwrap().iter().skip(4))
+            .map(|s| s.float("X").unwrap())
+            .collect();
+        assert!(x.len() >= 3, "{name}: {x:?}");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        x[1] - x[0]
+    });
+    assert!(steps[0] > 0.5 && (steps[1] - steps[0] * 2.0).abs() < 0.02, "{steps:?}");
+}
+
+/// Placed placeables: set on those that aren't static, the rest said;
+/// brought to 1, one of a blueprint with a transform keeps an entry at rest
+/// and one of a blueprint without it, or of none there is, keeps nothing.
+#[test]
+fn a_placed_placeable_s_scale_is_set_in_its_properties() {
+    use mg_area::ObjectKind::Placeable;
+    let Some((mut h, area)) =
+        area_ui_harness_with("scale-placeables", "ttr01", None, 4, None, &scaled_chests)
+    else {
+        return;
+    };
+    h.set_size(egui::vec2(1500.0, 1200.0));
+    unfold_right_dock(&mut h);
+    h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Properties));
+    settle(&mut h);
+    let git = ResKey::new(area, ResType::GIT);
+    let list = |h: &mut Harness<'_, Moonglow>| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.doc(&git).unwrap().root.list("Placeable List").unwrap().to_vec()
+    };
+    let was = list(&mut h);
+    let path = mg_edit::GffPath::root().item("Placeable List", 0);
+    h.state_mut().blueprint_pages.insert((git, path), "Basic");
+    h.state_mut().area_views.get_mut(&area).unwrap().selection =
+        (0..4).map(|i| (Placeable, i)).collect();
+    settle(&mut h);
+    h.run_steps(20);
+    assert!(h.query_by_label_contains("1 of these placeables is static").is_some());
+    // (Whole in a Right Dock at its narrowest too.)
+    right_dock_width(&mut h, 280.0);
+    settle(&mut h);
+    let (arrow, dock) = (h.get_by_label("ScaleX: One More").rect(), right_dock_rect(&h));
+    assert!(arrow.right() <= dock.right() - 8.0, "{arrow:?} of {dock:?}");
+    right_dock_width(&mut h, 470.0);
+    settle(&mut h);
+    let step = |h: &mut Harness<'_, Moonglow>, label: &str| {
+        h.get_by_label(label).scroll_to_me();
+        h.run_steps(10);
+        let at = h.get_by_label(label).rect().center();
+        press(h, at, true, egui::Modifiers::NONE);
+        press(h, at, false, egui::Modifiers::NONE);
+        h.run_steps(60);
+        settle(h);
+    };
+    step(&mut h, "ScaleX: One More");
+    let more = list(&mut h);
+    assert!(more[..3].iter().all(|s| mg_area::edit::scale_of(s) > 2.0), "set on the rest");
+    assert_eq!(more[3], was[3], "the static one untouched");
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    // (Ten steps of 0.1 down, from 2 to 1.)
+    for _ in 0..10 {
+        step(&mut h, "ScaleX: One Less");
+    }
+    let now = list(&mut h);
+    let has: Vec<bool> = now.iter().map(|s| s.contains("VisTransformList")).collect();
+    assert_eq!(has, [false, true, false, false], "at rest only over a blueprint that has one");
+    assert_eq!(now.iter().map(mg_area::edit::scale_of).collect::<Vec<_>>(), [1.0; 4]);
+    assert_eq!(now[3], was[3], "the static one untouched");
+    for _ in 0..10 {
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        settle(&mut h);
+    }
+    assert_eq!(list(&mut h), was, "one step each");
+}
+
+/// Pictures of Scale on placed placeables (one, and one static), narrow and
+/// wide and at scales 1 and 2, of a scaled blueprint's ghost, of its Preview
+/// and of a creature's note.
+#[test]
+#[ignore]
+fn look_object_scale() {
+    use mg_area::ObjectKind::Placeable;
+    let Some((mut h, area)) =
+        area_harness_with("look-scale", "ttr01", None, 4, None, &scaled_chests)
+    else {
+        return;
+    };
+    let dir = mg_testkit::scratch_dir("look_object_scale");
+    unfold_right_dock(&mut h);
+    let git = ResKey::new(area, ResType::GIT);
+    for scale in [1u16, 2] {
+        h.set_size(egui::vec2(1500.0, 1100.0) * f32::from(scale));
+        h.state_mut().settings.ui_scale = Some(100 * scale);
+        for (name, width) in [("narrow", 280.0), ("wide", 470.0)] {
+            h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Properties));
+            settle(&mut h);
+            right_dock_width(&mut h, width);
+            for which in [0usize, 3] {
+                let path = mg_edit::GffPath::root().item("Placeable List", which);
+                h.state_mut().blueprint_pages.insert((git, path), "Basic");
+                let view = h.state_mut().area_views.get_mut(&area).unwrap();
+                view.selection = vec![(Placeable, which)];
+                settle(&mut h);
+                h.run_steps(20);
+                let file = format!("{name}-{which}-{scale}.png");
+                h.render().expect("render").save(dir.join(file)).unwrap();
+            }
+            let view = h.state_mut().area_views.get_mut(&area).unwrap();
+            view.selection = vec![(mg_area::ObjectKind::Item, 0)];
+            settle(&mut h);
+            h.run_steps(20);
+            let at = h.get_by_label("Pages").get_by_label("Appearance").rect().center();
+            press(&h, at, true, egui::Modifiers::NONE);
+            press(&h, at, false, egui::Modifiers::NONE);
+            settle(&mut h);
+            h.run_steps(20);
+            let file = format!("{name}-item-{scale}.png");
+            h.render().expect("render").save(dir.join(file)).unwrap();
+        }
+    }
+    h.state_mut().settings.ui_scale = Some(100);
+    h.set_size(egui::vec2(1500.0, 1100.0));
+    settle(&mut h);
+    if let Some(o) = h.state_mut().area_views.get_mut(&area).unwrap().orbit.as_mut() {
+        (o.target, o.distance, o.yaw, o.pitch) =
+            (glam::Vec3::new(14.0, 16.0, 0.5), 12.0, -1.57, 0.6);
+    }
+    for name in ["mg_sc_one", "mg_sc_two"] {
+        let key = ResKey::parse(name, ResType::UTP).unwrap();
+        show_palette(h.state_mut());
+        h.state_mut().palette.selected = Some(key);
+        settle(&mut h);
+        let at = screen(&h, area, glam::Vec3::new(14.0, 16.0, 0.0));
+        h.hover_at(at);
+        h.run_steps(20);
+        h.render().expect("render").save(dir.join(format!("ghost-{name}.png"))).unwrap();
+        h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Preview));
+        settle(&mut h);
+        h.run_steps(20);
+        h.render().expect("render").save(dir.join(format!("preview-{name}.png"))).unwrap();
+    }
+    let app = h.state_mut();
+    app.settings.palette_gallery = true;
+    show_palette(app);
+    app.palette.kind = mg_module::palette::BlueprintKind::Placeable;
+    app.palette.tiles = false;
+    app.palette.custom = true;
+    app.palette.filter = "mg_sc".into();
+    settle(&mut h);
+    h.run_steps(40);
+    h.render().expect("render").save(dir.join("palette.png")).unwrap();
 }

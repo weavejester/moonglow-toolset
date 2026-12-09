@@ -10,6 +10,7 @@ use mg_edit::{Command, Edit, GffPath};
 use mg_gff::{FieldType, Value};
 use mg_resman::ResKey;
 use mg_uikit::Controls as _;
+use mg_uikit::scrolling::NestedScroll as _;
 
 use crate::blueprint::Form;
 use crate::{Action, Moonglow};
@@ -69,20 +70,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, area: ResRef, others: &[ResRef
     crate::claims::banner(app, ui, area);
     let refused_id = egui::Id::unique(("area-refused", area));
     if let Some(why) = &held {
-        let now = ui.input(|i| i.time);
-        let refused = ui
-            .data(|d| d.get_temp::<f64>(refused_id))
-            .is_some_and(|at| now - at < crate::blueprint::VIEW_REFUSED_SHOWN);
-        let text = if refused {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            egui::RichText::new(format!(
-                "Not changed: {why}, and the project keeps others' areas read-only."
-            ))
-            .strong()
-        } else {
-            egui::RichText::new(format!("{why}: read-only here, shown to look at."))
-        };
-        ui.colored_label(ui.visuals().warn_fg_color, text);
+        read_only_notice(ui, refused_id, why);
     }
     if viewed {
         crate::blueprint::typing_kept_out(ui, ui.available_rect_before_wrap());
@@ -101,6 +89,25 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, area: ResRef, others: &[ResRef
         _ => crate::Tab::AreasProperties(areas().collect()),
     };
     crate::blueprint::window_drawn(app, pending, &tab, &targets, pressed);
+}
+
+/// The warning line of an area held read-only: `why`, and while a change
+/// was refused a moment ago (`refused_id`'s time), that it was not made.
+fn read_only_notice(ui: &mut egui::Ui, refused_id: egui::Id, why: &str) {
+    let now = ui.input(|i| i.time);
+    let refused = ui
+        .data(|d| d.get_temp::<f64>(refused_id))
+        .is_some_and(|at| now - at < crate::blueprint::VIEW_REFUSED_SHOWN);
+    let text = if refused {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        egui::RichText::new(format!(
+            "Not changed: {why}, and the project keeps others' areas read-only."
+        ))
+        .strong()
+    } else {
+        egui::RichText::new(format!("{why}: read-only here, shown to look at."))
+    };
+    ui.colored_label(ui.visuals().warn_fg_color, text);
 }
 
 /// The window's pages (only looked at, `viewed`): where they were drawn.
@@ -139,7 +146,9 @@ fn pages(
         .collect();
     let others = others.as_slice();
     let several = !others.is_empty();
-    let pages: &[&'static str] = if several { &SHARED_PAGES } else { &PAGES };
+    let pages = if several { SHARED_PAGES.to_vec() } else { PAGES.to_vec() };
+    let area_owner = Some(mg_module::var_desc::Owner::Area);
+    let pages = &crate::blueprint::project_vars::with_page(app, pages, area_owner)[..];
     // (Several areas keep a page of their own, each set of them its own: a
     // path no document has.)
     let set: Vec<ResRef> = std::iter::once(area).chain(others.iter().copied()).collect();
@@ -321,6 +330,7 @@ fn page_body(app: &mut Moonglow, ui: &mut Ui, page: &str, on: Shared<'_>) {
             root: root.clone(),
             together: Default::default(),
             own_tab: false,
+            hidden: Vec::new(),
         };
         match page {
             "Basic" => basic(&mut f, ui),
@@ -328,6 +338,7 @@ fn page_body(app: &mut Moonglow, ui: &mut Ui, page: &str, on: Shared<'_>) {
             "Events" => events(&mut f, ui),
             "Advanced" => advanced(&mut f, ui),
             "Variables" => variables_page(&mut f, ui),
+            crate::blueprint::project_vars::PAGE => project_variables_page(&mut f, ui),
             _ => f.memo(ui, "Comments", "Comments"),
         }
     })
@@ -544,6 +555,7 @@ fn visual(f: &mut Form<'_>, ui: &mut Ui) {
     let focus_id = egui::Id::unique(("schemes-focus", f.key));
     let refocus: Option<usize> = ui.data_mut(|d| d.remove_temp(focus_id));
     let mut stepped = None;
+    let chosen_shown = schemes.iter().any(|c| c.row as i64 == current);
     mg_uikit::with_rows(ui, |ui| {
         egui::Grid::new(("schemes", f.key)).spacing([16.0, 0.0]).min_col_width(widest).show(
             ui,
@@ -552,7 +564,12 @@ fn visual(f: &mut Form<'_>, ui: &mut Ui) {
                     for col in 0..columns {
                         let at = col * rows + row;
                         let Some(c) = schemes.get(at) else { continue };
-                        let r = ui.selectable_label(c.row as i64 == current, &c.text);
+                        // (One Tab stop, the scheme chosen, or the first
+                        // with none: the arrows go through the others.)
+                        let on = c.row as i64 == current;
+                        let stop = on || (at == 0 && !chosen_shown) || refocus == Some(at);
+                        let sense = if stop { egui::Sense::click() } else { egui::Sense::CLICK };
+                        let r = ui.add(egui::Button::selectable(on, &c.text).sense(sense));
                         if refocus == Some(at) {
                             r.request_focus();
                         }
@@ -733,7 +750,7 @@ fn lighting_buttons(f: &mut Form<'_>, ui: &mut Ui) {
                 None => Vec::new(),
             };
             areas.sort_by_cached_key(|(_, name)| name.to_lowercase());
-            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(400.0).show_nested(ui, |ui| {
                 for (area, name) in &areas {
                     if ui.button(name).clicked() {
                         give_page(f.app, *area, &targets, "Visual", false);
@@ -1073,8 +1090,16 @@ fn audio(
         Some("Description"),
         Some("Label"),
     );
-    let mut f =
-        Form { app, key: git, path, also, root, together: Default::default(), own_tab: false };
+    let mut f = Form {
+        app,
+        key: git,
+        path,
+        also,
+        root,
+        together: Default::default(),
+        own_tab: false,
+        hidden: Vec::new(),
+    };
     // (Narrower than its longest label and a choice: each label over its
     // field.)
     fields(ui, ("are-audio", git), 440.0, |ui, grid| {
@@ -1407,6 +1432,21 @@ fn variables_page(f: &mut Form<'_>, ui: &mut Ui) {
     }
     let locked = crate::claims::read_only(f.app, f.key.resref);
     crate::widgets::variables_page(f.app, ui, target.clone(), &moved[0].1, locked);
+}
+
+/// The Project Variables page: the areas' described variables as fields,
+/// set in their GITs, where the game reads them (those still in an ARE
+/// moved there first, as the Variables page moves them).
+fn project_variables_page(f: &mut Form<'_>, ui: &mut Ui) {
+    let cached = variables_moved(f, ui);
+    let Some((target, moved)) = cached.1.as_ref() else { return };
+    if move_variables(f, moved) {
+        ui.weak("Moving the variables from the ARE to the GIT…");
+        return;
+    }
+    let target = target.clone();
+    drop(cached);
+    f.project_variables(ui, target, mg_module::var_desc::Owner::Area);
 }
 
 /// What [`AreaChooser::run`]'s length was worked out for: the step on top
@@ -1902,17 +1942,19 @@ pub(crate) fn together_panel(
     c.typing = false;
     let whole = ui.available_rect_before_wrap();
     let mut rail = mg_uikit::pages::PageRail::new("areas-together-pages");
-    for p in TOGETHER_PAGES {
-        rail = rail.page(crate::properties_panel::page_icon(p), p);
+    let area_owner = Some(mg_module::var_desc::Owner::Area);
+    let pages = crate::blueprint::project_vars::with_page(app, TOGETHER_PAGES.to_vec(), area_owner);
+    for p in &pages {
+        rail = rail.page(crate::properties_panel::page_icon(p), *p);
     }
     let mut left = ui.new_child(egui::UiBuilder::new().max_rect(whole));
-    let mut at = c.page.min(TOGETHER_PAGES.len() - 1);
+    let mut at = c.page.min(pages.len() - 1);
     rail.show(&mut left, &mut at);
     c.page = at;
     let room = whole.with_min_x(whole.left() + mg_uikit::pages::PAGE_RAIL + 1.0);
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room).id_salt("page"));
     body.set_clip_rect(room.intersect(ui.clip_rect()));
-    match TOGETHER_PAGES[at] {
+    match pages[at] {
         // (On a scroll of its own where the room is too low for the
         // filters and a few rows of the list, the least window's: the list
         // then a few rows high below them.)
@@ -2056,20 +2098,7 @@ fn together_page(app: &mut Moonglow, ui: &mut Ui, c: &mut AreaChooser, page: &st
         )
         .on_hover_text(&set.names);
         if let Some(why) = &held {
-            let now = ui.input(|i| i.time);
-            let refused = ui
-                .data(|d| d.get_temp::<f64>(refused_id))
-                .is_some_and(|at| now - at < crate::blueprint::VIEW_REFUSED_SHOWN);
-            let text = if refused {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                egui::RichText::new(format!(
-                    "Not changed: {why}, and the project keeps others' areas read-only."
-                ))
-                .strong()
-            } else {
-                egui::RichText::new(format!("{why}: read-only here, shown to look at."))
-            };
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            read_only_notice(ui, refused_id, why);
             crate::blueprint::typing_kept_out(ui, ui.available_rect_before_wrap());
         }
         ui.add_space(4.0);
@@ -2366,26 +2395,11 @@ fn checklist(ui: &mut Ui, c: &mut AreaChooser, areas: &Listed, shown: &[usize]) 
         && !shown.is_empty()
     {
         use egui::Key;
-        let last = shown.len() - 1;
-        let now = at.unwrap_or(0);
-        let to = ui.input(|i| {
-            let page = lines.saturating_sub(1).max(1);
-            if i.key_pressed(Key::ArrowDown) {
-                Some(if at.is_none() { 0 } else { (now + 1).min(last) })
-            } else if i.key_pressed(Key::ArrowUp) {
-                Some(now.saturating_sub(1))
-            } else if i.key_pressed(Key::PageDown) {
-                Some((now + page).min(last))
-            } else if i.key_pressed(Key::PageUp) {
-                Some(now.saturating_sub(page))
-            } else if i.key_pressed(Key::Home) {
-                Some(0)
-            } else if i.key_pressed(Key::End) {
-                Some(last)
-            } else {
-                None
-            }
-        });
+        // (A page: the lines in sight less one, `list_keys::page_rows`.)
+        let page = lines.saturating_sub(1).max(1);
+        let to = ui
+            .input(crate::list_keys::pressed_move)
+            .and_then(|m| crate::list_keys::step(at, shown.len(), m, page));
         if let Some(to) = to {
             c.cursor = Some(areas[shown[to]].0);
             moved = Some(to);
@@ -2419,34 +2433,35 @@ fn checklist(ui: &mut Ui, c: &mut AreaChooser, areas: &Listed, shown: &[usize]) 
     }
     let cursor = c.cursor;
     let mut toggled: Option<ResRef> = None;
-    let out = area.show_rows(ui, pitch - ui.spacing().item_spacing.y, shown.len(), |ui, range| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        let margin = egui::Margin { left: 8, right: 8, top: 0, bottom: 0 };
-        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-            for &i in &shown[range] {
-                let (a, _, label) = &areas[i];
-                let mut on = c.chosen.contains(a);
-                let r = ui.check_box(&mut on, label.as_str());
-                if r.changed() {
-                    toggled = Some(*a);
+    let out =
+        area.show_rows_nested(ui, pitch - ui.spacing().item_spacing.y, shown.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let margin = egui::Margin { left: 8, right: 8, top: 0, bottom: 0 };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                for &i in &shown[range] {
+                    let (a, _, label) = &areas[i];
+                    let mut on = c.chosen.contains(a);
+                    let r = ui.check_box(&mut on, label.as_str());
+                    if r.changed() {
+                        toggled = Some(*a);
+                    }
+                    if r.clicked() || r.changed() {
+                        crate::palette_view::give_keys(ui.ctx(), keys);
+                    }
+                    if cursor == Some(*a) {
+                        let row =
+                            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), r.rect.y_range());
+                        let t = mg_uikit::tokens(ui.ctx());
+                        ui.painter().rect_stroke(
+                            row.expand(1.0),
+                            2.0,
+                            egui::Stroke::new(1.0, t.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
-                if r.clicked() || r.changed() {
-                    crate::palette_view::give_keys(ui.ctx(), keys);
-                }
-                if cursor == Some(*a) {
-                    let row =
-                        egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), r.rect.y_range());
-                    let t = mg_uikit::tokens(ui.ctx());
-                    ui.painter().rect_stroke(
-                        row.expand(1.0),
-                        2.0,
-                        egui::Stroke::new(1.0, t.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            }
+            });
         });
-    });
     c.list_seen = (out.state.clamped_offset().y, out.inner_rect.height());
     if let Some(a) = toggled {
         if !c.chosen.remove(&a) {

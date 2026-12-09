@@ -77,6 +77,12 @@ pub struct Context {
     /// plugin's `mg.nwsync.status()` (none where its project names no
     /// source, or the job needs no module).
     pub nwsync: Option<mg_module::nwsync_content::State>,
+    /// Where the module's haks are found, for a plugin's
+    /// `ctx.module:haks()` (none without a game install, or where the job
+    /// needs no module).
+    pub haks: Option<Vec<mg_module::game_data::HakPlace>>,
+    /// The plugins' Status Bar lines, which a plugin's job sets.
+    pub statuses: crate::plugins::Statuses,
 }
 
 type Made = Box<dyn Any + Send>;
@@ -221,8 +227,11 @@ impl Moonglow {
         if self.thumbnails.waiting() > 0 {
             return Some("pictures to make");
         }
-        if (self.plugins.panels.values()).any(|p| p.drawing() || p.waiting()) {
+        if self.plugins.panels_under_way() {
             return Some("a plugin's panel being drawn");
+        }
+        if self.plugins.layers.under_way() || self.area_views.values().any(|v| v.layers.loading()) {
+            return Some("a plugin's layer being run or loaded");
         }
         if self.thumbnails.reading() > 0 {
             return Some("pictures being read");
@@ -241,6 +250,9 @@ impl Moonglow {
         }
         if self.references.reading() {
             return Some("the references being read");
+        }
+        if self.gallery_textures.reading() {
+            return Some("an appearance's textures being read");
         }
         if self.nwsync_content.running() {
             return Some("NWSync content being looked at or downloaded");
@@ -388,7 +400,9 @@ impl Moonglow {
         let progress = Arc::new(Progress::default());
         let game = self.game.clone().filter(|_| reads_game);
         let nwsync = self.plugin_nwsync().filter(|_| needs_module);
-        let context = Context { module, game, progress: progress.clone(), nwsync };
+        let haks = self.plugin_haks(nwsync.as_ref()).filter(|_| needs_module);
+        let statuses = self.plugins.statuses.clone();
+        let context = Context { module, game, progress: progress.clone(), nwsync, haks, statuses };
         // (The context, and its share of the game data, is dropped when
         // the work returns: before `finish` may change the game data.)
         let thread =

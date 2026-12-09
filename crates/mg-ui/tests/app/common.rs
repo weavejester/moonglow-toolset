@@ -917,9 +917,12 @@ pub(crate) fn header_holds_nth<S>(h: &mut Harness<'_, S>, group: &str, nth: usiz
                 let rows = h.query_all_by_label(group).nth(nth);
                 let Some(row) = rows else { panic!("no group {group}") };
                 let mut shown: Vec<String> = Vec::new();
+                // (An unfolded popover's arrow is named as the popover: it
+                // and the popover's parts each.)
                 if row.query_by_label(name).is_some() {
                     shown.push(name.to_string());
-                } else if place == Some(Place::Unfolded) {
+                }
+                if place == Some(Place::Unfolded) {
                     let after = rec.places.iter().skip_while(|(n, _)| n != name).skip(1);
                     // (Up to the next item that is not a row: another
                     // popover unfolded beside it has no node of its own.)
@@ -929,7 +932,7 @@ pub(crate) fn header_holds_nth<S>(h: &mut Harness<'_, S>, group: &str, nth: usiz
                         .map(|(n, _)| n.clone());
                     shown.extend(parts);
                     assert!(!shown.is_empty(), "none of {name}'s rows is shown on {group}'s row");
-                } else {
+                } else if shown.is_empty() {
                     panic!("{name} is not shown on {group}'s row ({place:?})")
                 }
                 for part in shown {
@@ -1023,7 +1026,9 @@ pub(crate) const AREA_TOOLS: &str = "Area tools";
 /// controls it holds (by their accessible names): the compact header's
 /// Show popover, the full header's All or None menu, Lighting, Overlays,
 /// Audio; and the unfolded row's Shadows and Walkmesh toggles, whose
-/// held menus hold the rows their popovers had.
+/// held menus hold the rows their popovers had. On the wide row, the
+/// arrows named Lighting and Overlays hang the rows that the row does
+/// not show (the owner's ruling on the area toolbar, 2026-12-06).
 const AREA_HOLDERS: [(&str, &[&str]); 8] = [
     (
         "Show",
@@ -1058,6 +1063,7 @@ const AREA_HOLDERS: [(&str, &[&str]); 8] = [
             "Animations",
             "Grass",
             "Tile border",
+            "Sky",
             "Shaders",
         ],
     ),
@@ -1066,7 +1072,10 @@ const AREA_HOLDERS: [(&str, &[&str]); 8] = [
         &[
             "Show overlays",
             "Grid",
+            "Subdivide grid",
             "Minimap",
+            "Alignment guides",
+            "Traps",
             "Ground walkmesh",
             "Object walkmeshes",
             "Sound ranges",
@@ -1177,6 +1186,13 @@ fn open_area_tool(h: &mut Harness<'_, Moonglow>, name: &str) {
             }
             Some(Place::Unfolded) if holder == "Shadows" || holder == "Walkmesh" => {
                 h.get_by_label(AREA_HEADER).get_by_label(holder).click_secondary();
+            }
+            // (Unfolded, its arrow, named as the popover, where it has one.)
+            Some(Place::Unfolded) if holder == "Lighting" || holder == "Overlays" => {
+                let Some(arrow) = h.get_by_label(AREA_HEADER).query_by_label(holder) else {
+                    continue;
+                };
+                arrow.click();
             }
             Some(Place::More) => {
                 open_more(h);
@@ -2660,6 +2676,26 @@ fn wheel_until(h: &mut Harness<'_, Moonglow>, at: egui::Pos2, dy: f32, label: &s
     bring_in_sight(h, label);
 }
 
+/// Options › Appearance › Theme's dropdown (the page shown), brought into
+/// sight.
+pub(crate) fn theme_dropdown<'h>(h: &'h mut Harness<'_, Moonglow>) -> egui_kittest::Node<'h> {
+    let combo = egui::accesskit::Role::ComboBox;
+    let is_list = |n: &egui_kittest::Node<'_>| n.accesskit_node().role() == combo;
+    h.get_all_by_label("Theme").find(is_list).expect("Theme's list").scroll_to_me();
+    settle(h);
+    h.get_all_by_label("Theme").find(is_list).expect("Theme's list")
+}
+
+/// Chooses `name` (Dark, Light, or a theme file's name) in Options ›
+/// Appearance › Theme (the page shown).
+pub(crate) fn choose_theme(h: &mut Harness<'_, Moonglow>, name: &str) {
+    theme_dropdown(h).click();
+    settle(h);
+    // (The list's row: the last of that name, the list drawn over the page.)
+    h.get_all_by_label(name).last().unwrap_or_else(|| panic!("{name} in the list")).click();
+    settle(h);
+}
+
 /// A click on the widget labeled `label`, brought into sight first
 /// ([`bring_in_sight`]).
 pub(crate) fn click_in_sight(h: &mut Harness<'_, Moonglow>, label: &str) {
@@ -2709,6 +2745,15 @@ pub(crate) fn model_view_asks_for_frames(h: &Harness<'_, Moonglow>) -> bool {
 pub(crate) fn in_menu(n: &egui_kittest::Node<'_>) -> bool {
     std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
         .any(|p| p.role() == egui::accesskit::Role::Menu)
+}
+
+/// Whether the open menu has a row `row`, with or without its keys at
+/// the right: for a check that a row is not there, which the plain label
+/// alone would pass once the row has keys.
+pub(crate) fn has_menu_row(h: &Harness<'_, Moonglow>, row: &str) -> bool {
+    let keyed = format!("{row} ");
+    h.query_all_by(|n| n.label().is_some_and(|l| l == row || l.starts_with(&keyed)))
+        .any(|n| in_menu(&n))
 }
 
 /// Whether `n` is in a popup: a menu, or a dropdown's or a picker's
@@ -3389,4 +3434,29 @@ pub(crate) fn accent_outlines(h: &Harness<'_, Moonglow>, high: f32) -> usize {
             _ => false,
         })
         .count()
+}
+
+/// The area's ground as Moonglow reads it, and surfacemat.2da's `Walk`.
+pub(crate) fn walk_ground(
+    h: &Harness<'_, Moonglow>,
+    area: ResRef,
+) -> (mg_area::walk::Ground, Vec<bool>) {
+    let game = h.state().game.clone().unwrap();
+    let model = h.state().area_views[&area].model.as_ref().unwrap();
+    let table = game.table("surfacemat").unwrap();
+    let walk = (0..table.len()).map(|r| table.get_int(r, "Walk").unwrap_or(0) != 0).collect();
+    (mg_area::walk::Ground::new(&game, model), walk)
+}
+
+/// Whether `p` stands on a face of the kind `walked` (walked on or not)
+/// at its place, or on the drawn water over one.
+pub(crate) fn on_kind(
+    g: &mg_area::walk::Ground,
+    walk: &[bool],
+    p: glam::Vec3,
+    walked: bool,
+) -> bool {
+    let kind = |m: u32| walk.get(m as usize).copied().unwrap_or(false) == walked;
+    let xy = p.truncate();
+    g.height_on(xy, p.z, kind).is_some_and(|z| (g.afloat(xy, z) - p.z).abs() < 0.01)
 }

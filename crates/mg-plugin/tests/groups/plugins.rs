@@ -6,6 +6,8 @@ mod events;
 mod examples;
 #[path = "../kinds.rs"]
 mod kinds;
+#[path = "../layer.rs"]
+mod layer;
 #[path = "../nwsync.rs"]
 mod nwsync;
 #[path = "../outside.rs"]
@@ -16,5 +18,7 @@ mod package;
 mod plugins;
 #[path = "../project.rs"]
 mod project;
+#[path = "../project_api.rs"]
+mod project_api;
 #[path = "../timing.rs"]
 mod timing;

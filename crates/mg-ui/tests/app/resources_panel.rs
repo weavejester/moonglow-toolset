@@ -300,7 +300,7 @@ fn double_click_and_enter_open_a_read_only_tab() {
         modifiers: egui::Modifiers::NONE,
     });
     settle(&mut h);
-    apart(&h, "Open").click();
+    popup_item(&h, "View").click();
     settle(&mut h);
     assert_eq!(opened(&h), [Tab::Resource(torch(1))], "Open from its layer's menu");
     h.state_mut().actions.push(mg_ui::Action::CloseTabs(vec![Tab::Resource(torch(1))]));
@@ -494,9 +494,12 @@ fn the_list_lays_out_only_the_rows_in_sight() {
     let listed: usize = said.split(' ').next().unwrap().parse().unwrap();
     assert!(listed > 100_000, "{said}");
     let top = h.get_by_label("Filter Resources").rect().bottom();
+    // (The resources' rows alone, each a file's name: Module Properties'
+    // rail of pages stands beside the dock, its buttons left of 300 too.)
     let rows = h
         .query_all_by(|n| n.role() == egui::accesskit::Role::Button)
         .filter(|n| n.rect().top() > top && n.rect().right() < 300.0)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l.contains('.')))
         .count();
     let room = (800.0 - top) / 22.0;
     assert!(rows > 10 && (rows as f32) <= room + 3.0, "{rows} rows laid out, room for {room}");
@@ -508,6 +511,9 @@ fn chapter1_harness() -> Option<Harness<'static, Moonglow>> {
     let root = mg_testkit::nwn_root()?;
     let mut app = game_app(&root, None);
     app.settings.no_last_area = true;
+    // (Fitted, the groups under the areas in sight: opened out is the
+    // default.)
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     app.open_module(&root.join("data/nwm/Chapter1.nwm"));
     let mut h = harness(app, 1280.0, 800.0);
     settle(&mut h);

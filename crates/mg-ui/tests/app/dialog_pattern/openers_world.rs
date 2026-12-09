@@ -1,7 +1,7 @@
 //! Openers for the dialogs of the area view and its tools: Resize, Rotate and
 //! Change Tileset, Adjust Location, Edit Areas Together, Create Set, Bake
-//! Walkmesh, Select a Color, Custom Light, Save as Prefab and Palette
-//! Categories. (Find Instance and Resources Used are the Bottom Dock's
+//! Walkmesh, Select a Color, Custom Light, Save as Prefab, Palette
+//! Categories and Delete Category. (Find Instance and Resources Used are the Bottom Dock's
 //! since M4's U28: `search_results.rs`, `dock_reports.rs`.)
 
 use super::Opener;
@@ -53,6 +53,15 @@ fn waypoint_menu(h: &mut Harness<'static, Moonglow>) {
     right_click(h, at);
 }
 
+/// Opens submenu `name` of the open menu with the pointer rested on it,
+/// as a builder's would be, until its row `row` is there. (In a window
+/// this small the submenu, its keys at its rows' right, has no room
+/// beside the menu and covers `name`: a click there would take its row.)
+fn hover_submenu(h: &mut Harness<'static, Moonglow>, name: &str, row: &str) {
+    h.hover_at(popup_item(h, name).rect().center());
+    until(h, row, |h| h.query_by_label(row).is_some());
+}
+
 /// The area view with the first two waypoints selected.
 fn two_waypoints() -> Option<Harness<'static, Moonglow>> {
     let mut h = area()?;
@@ -97,6 +106,48 @@ fn palette() -> Option<Harness<'static, Moonglow>> {
     Some(h)
 }
 
+/// [`palette`]'s, with a group of the builder's: Ruins (empty) and
+/// Shrines, which holds the module's chest (Delete Category's question).
+fn palette_shrines() -> Option<Harness<'static, Moonglow>> {
+    use mg_module::palette::{self, BlueprintKind};
+    let (mut h, key) = blueprint_harness("plc_chest1", "u27_delcat", ResType::UTP)?;
+    h.run();
+    let app = h.state_mut();
+    close_tab(app, &Tab::Blueprint(key));
+    let kind = BlueprintKind::Placeable;
+    let game = app.game.as_deref().unwrap();
+    let cp = game.codepage();
+    let ws = app.ws.as_mut().unwrap();
+    let mut skeleton = palette::skeleton(&ws.module, game, kind).unwrap();
+    let group = palette::add_group(&mut skeleton, &[], "Mine", cp).unwrap();
+    let (_, ruins) = palette::add_category(&mut skeleton, &group, "Ruins", cp).unwrap();
+    let (_, shrines) = palette::add_category(&mut skeleton, &group, "Shrines", cp).unwrap();
+    let mut chest = ws.module.gff(&key).unwrap().unwrap();
+    chest.root.set("PaletteID", mg_gff::Value::Byte(shrines));
+    let edits = vec![
+        mg_edit::Edit::SetResource {
+            key: kind.skeleton_key(),
+            data: Some(skeleton.to_bytes().unwrap()),
+        },
+        mg_edit::Edit::SetResource { key, data: Some(chest.to_bytes().unwrap()) },
+    ];
+    ws.apply(mg_edit::Command::new("setup", edits)).unwrap();
+    show_palette(app);
+    app.palette.kind = kind;
+    app.palette.tiles = false;
+    app.palette.custom = true;
+    app.palette_category_delete = Some(mg_ui::palette_categories::DeleteCategory {
+        kind,
+        id: shrines,
+        name: "Mine › Shrines".into(),
+        blueprints: 1,
+        choices: vec![(ruins, "Mine › Ruins".into())],
+        to: None,
+    });
+    h.run();
+    Some(h)
+}
+
 /// A module of the project's bake rules and armoires (Bake Walkmesh).
 fn bake() -> Option<Harness<'static, Moonglow>> {
     bake_harness(&super::scratch("u27-world"), Some(RULES)).map(|(h, ..)| h)
@@ -109,7 +160,7 @@ fn open_bake(h: &mut Harness<'static, Moonglow>) {
     h.run_steps(2);
     let at = screen(h, area, Vec3::new(15.0, 15.0, 0.0));
     right_click(h, at);
-    open_submenu(h, "Position");
+    hover_submenu(h, "Position", "Bake Walkmesh to Transform…");
     h.get_by_label("Bake Walkmesh to Transform…").click();
     h.run_steps(4);
 }
@@ -124,7 +175,7 @@ fn open_tidy(h: &mut Harness<'static, Moonglow>) {
     h.run_steps(2);
     let at = screen(h, area, Vec3::new(15.0, 15.0, 0.0));
     right_click(h, at);
-    open_submenu(h, "Position");
+    hover_submenu(h, "Position", "Unbake Walkmesh");
     h.get_by_label("Unbake Walkmesh").click();
     h.run_steps(3);
     h.state_mut().actions.push(mg_ui::Action::Save);
@@ -168,6 +219,18 @@ pub(crate) fn openers() -> Vec<Opener> {
             |h| mg_ui::tileset_view::hold_minimap_for_tests(h.state_mut()),
         )
         .job(),
+        Opener::new("swaps.rs:pick_window#1", "Show Another Tile", area, |h| {
+            let area = area_of(h);
+            // (Far from the start location's marker in the middle: in
+            // the least window the area is 30 points wide, and a right
+            // click near the marker selects it, which puts the tile's
+            // rows in a submenu.)
+            let at = screen(h, area, Vec3::new(2.0, 38.0, 0.0));
+            right_click(h, at);
+            popup_item(h, "Show Another Tile…").click();
+            settle(h);
+        })
+        .bare(),
         Opener::new("tile_select.rs:panel#1", "Select a Color", wide, |h| {
             let area = area_of(h);
             area_click(h, "Select Tiles");
@@ -191,7 +254,7 @@ pub(crate) fn openers() -> Vec<Opener> {
         .bare(),
         Opener::new("prefabs.rs:save_window#1", "Save as Prefab", two_waypoints, |h| {
             waypoint_menu(h);
-            open_submenu(h, "Reuse");
+            hover_submenu(h, "Reuse", "Save as Prefab…");
             h.get_by_label("Save as Prefab…").click();
             settle(h);
         })
@@ -210,6 +273,38 @@ pub(crate) fn openers() -> Vec<Opener> {
                 settle(h);
             },
         ),
+        Opener::new(
+            "palette_categories.rs:new_window#1",
+            "New Palette: Placeables",
+            palette,
+            |h| {
+                unfold_right_dock(h);
+                palette_more(h).click();
+                h.run();
+                h.get_by_label("Categories…").click();
+                settle(h);
+                h.get_by_label("New Palette…").click();
+                settle(h);
+            },
+        ),
+        // (Asked as the category's menu asks it, its blueprints counted:
+        // `palettes.rs`' `delete_category_takes_the_builder_s_own` drives the
+        // menu.)
+        Opener::new(
+            "palette_categories.rs:delete_window#1",
+            "Delete Category",
+            palette_shrines,
+            |h| {
+                if let Some(q) = h.state_mut().palette_category_delete.as_mut() {
+                    q.to = q.choices.first().map(|c| c.0);
+                }
+                settle(h);
+            },
+        )
+        .off(|h| {
+            h.state_mut().palette_category_delete.as_mut().unwrap().to = None;
+            settle(h);
+        }),
     ]
 }
 

@@ -2400,3 +2400,367 @@ fn a_bow_is_held_in_the_left_hand_and_a_crossbow_raised() {
     let (sling, over) = holding(61);
     assert_eq!((sling, over), (vec!["rhand".to_string()], None), "a sling");
 }
+
+/// Armor and a cloak on each player race's body, man and woman, are drawn
+/// with that body's own models (a half-elf's are the human's); on a human
+/// of phenotype 0 they are what they were before there was a choice; and
+/// phenotype 2 takes its own models.
+#[test]
+fn armor_and_cloaks_are_worn_by_the_body_chosen() {
+    use mg_preview::{Wearer, item_on, item_worn};
+    let Some(game) = game() else {
+        eprintln!("skipped: no game install");
+        return;
+    };
+    let armor = blueprint(&game, "nw_aarcl001", ResType::UTI).root;
+    let cloak = blueprint(&game, "nw_maarcl055", ResType::UTI).root;
+    let bodies = game.player_bodies();
+    let mut appearances: Vec<usize> = bodies.iter().map(|b| b.row).collect();
+    appearances.sort();
+    assert_eq!(appearances, [0, 1, 2, 3, 4, 5, 6], "{bodies:?}");
+    let letters = ["d", "e", "g", "a", "h", "o", "h"];
+    for (appearance, letter) in appearances.into_iter().zip(letters) {
+        for female in [false, true] {
+            let g = if female { "f" } else { "m" };
+            let phenotypes = game.body_phenotypes(appearance as u16, female);
+            for ph in phenotypes.iter().map(|c| c.row).filter(|ph| [0, 2].contains(ph)) {
+                let wearer = Wearer::new(appearance as u16, female, ph as u8);
+                let p = item_worn(&game, &armor, &wearer).unwrap();
+                let skeleton = format!("p{g}{letter}{ph}");
+                assert_eq!(p.base.model, skeleton, "{wearer:?}");
+                let race = format!("p{g}{letter}");
+                assert!(p.parts.len() > 10, "{wearer:?}");
+                assert!(p.parts.iter().all(|part| part.model.starts_with(&race)), "{wearer:?}");
+                let chest = format!("{skeleton}_chest");
+                assert!(p.parts.iter().any(|part| part.model.starts_with(&chest)), "{wearer:?}");
+                let p = item_worn(&game, &cloak, &wearer).unwrap();
+                assert!(p.base.model.starts_with(&race), "{}", p.base.model);
+                assert!(p.base.model.contains("_cloak_"), "{}", p.base.model);
+            }
+        }
+    }
+    for female in [false, true] {
+        for item in [&armor, &cloak] {
+            let human = item_worn(&game, item, &Wearer::human(female)).unwrap();
+            assert_eq!(human, item_on(&game, item, female).unwrap());
+        }
+    }
+    // Phenotype 2 of a human has its own skeleton.
+    let large = item_worn(&game, &armor, &Wearer::new(6, false, 2)).unwrap();
+    assert_eq!(large.base.model, "pmh2");
+}
+
+/// One of an armor's parts alone is on the body chosen too.
+#[test]
+fn a_part_alone_is_worn_by_the_body_chosen() {
+    use mg_preview::{Wearer, armor_part, armor_part_worn};
+    let Some(game) = game() else {
+        eprintln!("skipped: no game install");
+        return;
+    };
+    let armor = blueprint(&game, "nw_aarcl001", ResType::UTI).root;
+    let dwarf = armor_part_worn(&game, &armor, &Wearer::new(0, false, 0), &["chest"]).unwrap();
+    assert_eq!(dwarf.parts.len(), 1);
+    assert!(dwarf.parts[0].model.starts_with("pmd0_chest"), "{}", dwarf.parts[0].model);
+    let human = armor_part_worn(&game, &armor, &Wearer::human(true), &["chest"]).unwrap();
+    assert_eq!(human, armor_part(&game, &armor, true, &["chest"]).unwrap());
+}
+
+/// The models missing for a body, from tables and names of our own: an
+/// armor's parts and robe, what the robe hides and the bare parts left
+/// out, a phenotype's default taken; a cloak, and the human woman's shown
+/// as the man's. What is missing is not drawn.
+#[test]
+fn the_models_missing_for_a_body_are_named() {
+    use mg_gff::{Struct, Value};
+    use mg_preview::{Wearer, item_worn, missing_models};
+    let mut mem = mg_resman::MemContainer::new();
+    let mut put = |name: &str, t: ResType, text: &str| {
+        mem.insert(mg_resman::ResKey::parse(name, t).unwrap(), text.as_bytes().to_vec());
+    };
+    let table = |rows: &str| format!("2DA V2.0\n\n{rows}");
+    let tables = [
+        (
+            "baseitems",
+            "  label ItemClass ModelType DefaultModel\n0 cloak cloak 1 ****\n1 armor AArCl 3 ****\n",
+        ),
+        (
+            "appearance",
+            "  LABEL RACE MODELTYPE\n0 Dwarf D P\n1 a A S\n2 a A S\n3 a A S\n\
+          4 a A S\n5 a A S\n6 Human H P\n",
+        ),
+        ("gender", "  NAME GENDER\n0 Male M\n1 Female F\n"),
+        ("phenotype", "  Label DefaultPhenoType\n0 Normal 0\n1 Own 0\n2 Alone 2\n"),
+        ("parts_robe", "  COSTMODIFIER HIDECHEST\n0 0 0\n1 0 0\n2 0 1\n3 0 0\n"),
+        ("parts_chest", "  COSTMODIFIER ACBONUS\n0 0 0\n1 0 0\n"),
+        ("cloakmodel", "  LABEL MODEL TEXTURE\n0 a 1 1\n1 b 2 1\n2 c 3 1\n"),
+        ("capart", "  NAME MDLNAME NODENAME\n0 Torso chest torso_g\n1 Legl legl lthigh_g\n"),
+    ];
+    for (name, rows) in tables {
+        put(name, ResType::TWODA, &table(rows));
+    }
+    for model in [
+        "pmh0",
+        "pmd0",
+        "pmd1",
+        "pmd2",
+        "pfh0",
+        "pmh0_chest005",
+        "pmd0_legl007",
+        "pmh0_legl007",
+        "pmd2_chest005",
+        "pmh0_cloak_001",
+        "pmd0_cloak_001",
+        "pfh0_cloak_001",
+        "pmh0_cloak_002",
+    ] {
+        put(model, ResType::MDL, "");
+    }
+    let mut rm = mg_resman::ResMan::new();
+    rm.add(mg_resman::priority::KEY, "mem", mg_resman::LayerClass::Key, mem);
+    let game = GameData::new(rm, mg_tlk::Tlk::new(mg_core::Language::ENGLISH));
+    let armor = |chest: u8, thigh: u8, robe: u8| {
+        let mut s = Struct::new(0);
+        s.set("BaseItem", Value::Int(1));
+        s.set("ArmorPart_Torso", Value::Byte(chest));
+        s.set("ArmorPart_LThigh", Value::Byte(thigh));
+        s.set("ArmorPart_Robe", Value::Byte(robe));
+        s
+    };
+    let cloak = |row: u8| {
+        let mut s = Struct::new(0);
+        s.set("BaseItem", Value::Int(0));
+        s.set("ModelPart1", Value::Byte(row));
+        s
+    };
+    let (human, dwarf) = (Wearer::human(false), Wearer::new(0, false, 0));
+    let named = |item: &Struct, w: &Wearer| -> Vec<(&'static str, i64, bool)> {
+        missing_models(&game, item, w)
+            .into_iter()
+            .map(|m| (m.piece, m.number, m.as_a_man_s))
+            .collect()
+    };
+    assert_eq!(named(&armor(5, 7, 0), &human), []);
+    assert_eq!(named(&armor(5, 7, 0), &dwarf), [("chest", 5, false)]);
+    assert_eq!(named(&armor(1, 0, 0), &dwarf), [], "bare skin and nothing");
+    // Phenotype 1 has no parts of its own: its default's are its parts.
+    let own = Wearer::new(0, false, 1);
+    assert_eq!(named(&armor(5, 7, 0), &own), [("chest", 5, false)]);
+    let alone = Wearer::new(0, false, 2);
+    assert_eq!(named(&armor(5, 7, 0), &alone), [("legl", 7, false)]);
+    // A robe no body has, and one that hides the chest with it.
+    assert_eq!(named(&armor(5, 0, 1), &dwarf), [("chest", 5, false), ("robe", 1, false)]);
+    assert_eq!(named(&armor(5, 0, 2), &dwarf), [("robe", 2, false)]);
+    // An appearance that is no body of parts: nothing to say.
+    assert_eq!(named(&armor(5, 7, 0), &Wearer::new(3, false, 0)), []);
+    // Cloaks.
+    assert_eq!(named(&cloak(0), &dwarf), []);
+    assert_eq!(named(&cloak(1), &human), []);
+    assert_eq!(named(&cloak(1), &dwarf), [("cloak", 2, false)]);
+    assert_eq!(named(&cloak(1), &Wearer::human(true)), [("cloak", 2, true)]);
+    assert_eq!(named(&cloak(2), &human), [("cloak", 3, false)]);
+    assert_eq!(named(&cloak(0), &Wearer::human(true)), []);
+    // Drawn so: a dwarf's armor without its chest, no cloak at all.
+    let drawn = item_worn(&game, &armor(5, 7, 0), &dwarf).unwrap();
+    let models: Vec<&str> = drawn.parts.iter().map(|p| p.model.as_str()).collect();
+    assert!(models.contains(&"pmd0_legl007"), "{models:?}");
+    assert!(!models.iter().any(|m| m.contains("chest")), "{models:?}");
+    let none = item_worn(&game, &cloak(1), &dwarf).unwrap_err().to_string();
+    assert!(none.starts_with("No model made for this body: cloak "), "{none}");
+    assert_eq!(
+        item_worn(&game, &cloak(1), &Wearer::human(true)).unwrap().base.model,
+        "pmh0_cloak_002"
+    );
+}
+
+/// A texture replacement (`TextureReplace`, `ReplaceObjectTexture`) on a
+/// mesh with a material is drawn as the game draws it: GitHub issue 59's
+/// seventeen cards, measured in the unmodified Linux client by the
+/// reporter (ASCII and compiled models alike), each card here a placeable
+/// model of one flat 1 m square, `selfillumcolor 1 1 1`, its `bitmap` a
+/// red TGA of its own name. A "same" card has an MTR named like its
+/// bitmap, a "separate" card names another with `materialname`. The
+/// replacement is the object's saved field. The game's rule, read in the
+/// client by the reporter: the new name is asked for as a material first
+/// (its material is then the mesh's: l, m, o); else only the mesh's own
+/// bitmap is renamed, and a material's `texture0` wins over it (f, g; h
+/// renames a name the mesh does not have). A `materialname` material is
+/// lost after any replacement on the object (i, j, k, n, p): measured,
+/// not traced in the client. Drawn with Moonglow's own shader and (with
+/// the game installed) the game's; pictures in
+/// `target/test-output/texture-replace-cards/`.
+#[test]
+fn texture_replacements_on_materials_look_as_in_the_game() {
+    use mg_gff::{Struct, Value};
+    use mg_render::Camera;
+    #[derive(Clone, Copy)]
+    enum Mat {
+        None,
+        /// An MTR named like the bitmap, its `texture0` the bitmap itself.
+        SameOwn,
+        /// An MTR named like the bitmap, its `texture0` blue.
+        SameBlue,
+        /// A `materialname` MTR, its `texture0` blue.
+        SeparateBlue,
+    }
+    // (Old: `BITMAP` the card's bitmap, `MAT` its material's name.)
+    // (A card, its material, its replacement (old, new) and the game's color.)
+    type Card = (char, Mat, Option<(&'static str, &'static str)>, &'static str);
+    let cards: [Card; 17] = [
+        ('a', Mat::None, None, "red"),
+        ('b', Mat::SameOwn, None, "red"),
+        ('c', Mat::SameBlue, None, "blue"),
+        ('d', Mat::SeparateBlue, None, "blue"),
+        ('e', Mat::None, Some(("BITMAP", "mgt_green")), "green"),
+        ('f', Mat::SameOwn, Some(("BITMAP", "mgt_green")), "red"),
+        ('g', Mat::SameBlue, Some(("BITMAP", "mgt_green")), "blue"),
+        ('h', Mat::SameBlue, Some(("mgt_blue", "mgt_green")), "blue"),
+        ('i', Mat::SeparateBlue, Some(("BITMAP", "mgt_green")), "green"),
+        ('j', Mat::SeparateBlue, Some(("mgt_blue", "mgt_green")), "red"),
+        ('k', Mat::SeparateBlue, Some(("MAT", "mgt_green")), "red"),
+        ('l', Mat::None, Some(("BITMAP", "mgt_yellow")), "yellow"),
+        ('m', Mat::SameOwn, Some(("BITMAP", "mgt_yellow")), "yellow"),
+        ('n', Mat::SeparateBlue, Some(("MAT", "mgt_yellow")), "red"),
+        ('o', Mat::SeparateBlue, Some(("BITMAP", "mgt_yellow")), "yellow"),
+        ('p', Mat::SeparateBlue, Some(("mgt_nothing", "mgt_green")), "red"),
+        ('q', Mat::SameBlue, Some(("mgt_nothing", "mgt_green")), "blue"),
+    ];
+    // The cards' files, written as the reporter made them.
+    let dir = mg_testkit::scratch_dir("texture-replace-cards-data");
+    let tga = |name: &str, rgb: [u8; 3]| {
+        let data = [rgb[0], rgb[1], rgb[2], 255].repeat(16);
+        let image = mg_image::Rgba { width: 4, height: 4, data };
+        std::fs::write(dir.join(format!("{name}.tga")), mg_image::write_tga(&image)).unwrap();
+    };
+    tga("mgt_green", [0, 255, 0]);
+    tga("mgt_blue", [0, 0, 255]);
+    // (The yellow MTR has no TGA of its own name.)
+    tga("mgt_yel", [255, 255, 0]);
+    std::fs::write(dir.join("mgt_yellow.mtr"), "texture0 mgt_yel\n").unwrap();
+    for (c, mat, _, _) in &cards {
+        let (model, bitmap, separate) =
+            (format!("mgc_{c}"), format!("mgb_{c}"), format!("mgm_{c}"));
+        tga(&bitmap, [255, 0, 0]);
+        let mut lines = format!("  bitmap {bitmap}\n");
+        match mat {
+            Mat::None => {}
+            Mat::SameOwn => {
+                std::fs::write(dir.join(format!("{bitmap}.mtr")), format!("texture0 {bitmap}\n"))
+                    .unwrap();
+            }
+            Mat::SameBlue => {
+                std::fs::write(dir.join(format!("{bitmap}.mtr")), "texture0 mgt_blue\n").unwrap();
+            }
+            Mat::SeparateBlue => {
+                std::fs::write(dir.join(format!("{separate}.mtr")), "texture0 mgt_blue\n").unwrap();
+                lines += &format!("  materialname {separate}\n");
+            }
+        }
+        let mdl = format!(
+            "newmodel {model}\nsetsupermodel {model} NULL\nclassification placeable\n\
+             beginmodelgeom {model}\nnode dummy {model}\n  parent NULL\nendnode\n\
+             node trimesh card\n  parent {model}\n  ambient 1 1 1\n  diffuse 1 1 1\n  \
+             selfillumcolor 1 1 1\n{lines}  verts 4\n    0 0 0\n    1 0 0\n    1 1 0\n    \
+             0 1 0\n  tverts 4\n    0 0 0\n    1 0 0\n    1 1 0\n    0 1 0\n  faces 2\n    \
+             0 1 2 1 0 1 2 0\n    0 2 3 1 0 2 3 0\nendnode\nendmodelgeom {model}\n\
+             donemodel {model}\n"
+        );
+        std::fs::write(dir.join(format!("{model}.mdl")), mdl).unwrap();
+    }
+    let Some(gpu) = gpu() else { return };
+    // (Over the game's install where there is one, for its shaders.)
+    let installed = mg_testkit::nwn_root();
+    let mut rm = match &installed {
+        Some(root) => mg_testkit::shared_resman(&GameInstall::new(root, None, "en")).unwrap(),
+        None => mg_resman::ResMan::new(),
+    };
+    rm.add(
+        mg_resman::priority::OVERRIDE,
+        "cards",
+        mg_resman::LayerClass::Directory,
+        mg_resman::DirContainer::open(&dir),
+    );
+    let game = GameData::new(rm, mg_tlk::Tlk::new(mg_core::Language::ENGLISH));
+    let rm = &game.resman;
+    let load = |name: &str| -> Option<Arc<Model>> {
+        let data = rm.get_named(name, ResType::MDL).ok()?;
+        Model::read(&data).ok().map(Arc::new)
+    };
+    let gap = 1.5;
+    let mut instances = Vec::new();
+    for (i, (c, _, replace, _)) in cards.iter().enumerate() {
+        let mut object = Struct::new(0);
+        if let Some((old, new)) = replace {
+            let old = match *old {
+                "BITMAP" => format!("mgb_{c}"),
+                "MAT" => format!("mgm_{c}"),
+                o => o.to_string(),
+            };
+            let mut entry = Struct::new(0);
+            entry.set("OldTexture", Value::resref(ResRef::from_str(&old).unwrap()));
+            entry.set("NewTexture", Value::resref(ResRef::from_str(new).unwrap()));
+            let mut outer = Struct::new(0);
+            outer.set("TextureReplaceLi", Value::List(vec![entry]));
+            object.set("TextureReplace", Value::Struct(outer));
+        }
+        let preview = mg_preview::replaced(&game, Preview::model(&format!("mgc_{c}")), &object);
+        let composed = Composed::new(&gpu, &preview, &load).expect("card");
+        let at = Mat4::from_translation(Vec3::new(i as f32 * gap, 0.0, 0.0));
+        instances.extend(composed.instances(None, 0.0, at));
+    }
+    let scene = Scene {
+        instances,
+        area: AreaLight { ambient: Vec3::ZERO, ..Default::default() },
+        background: [0.2, 0.2, 0.2],
+        ..Default::default()
+    };
+    let middle = Vec3::new(16.0 * gap * 0.5 + 0.5, 0.5, 0.0);
+    let camera = Camera {
+        eye: middle + Vec3::new(0.0, -2.0, 30.0),
+        target: middle,
+        fov_y: 0.1,
+        near: 1.0,
+        far: 100.0,
+    };
+    let (w, h) = (17 * 40, 80);
+    let to_pixel = |p: Vec3| {
+        let c = (camera.projection(w as f32 / h as f32) * camera.view()).project_point3(p);
+        (((c.x + 1.0) * 0.5 * w as f32) as u32, ((1.0 - c.y) * 0.5 * h as f32) as u32)
+    };
+    let out = mg_testkit::output_dir("texture-replace-cards");
+    let color = |p: [u8; 4]| match (p[0] > 160, p[1] > 160, p[2] > 160) {
+        (true, false, false) => "red",
+        (false, true, false) => "green",
+        (false, false, true) => "blue",
+        (true, true, false) => "yellow",
+        _ => "other",
+    };
+    let mut failures = Vec::new();
+    for shaders in [false, true] {
+        if shaders && installed.is_none() {
+            eprintln!("skipped: the game's shaders, no game install");
+            continue;
+        }
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, 1);
+        r.game_shaders = shaders;
+        let img = r.render_image(&gpu, rm, &scene, &camera, w, h);
+        if shaders {
+            assert_eq!(r.game_shader_failures(), &[]);
+            assert!(r.drawn.game > 0, "{:?}", r.drawn);
+        }
+        let path = out.join(format!("cards_{}.png", if shaders { "game" } else { "own" }));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header().unwrap().write_image_data(&img.data).unwrap();
+        for (i, (c, _, _, want)) in cards.iter().enumerate() {
+            let (x, y) = to_pixel(Vec3::new(i as f32 * gap + 0.5, 0.5, 0.0));
+            let got = color(img.pixel(x, y));
+            eprintln!("shaders {shaders}: card {c}: {got} (the game's {want})");
+            if got != *want {
+                failures.push(format!("shaders {shaders}: card {c} {got}, the game's {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

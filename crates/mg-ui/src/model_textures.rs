@@ -18,6 +18,7 @@ use mg_mdl::Model;
 use mg_preview::replaceable::{Role, Source, TextureFile, TextureUse, texture_file, uses};
 use mg_resman::ResKey;
 
+use crate::menu::MenuGroup;
 use crate::{Action, Moonglow, Tab};
 
 /// The side of a texture's picture in a row, points.
@@ -233,7 +234,8 @@ fn file_line(f: &TextureFile) -> String {
 pub(crate) struct Place<'a> {
     /// The tileset's `EnvMap`, what a TXI's `default` draws.
     pub area_env: Option<&'a str>,
-    /// The rows kept to a scrolled height (a window with more below them).
+    /// The rows kept to a scrolled height (a window with more below them),
+    /// whatever room is left under them where the window is scrolled.
     pub max_height: Option<f32>,
     /// Open until the builder folds it (else folded until opened).
     pub open: bool,
@@ -292,6 +294,9 @@ pub(crate) fn section(
                 egui::ScrollArea::vertical()
                     .id_salt((id, "rows"))
                     .max_height(h)
+                    // (Inside the panel's scroll too, where egui would give
+                    // it the room left under it alone.)
+                    .min_scrolled_height(h)
                     .auto_shrink([false, true])
                     .show(ui, rows);
             }
@@ -578,22 +583,38 @@ fn picture(app: &mut Moonglow, ui: &mut Ui, row: &Row) {
 /// A texture's menu: its name to the clipboard, its materials and TXI to
 /// read.
 fn menu(app: &mut Moonglow, ui: &mut Ui, row: &Row) {
-    if ui.button("Copy Name").clicked() {
-        ui.ctx().copy_text(row.name.clone());
-        ui.close();
-    }
-    for (m, layer) in &row.materials {
-        let Some(key) = ResRef::cut(m).map(|r| ResKey::new(r, ResType::MTR)) else { continue };
-        if layer.is_some() && ui.button(format!("View {m}.mtr")).clicked() {
-            app.actions.push(Action::OpenTab(Tab::Resource(key)));
+    crate::menu::menu_groups(ui, |ui, group| match group {
+        MenuGroup::Open => {
+            for (m, layer) in &row.materials {
+                let Some(key) = ResRef::cut(m).map(|r| ResKey::new(r, ResType::MTR)) else {
+                    continue;
+                };
+                if layer.is_some() && ui.button(format!("View {m}.mtr")).clicked() {
+                    app.actions.push(Action::OpenTab(Tab::Resource(key)));
+                    ui.close();
+                }
+            }
+            if row.file.as_ref().is_some_and(|f| f.txi.is_some())
+                && let Some(r) = ResRef::cut(&row.name)
+                && ui.button(format!("View {}.txi", row.name)).clicked()
+            {
+                app.actions.push(Action::OpenTab(Tab::Resource(ResKey::new(r, ResType::TXI))));
+                ui.close();
+            }
+            // (The file the game draws for the name; grayed where none is found.)
+            let file = row.file.as_ref().zip(ResRef::cut(&row.name));
+            let key = file.map(|(f, r)| ResKey::new(r, f.restype));
+            let why_not = key.is_none().then_some("Not found in the module, its haks, or the game");
+            if crate::open_in_viewer::menu_row_unless(ui, app.viewer_found(), why_not)
+                && let Some(key) = key
+            {
+                app.actions.push(Action::OpenInViewer(crate::model_view::Source::Resource(key)));
+            }
+        }
+        MenuGroup::Clipboard if ui.button("Copy Name").clicked() => {
+            ui.ctx().copy_text(row.name.clone());
             ui.close();
         }
-    }
-    if row.file.as_ref().is_some_and(|f| f.txi.is_some())
-        && let Some(r) = ResRef::cut(&row.name)
-        && ui.button(format!("View {}.txi", row.name)).clicked()
-    {
-        app.actions.push(Action::OpenTab(Tab::Resource(ResKey::new(r, ResType::TXI))));
-        ui.close();
-    }
+        _ => {}
+    });
 }

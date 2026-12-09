@@ -74,12 +74,14 @@ fn every_example_registers_what_it_declares() {
             "example.creature-sheet",
             "example.hello",
             "example.house-rules",
+            "example.lock-notes",
             "example.module-overview",
             "example.pick-tint",
             "example.set-local",
             "example.store-markup",
             "example.store-wizard",
             "example.tag-conventions",
+            "example.tile-magic",
             "example.tileset-import",
             "example.tint-panel"
         ]
@@ -356,6 +358,27 @@ fn pick_tint_asks_for_a_color_and_sets_it() {
     let vars = g.root.list("Placeable List").unwrap()[0].list("VarTable").unwrap();
     assert_eq!(vars.len(), 1, "replaced");
     assert_eq!(vars[0].string("Value"), Some(&b"#ff0000"[..]));
+}
+
+/// A page of Properties (API 0.15), the example `lock-notes`: a door's
+/// and a placeable's, its own tests passing (the lock of the first of what
+/// Properties shows, its note in a field whose command sets it on each).
+#[test]
+fn lock_notes_is_a_page_of_doors_and_placeables() {
+    use mg_plugin::{PanelPlace, Target};
+    use mg_rules::ObjectKind;
+    let plugin = example("lock-notes");
+    assert_eq!(plugin.manifest.api, "0.15");
+    let page = &plugin.manifest.panels[0];
+    assert_eq!(page.place, PanelPlace::Properties);
+    for kind in [ObjectKind::Door, ObjectKind::Placeable] {
+        assert!(page.page_of(Target::Placed(kind)) && page.page_of(Target::Blueprint(kind)));
+    }
+    assert!(!page.page_of(Target::Placed(ObjectKind::Creature)));
+    let results = mg_plugin::run_tests(&plugin, None, &|_, _| Ok(None));
+    assert_eq!(results.len(), 8, "{results:#?}");
+    assert!(results.iter().all(|r| r.passed()), "{results:#?}");
+    assert!(mg_plugin::test_faults(&plugin).is_empty());
 }
 
 /// A panel's fields (API 0.9), the example `tint-panel`: its own tests
@@ -924,6 +947,7 @@ fn the_reference_says_what_the_code_has() {
             "ctx.ui" => "Ui",
             "ctx.hak" => "Hak",
             "ctx.terrain" => "Terrain",
+            "ctx.project" => "Project",
             "ctx.settings" => "Settings",
             "ctx.event" => "Event",
             "area" => "Area",
@@ -1027,6 +1051,7 @@ fn the_type_file_has_the_whole_api() {
                     "ctx.ui" => "Ui",
                     "ctx.hak" => "Hak",
                     "ctx.terrain" => "Terrain",
+                    "ctx.project" => "Project",
                     "area" => "Area",
                     "file" => "File",
                     "folder" => "Folder",
@@ -1052,4 +1077,109 @@ fn the_type_file_has_the_whole_api() {
         }
     }
     assert!(missing.is_empty(), "not in {}: {missing:?}", file.display());
+}
+
+/// A layer (API 0.12), the example `tile-magic`: its own tests pass (the
+/// carriers it adds and changes, the entries of its layer, the script it
+/// writes or refuses to), and the manual has the layer's lines.
+#[test]
+fn tile_magic_passes_its_own_tests() {
+    let plugin = example("tile-magic");
+    assert_eq!(plugin.manifest.api, "0.12");
+    let results = mg_plugin::run_tests(&plugin, None, &|_, _| Ok(None));
+    assert_eq!(results.len(), 14, "{results:#?}");
+    assert!(results.iter().all(|r| r.passed()), "{results:#?}");
+    assert!(mg_plugin::test_faults(&plugin).is_empty());
+    let guide = std::fs::read_to_string(docs().join("manual/16-writing-plugins.md")).unwrap();
+    let code = std::fs::read_to_string(plugin.dir.join("main.luau")).unwrap();
+    let code = code.replace("\r\n", "\n");
+    let layer = code.split("mg.layer(").nth(1).unwrap().split("\nend)").next().unwrap();
+    assert!(guide.replace("\r\n", "\n").contains(layer), "the manual lacks the layer");
+}
+
+/// The reference's example of `ctx.project:set_claim` (API 0.14) runs: a
+/// command that puts the areas chosen into a world, and warns of an area
+/// the table has no row for.
+#[test]
+fn the_set_claim_example_runs() {
+    use mg_plugin::{Answer, Selected, Selection};
+    let reference = std::fs::read_to_string(docs().join("manual/17-plugin-api.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let section = reference.split("### Setting a claim").nth(1).unwrap();
+    let code = section.split("```lua\n").nth(1).unwrap().split("```").next().unwrap();
+    let dir = mg_testkit::scratch_dir("plugin-set-claim-example");
+    std::fs::write(
+        dir.join("plugin.cfg"),
+        "[plugin]\nid = \"test.world\"\nname = \"World\"\nversion = \"1\"\napi = \"0.14\"\n\
+         license = \"MIT\"\n[command]\nid = \"assign-world\"\ntitle = \"Assign World\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.luau"), format!("local mg = require(\"@moonglow\")\n{code}"))
+        .unwrap();
+    let plugin = Plugin::load(&dir).unwrap();
+    let root = mg_testkit::scratch_dir("plugin-set-claim-example-project");
+    std::fs::write(root.join("moonglow.toml"), "[claims]\nfile = \"claims.2da\"\n").unwrap();
+    std::fs::write(
+        root.join("claims.2da"),
+        "2DA V2.0\n\n    Area       Builder  Status   World\n\
+         0   kz_square  ab       claimed  ****\n",
+    )
+    .unwrap();
+    let mut m = module();
+    m.project_file = mg_module::project_file::ProjectFile::read(&root);
+    let area = |a: &str| Selected::Area(a.parse().unwrap());
+    let on = Selection { selected: vec![area("kz_square"), area("kz_inn")], ..Default::default() };
+    let host = Rc::new(TestHost::default());
+    host.answers.borrow_mut().push_back(Some(Answer::Yes));
+    let outcome =
+        run_command(&plugin, "assign-world", Input { selection: on, ..input(&m) }, host.clone())
+            .unwrap();
+    assert_eq!(host.log_texts(), ["claims.2da: kz_inn has no row in the table"]);
+    assert_eq!(outcome.claims.len(), 1);
+    outcome.claims[0].write(&root.join("claims.2da")).unwrap();
+    let after = std::fs::read_to_string(root.join("claims.2da")).unwrap();
+    assert!(after.lines().nth(3).unwrap().ends_with("barovia"), "{after}");
+}
+
+/// The reference's example of `ctx.project` (API 0.13) runs: a check that
+/// finds the areas of a world (a team's own column) not merged yet, with
+/// who holds each.
+#[test]
+fn the_claims_example_runs() {
+    let reference = std::fs::read_to_string(docs().join("manual/17-plugin-api.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let section = reference.split("## `ctx.project`").nth(1).unwrap();
+    let code = section.split("```lua\n").nth(1).unwrap().split("```").next().unwrap();
+    let dir = mg_testkit::scratch_dir("plugin-claims-example");
+    std::fs::write(
+        dir.join("plugin.cfg"),
+        "[plugin]\nid = \"test.world\"\nname = \"World\"\nversion = \"1\"\napi = \"0.13\"\n\
+         license = \"MIT\"\n[check]\nid = \"unmerged-world\"\ntitle = \"Unmerged\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.luau"), format!("local mg = require(\"@moonglow\")\n{code}"))
+        .unwrap();
+    let plugin = Plugin::load(&dir).unwrap();
+    let root = mg_testkit::scratch_dir("plugin-claims-example-project");
+    std::fs::write(root.join("moonglow.toml"), "[claims]\nfile = \"claims.2da\"\n").unwrap();
+    std::fs::write(
+        root.join("claims.2da"),
+        "2DA V2.0\n\n    Area       Builder  Status   World\n\
+         0   kz_square  ab       claimed  1\n\
+         1   kz_gate    ****     merged   1\n\
+         2   kz_inn     ****     free     2\n\
+         3   kz_bridge  cd       claimed  ****\n",
+    )
+    .unwrap();
+    let mut m = module();
+    m.project_file = mg_module::project_file::ProjectFile::read(&root);
+    let found =
+        run_check(&plugin, "unmerged-world", input(&m), Rc::new(TestHost::default())).unwrap();
+    let said: Vec<String> = found.iter().map(|f| f.finding.message.clone()).collect();
+    assert_eq!(
+        said,
+        ["kz_square is in world 1, held by ab", "kz_inn is in world 2, held by nobody"]
+    );
 }

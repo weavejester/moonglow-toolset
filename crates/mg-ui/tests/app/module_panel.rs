@@ -20,6 +20,8 @@ fn chapter1(width: f32, height: f32) -> Option<Harness<'static, Moonglow>> {
     };
     let mut app = game_app(&root, None);
     app.settings.no_last_area = true;
+    // (These tests are of the well: opened out is the default.)
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     let m = CH1.get(&root, || Module::open(&root.join("data/nwm/Chapter1.nwm")).unwrap());
     app.use_module(m);
     app.log.info("Opened Chapter1.nwm");
@@ -320,6 +322,8 @@ fn the_tree_follows_an_area_tab_into_the_well() {
     let mut app = game_app(&root, None);
     app.set_render_state(rs.clone());
     app.settings.no_last_area = true;
+    // (The well's test: opened out is the default.)
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     app.open_module(&root.join("data/nwm/Chapter1.nwm"));
     let all = areas_of(&app);
     let (deep, other) = (all[90], all[40]);
@@ -395,7 +399,7 @@ fn the_tree_follows_an_area_tab_into_the_well() {
     assert_eq!(h.state().tree_area, Some(third));
 }
 
-/// A row in the well has its menu (View Area, Properties), the well
+/// A row in the well has its menu (Edit, Properties), the well
 /// scrolled down to it; and the rows at the well's top and foot, partly
 /// out of its sight, have theirs from the part in sight. Nothing in the
 /// well is dragged (an area's row and a placed object's are clicked, not
@@ -423,12 +427,14 @@ fn a_row_in_the_well_has_its_menu_and_a_blueprint_row_drags() {
         h.event(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: none });
         h.event(egui::Event::PointerButton { pos: at, button, pressed: false, modifiers: none });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while h.query_by_label("View Area").is_none() && std::time::Instant::now() < deadline {
+        // (An area's own row beside its Edit: the menu bar has an Edit.)
+        let edit = |h: &Harness<'_, Moonglow>| h.query_by_label("Edit Areas Together…").is_some();
+        while !edit(h) && std::time::Instant::now() < deadline {
             h.run_steps(1);
         }
-        // (An area's menu: View Area, and its Properties last.)
-        let open = h.query_by_label("View Area").is_some()
-            && h.query_all_by_label("Properties").count() >= 1;
+        // (An area's menu: Edit and Edit Areas Together…, and its
+        // Properties last.)
+        let open = edit(h) && h.query_all_by_label("Properties").count() >= 1;
         h.key_press(egui::Key::Escape);
         settle(h);
         open
@@ -528,6 +534,8 @@ fn an_object_selected_in_an_area_brings_its_row_into_the_well_s_view() {
     let mut app = game_app(&root, None);
     app.set_render_state(rs.clone());
     app.settings.no_last_area = true;
+    // (Fitted: opened out, the default, hides the groups under so many.)
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     app.open_module(&root.join("data/nwm/Chapter1.nwm"));
     let area = ResRef::from_str("map_m1q1a").unwrap();
     app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
@@ -593,6 +601,7 @@ pub(crate) fn n_areas(name: &str, n: usize) -> std::path::PathBuf {
 fn small(name: &str, n: usize, width: f32, height: f32) -> Harness<'static, Moonglow> {
     let mut app = app_with(Vec::new());
     app.settings.no_last_area = true;
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     app.open_module(&n_areas(name, n));
     let mut h = harness(app, width, height);
     settle(&mut h);
@@ -1064,6 +1073,8 @@ fn show_in_module_tree_from_a_tab_s_menu_reaches_into_the_well_and_below() {
     let mut app = game_app(&root, None);
     app.set_render_state(rs.clone());
     app.settings.no_last_area = true;
+    // (Fitted: opened out, the default, hides the groups under so many.)
+    app.settings.areas_height = mg_ui::AreasHeight::Fit;
     app.open_module(&root.join("data/nwm/Chapter1.nwm"));
     let all = areas_of(&app);
     let deep = all[90];
@@ -1105,9 +1116,14 @@ fn show_in_module_tree_from_a_tab_s_menu_reaches_into_the_well_and_below() {
     settle(&mut h);
     group(&h, "Areas").click();
     settle(&mut h);
+    // (Opened out, the groups under the areas hidden: shown for it.)
+    h.state_mut().settings.areas_height = mg_ui::AreasHeight::Open;
+    settle(&mut h);
+    assert!(h.get_by_label("Module Tree Rows").query_by_label_contains("Scripts (").is_none());
     fold_left_dock(&mut h);
     show_in_tree_from_tab(&mut h, &Tab::Script(script), &script.resref.to_string().to_lowercase());
     assert!(h.query_by_label("Fold the Left Dock").is_some(), "the dock unfolded");
+    assert!(!h.state().settings.areas_hidden(), "the groups shown");
     assert_eq!(h.state().tree_marked, Some(script));
     let filter = h.get(egui_kittest::kittest::by().predicate(tree_filter)).rect();
     let bottom = h.ctx.content_rect().bottom() - mg_uikit::metrics::STATUS_BAR;

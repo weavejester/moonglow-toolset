@@ -4,6 +4,7 @@
 //! type they are stored with, and fields the editor does not show are kept.
 
 use mg_uikit::Controls as _;
+use mg_uikit::scrolling::NestedScroll as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,12 +18,16 @@ use mg_rules::Choice;
 
 use crate::dialogs::FileKind;
 use crate::model_view::Pictured;
+use crate::project_fields::{self as fields, FieldShown};
 use crate::text::{decode, encode, with_edited_text};
 use crate::widgets::{FieldTarget, LocStringEdit, VarTableEdit, commit_number, resref_field};
 use crate::{Action, Moonglow, Tab};
+use mg_module::project_file::FieldRule;
+use std::borrow::Cow;
 
 mod creature;
-pub(crate) use creature::{with_a_body, with_its_portrait};
+pub(crate) use creature::{item_blueprint, with_a_body, with_its_portrait};
+pub use inventory::{COLUMN_STRIP, CONTENTS_LEAST, PALETTE_COLUMN, STACKS_UNDER};
 mod creature_lists;
 mod door;
 pub(crate) mod encounter;
@@ -32,7 +37,9 @@ mod inventory_together;
 mod item;
 pub(crate) mod picker;
 mod placeable;
+pub(crate) mod project_vars;
 mod replacements;
+mod scale;
 pub(crate) mod situated;
 mod sound;
 pub(crate) mod store;
@@ -741,7 +748,7 @@ fn model_picture(
 }
 
 /// An item's inventory icon and picture as `item` (its fields) makes them
-/// look, on a woman where `female` (armor and cloaks). (The icon tells
+/// look, on `wearer`'s body (armor and cloaks). (The icon tells
 /// apart what the model may not: the game's rings and amulets have none of
 /// their own, and lie as a bag.)
 ///
@@ -752,19 +759,26 @@ pub(super) fn item_part_picture(
     app: &mut Moonglow,
     ui: &mut Ui,
     item: &mg_gff::Struct,
-    female: bool,
+    wearer: mg_preview::Wearer,
     pieces: Option<&'static [&'static str]>,
 ) {
-    let key = app.thumbnails.item(item, female);
+    let key = app.thumbnails.item(item, wearer);
     let made = app.thumbnails.get(key);
     let alone = pieces.map(|p| {
-        let key = app.thumbnails.item_part(item, female, Some(p));
+        let key = app.thumbnails.item_part(item, wearer, Some(p));
         app.thumbnails.get(key)
     });
-    let icon = app.loader().map(|mut l| l.item_icon_on(ui.ctx(), item, female)).unwrap_or_default();
+    let icon =
+        app.loader().map(|mut l| l.item_icon_on(ui.ctx(), item, wearer.female)).unwrap_or_default();
     ui.horizontal_top(|ui| {
         if !icon.is_empty() {
-            crate::images::stacked_drawn(ui, &icon, (1.5, PICTURE_SIDE), "Icon");
+            crate::images::stacked_drawn(
+                ui,
+                &icon,
+                (1.5, PICTURE_SIDE),
+                "Icon",
+                egui::Sense::click(),
+            );
         }
         picture(ui, made);
         if let Some(alone) = alone {
@@ -854,6 +868,10 @@ pub(crate) struct Form<'a> {
     /// the journal): where its tab brings the Preview panel, its Preview
     /// button shows that (M4's U11).
     pub own_tab: bool,
+    /// What the project hides that the page drawn asked for (fields,
+    /// columns, sections; pages under the first), by Moonglow's names, for
+    /// its note (`project_fields::hidden_note`).
+    pub hidden: Vec<fields::Hidden>,
 }
 
 /// What a form's list pages asked of several objects edited together
@@ -872,14 +890,26 @@ pub(crate) struct Together {
 /// The right-hand side of a page beside a palette: it scrolls (sideways
 /// too, in a narrow window) and keeps a gutter on its right, clear of the
 /// scroll bar, so its last column is never cut off.
-pub(crate) fn side_panel<R>(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui) -> R) -> R {
+/// `height`: the scroll's height (inside another, a scroll would take the
+/// room left under it, down to egui's 64), else the room it is given.
+pub(crate) fn side_panel<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    height: Option<f32>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut area = egui::ScrollArea::both().id_salt(id);
+    if let Some(height) = height {
+        area = area.max_height(height).min_scrolled_height(height);
+    }
+    area.show_nested_both(ui, |ui| side_gutter(ui, add)).inner
+}
+
+/// `add` with [`side_panel`]'s gutter on its right, clear of the scroll
+/// bar of a scroll it is in.
+pub(crate) fn side_gutter<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let gutter = egui::Margin { right: 14, ..Default::default() };
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(gutter).show(ui, |ui| ui.vertical(add).inner).inner
-        })
-        .inner
+    egui::Frame::NONE.inner_margin(gutter).show(ui, |ui| ui.vertical(add).inner).inner
 }
 
 /// A value of an integer field, of the type the field has (else `default`).
@@ -1070,23 +1100,39 @@ impl Form<'_> {
 
     /// An Appearance list's rows (`choices`, of an object of `kind`), each
     /// with no model to draw marked so after its name
-    /// ([`mg_rules::GameData::appearance_choices`]).
+    /// ([`mg_rules::GameData::appearance_choices`]); those whose row has no
+    /// model left out while the Appearance Gallery's Hide rows with no
+    /// model is on, the object's own appearance kept
+    /// ([`crate::appearance_gallery::shown_rows`]). A door's list is
+    /// doortypes.2da's, whose row 0 (the generic door) is never left out.
     pub(crate) fn appearance_rows(
         &self,
         ctx: &egui::Context,
         kind: mg_rules::ObjectKind,
         choices: &std::sync::Arc<Vec<Choice>>,
     ) -> std::sync::Arc<Vec<Choice>> {
-        match self.app.game.as_deref() {
-            Some(game) => kept_for(
-                ctx,
-                egui::Id::unique(("appearance-rows", kind)),
-                choices,
-                &self.app.load_order,
-                || game.appearance_choices(kind, choices),
-            ),
-            None => choices.clone(),
-        }
+        let Some(game) = self.app.game.as_deref() else { return choices.clone() };
+        let marked = kept_for(
+            ctx,
+            egui::Id::unique(("appearance-rows", kind)),
+            choices,
+            &self.app.load_order,
+            || game.appearance_choices(kind, choices),
+        );
+        let field = match kind {
+            mg_rules::ObjectKind::Creature => "Appearance_Type",
+            _ => "Appearance",
+        };
+        let object = |row: usize| {
+            let generic = kind == mg_rules::ObjectKind::Door && row == 0;
+            let mut object = Struct::new(0);
+            object.set(field, Value::Int(row as i32));
+            (!generic).then_some((kind, object))
+        };
+        let kept = [Some(self.int(field)), None];
+        let ids =
+            (egui::Id::unique(("appearance-rows-without", kind)), self.id("appearance-shown"));
+        crate::appearance_gallery::shown_rows(self.app, ctx, ids, &marked, kept, object).0
     }
 
     /// An item's Properties, from the inventory that holds it (item `index`
@@ -1399,6 +1445,142 @@ impl Form<'_> {
         instance_type(&self.path).unwrap_or(self.key.restype)
     }
 
+    /// What the project's `[fields.<type>]` says of the field `label` of
+    /// this door, placeable or creature (`mg_module::project_file::FieldRules`).
+    pub(crate) fn field_rule(&self, label: &str) -> Option<FieldRule> {
+        let ws = self.app.ws.as_ref()?;
+        let fields = &ws.module.project_file.fields;
+        if fields.is_empty() {
+            return None;
+        }
+        fields.get(self.restype(), label).cloned()
+    }
+
+    /// The name of the field `label`: the project's, or `text`.
+    pub(crate) fn field_name<'t>(&self, text: &'t str, label: &str) -> Cow<'t, str> {
+        match self.field_rule(label).and_then(|r| r.label) {
+            Some(name) => Cow::Owned(name),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    /// The field `label`, named `text` by Moonglow, as the project shows
+    /// it: its name, or none where the project hides it (then said in the
+    /// page's note, [`fields::hidden_note`]).
+    pub(crate) fn field(&mut self, text: &str, label: &str) -> Option<FieldShown> {
+        self.shown_as(fields::HiddenKind::Field, text, label)
+    }
+
+    /// The list column `path` ("ClassList/ClassLevel"), named `text` by
+    /// Moonglow, as the project shows it: none where it hides it.
+    pub(crate) fn column(&mut self, text: &str, path: &str) -> Option<FieldShown> {
+        self.shown_as(fields::HiddenKind::Column, text, path)
+    }
+
+    /// The column `path` the project cannot hide (`project_file::kept_shown`):
+    /// its name and tip.
+    pub(crate) fn column_kept(&mut self, text: &str, path: &str) -> FieldShown {
+        self.column(text, path).unwrap_or_else(|| FieldShown {
+            name: text.to_string(),
+            tip: None,
+            renamed: false,
+        })
+    }
+
+    /// The section of the list or struct `label`, titled `text` by
+    /// Moonglow, as the project shows it: none where it hides it.
+    pub(crate) fn section_shown(&mut self, text: &str, label: &str) -> Option<FieldShown> {
+        self.shown_as(fields::HiddenKind::Section, text, label)
+    }
+
+    /// The section heading of the list or struct `label` (the project's
+    /// title, with its tip): whether it is shown.
+    pub(crate) fn list_heading(&mut self, ui: &mut Ui, text: &str, label: &str) -> bool {
+        let Some(shown) = self.section_shown(text, label) else { return false };
+        shown.heading(ui);
+        true
+    }
+
+    /// A key of `[fields]` this form has, though not drawn here (a placed
+    /// creature's Scale on its blueprint): recorded as one the forms draw.
+    pub(crate) fn known(&self, label: &str) {
+        let restype = self.restype();
+        if !mg_module::project_file::known_fields(restype).is_empty() {
+            fields::drawn(restype, label);
+        }
+    }
+
+    /// What the project shows of `label` (a field, column, section, or row
+    /// of several fields), named `text` by Moonglow: its name and tip; none
+    /// where the project hides it (then said in the page's note as a
+    /// `kind`, [`fields::hidden_note`]).
+    fn shown_as(
+        &mut self,
+        kind: fields::HiddenKind,
+        text: &str,
+        label: &str,
+    ) -> Option<FieldShown> {
+        // (A row of the door's, placeable's or creature's: one of the
+        // fields `[fields]` can name, `project_fields::drawn`.)
+        self.known(label);
+        let rule = self.field_rule(label).unwrap_or_default();
+        if rule.hidden {
+            if !self.hidden.iter().any(|h| h.name == text && h.kind == kind) {
+                self.hidden.push(fields::Hidden { kind, name: text.to_string() });
+            }
+            return None;
+        }
+        let renamed = rule.label.is_some();
+        let name = rule.label.unwrap_or_else(|| text.to_string());
+        Some(FieldShown { name, tip: rule.tooltip, renamed })
+    }
+
+    /// A form grid's row of the field `label`: its name (the project's,
+    /// with its tip), what `add` draws with that name, and the row's end;
+    /// nothing where the project hides it.
+    pub(crate) fn row(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        label: &str,
+        add: impl FnOnce(&mut Self, &mut Ui, &str),
+    ) {
+        let Some(shown) = self.field(text, label) else { return };
+        shown.label(ui);
+        add(self, ui, &shown.name);
+        ui.end_row();
+    }
+
+    /// Whether any of `fields` (Moonglow's name, GFF label) is shown: a
+    /// section whose fields the project hides is left out.
+    pub(crate) fn any_shown(&mut self, fields: &[(&str, &str)]) -> bool {
+        let shown: Vec<bool> = fields.iter().map(|(t, l)| self.field(t, l).is_some()).collect();
+        shown.contains(&true)
+    }
+
+    /// A form grid's row of a checkbox (an empty label cell): the value,
+    /// as stored where the project hides it.
+    pub(crate) fn check_row(&mut self, ui: &mut Ui, text: &str, label: &str) -> bool {
+        self.check_row_if(ui, true, text, label)
+    }
+
+    /// [`check_row`](Self::check_row) that can be ticked only where `enabled`.
+    pub(crate) fn check_row_if(
+        &mut self,
+        ui: &mut Ui,
+        enabled: bool,
+        text: &str,
+        label: &str,
+    ) -> bool {
+        if self.field_rule(label).is_some_and(|r| r.hidden) {
+            return self.check_if(ui, enabled, text, label);
+        }
+        crate::widgets::field_label(ui, "");
+        let v = self.check_if(ui, enabled, text, label);
+        ui.end_row();
+        v
+    }
+
     /// Sets a field (one undoable command named `what`).
     pub(crate) fn set(&mut self, what: &str, label: &str, value: Value) {
         self.set_opt(what, label, Some(value));
@@ -1420,6 +1602,8 @@ impl Form<'_> {
 
     /// The command that sets a field, or removes it.
     fn setting(&self, what: &str, label: &str, value: Option<Value>) -> Command {
+        // (Named as the project names the field: Undo says it so.)
+        let what = self.field_name(what, label);
         let edits = self
             .targets()
             .map(|(key, path)| Edit::SetField {
@@ -1567,12 +1751,8 @@ impl Form<'_> {
     /// A blueprint page's first rows in its grid: Name (the localized
     /// name in `name`) and Tag.
     pub(crate) fn name_and_tag(&mut self, ui: &mut Ui, name: &str) {
-        crate::widgets::field_label(ui, "Name");
-        self.locstring(ui, "Name", name);
-        ui.end_row();
-        crate::widgets::field_label(ui, "Tag");
-        self.tag(ui, "Tag", "Tag");
-        ui.end_row();
+        self.row(ui, "Name", name, |f, ui, shown| f.locstring(ui, shown, name));
+        self.row(ui, "Tag", "Tag", |f, ui, shown| f.tag(ui, shown, "Tag"));
     }
 
     /// A multi-line text field (`CExoString`), line ends kept.
@@ -1868,6 +2048,8 @@ impl Form<'_> {
 
     /// Sets several fields in one command.
     pub(crate) fn set_fields(&mut self, what: &str, fields: Vec<(&str, Value)>) {
+        // (`what` is the name already resolved: a row passes its project
+        // name, a preset such as Alignment its own.)
         let edits = self
             .targets()
             .flat_map(|(key, path)| {
@@ -2090,11 +2272,18 @@ impl Form<'_> {
     /// scope of its own: a scope in a form's grid cell stood its row 47
     /// to 51 points from the next, U30's #2.)
     pub(crate) fn check_if(&mut self, ui: &mut Ui, enabled: bool, text: &str, label: &str) -> bool {
-        self.mark_mixed(ui, label);
         let current = self.int(label) != 0;
+        let Some(shown) = self.field(text, label) else { return current };
+        self.mark_mixed(ui, label);
         let mut v = current;
-        if ui.add_enabled(enabled, mg_uikit::controls::Checkbox::new(&mut v, text)).changed() {
-            self.set_int(text, label, i64::from(v), FieldType::Byte);
+        let r =
+            ui.add_enabled(enabled, mg_uikit::controls::Checkbox::new(&mut v, shown.name.as_str()));
+        let r = match &shown.tip {
+            Some(tip) => r.on_hover_text(tip),
+            None => r,
+        };
+        if r.changed() {
+            self.set_int(&shown.name, label, i64::from(v), FieldType::Byte);
         }
         v
     }
@@ -2110,10 +2299,12 @@ impl Form<'_> {
         label: &str,
         gone: &[&str],
     ) -> bool {
-        self.mark_mixed(ui, label);
         let current = self.int(label) != 0;
+        let Some(shown) = self.field(text, label) else { return current };
+        self.mark_mixed(ui, label);
         let mut v = current;
-        if !ui.check_box(&mut v, text).changed() {
+        let r = shown.tipped(ui.check_box(&mut v, shown.name.as_str()));
+        if !r.changed() {
             return v;
         }
         let default = self.schema_type(label).unwrap_or(FieldType::Byte);
@@ -2218,9 +2409,10 @@ impl Form<'_> {
         }
     }
 
-    /// A PLT colour (0–175) picked from a palette's swatches (Aurora's
-    /// colour chooser; `palette` as `pal_cloth01`); the game is given, as
-    /// the pages that show one have lent it out.
+    /// A PLT colour picked from a palette's swatches (Aurora's colour
+    /// chooser; `palette` as `pal_cloth01`), one the list lacks (past the
+    /// palette's last row) shown as its number and kept; the game is
+    /// given, as the pages that show one have lent it out.
     pub(crate) fn palette_color(
         &mut self,
         ui: &mut Ui,
@@ -2230,15 +2422,16 @@ impl Form<'_> {
         palette: &'static str,
     ) {
         self.mark_mixed(ui, label);
-        let current = self.int(label).clamp(0, 175) as u8;
-        let pick = self.palette_pick(ui, game, what, label, palette, current, None);
+        let current = self.int(label).clamp(0, 255) as u8;
+        let pick = self.palette_pick(ui, game, what, label, (palette, 255), current, None);
         if let Some(v) = pick.filter(|&v| v != current) {
             self.set_int(what, label, i64::from(v), FieldType::Byte);
         }
     }
 
     /// [`Form::palette_color`]'s chooser alone, showing colour `current`
-    /// (with `text` in place of its number): the colour picked.
+    /// (with `text` in place of its number) among a palette's, none past
+    /// the number beside it: the colour picked.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn palette_pick(
         &mut self,
@@ -2246,7 +2439,7 @@ impl Form<'_> {
         game: &mg_rules::GameData,
         what: &str,
         label: &str,
-        palette: &'static str,
+        (palette, last): (&'static str, u8),
         current: u8,
         text: Option<&str>,
     ) -> Option<u8> {
@@ -2261,17 +2454,17 @@ impl Form<'_> {
             l.palette(palette)
         };
         let id = ("palette-color", self.id(label));
-        crate::widgets::palette_color(ui, id, pal.as_deref(), what, current, text)
+        crate::widgets::palette_color_to(ui, id, last, pal.as_deref(), what, current, text)
     }
 
     /// A choice among 2DA rows (the field holds the row; `default` is its
     /// type when the blueprint lacks it). Long lists get a filter.
-    pub(crate) fn choice(
+    pub(crate) fn choice<'c>(
         &mut self,
         ui: &mut Ui,
         what: &str,
         label: &str,
-        choices: &[Choice],
+        choices: impl Into<crate::widgets::ChoiceRows<'c>>,
         default: FieldType,
     ) {
         self.mark_mixed(ui, label);
@@ -2280,18 +2473,23 @@ impl Form<'_> {
 
     /// A creature's or a placeable's appearance: [`choice`](Self::choice),
     /// with each appearance's picture beside the row the pointer rests on.
-    pub(crate) fn appearance_choice(
+    pub(crate) fn appearance_choice<'c>(
         &mut self,
         ui: &mut Ui,
         label: &str,
-        choices: &[Choice],
+        choices: impl Into<crate::widgets::ChoiceRows<'c>>,
         default: FieldType,
         creature: bool,
     ) {
         self.mark_mixed(ui, label);
+        let choices = choices.into();
         if creature {
-            let dressed = self.app.thumbnails.creature(&self.root);
+            let revision = self.app.ws.as_ref().map(|ws| ws.revision());
+            let at = (self.key, self.path.clone());
+            let (dressed, fields) =
+                crate::model_view::Thumbnails::creature_of_form(ui.ctx(), at, revision, &self.root);
             let mut show = move |app: &mut Moonglow, ui: &mut Ui, row| {
+                app.thumbnails.keep_creature(dressed, &fields);
                 creature_picture(app, ui, dressed, row);
             };
             self.choice_shown(ui, "Appearance", label, choices, default, Some(&mut show));
@@ -2303,11 +2501,11 @@ impl Form<'_> {
 
     /// [`choice`](Self::choice), with what `about` shows of a row (its
     /// picture) beside the row the pointer rests on.
-    pub(crate) fn pictured_choice(
+    pub(crate) fn pictured_choice<'c>(
         &mut self,
         ui: &mut Ui,
         (what, label): (&str, &str),
-        choices: &[Choice],
+        choices: impl Into<crate::widgets::ChoiceRows<'c>>,
         default: FieldType,
         about: Shown<'_>,
     ) {
@@ -2317,7 +2515,11 @@ impl Form<'_> {
 
     /// The loading screen (a loadscreens.2da row): its picture shows under
     /// the choice, and each one's on the row the pointer rests on.
-    pub(crate) fn load_screen(&mut self, ui: &mut Ui, choices: &[Choice]) {
+    pub(crate) fn load_screen<'c>(
+        &mut self,
+        ui: &mut Ui,
+        choices: impl Into<crate::widgets::ChoiceRows<'c>>,
+    ) {
         self.mark_mixed(ui, "LoadScreenID");
         ui.vertical(|ui| {
             self.choice_shown(
@@ -2337,15 +2539,16 @@ impl Form<'_> {
 
     /// [`choice`](Self::choice), with what `about` shows of a row beside
     /// the one the pointer rests on.
-    fn choice_shown(
+    fn choice_shown<'c>(
         &mut self,
         ui: &mut Ui,
         what: &str,
         label: &str,
-        choices: &[Choice],
+        choices: impl Into<crate::widgets::ChoiceRows<'c>>,
         default: FieldType,
         about: Option<Shown<'_>>,
     ) {
+        let choices: crate::widgets::ChoiceRows<'c> = choices.into();
         let current = self.int(label);
         let id = self.id(label);
         let app = &mut *self.app;
@@ -2359,27 +2562,36 @@ impl Form<'_> {
         }
     }
 
-    /// A script field: name, picker and Edit.
+    /// A script field ([`crate::script_field`]): the name with its drop
+    /// list, Select Resource and Edit (with the field empty, an untitled
+    /// script whose Save fills it, on every object edited together).
     pub(crate) fn script(&mut self, ui: &mut Ui, what: &str, label: &str) {
         self.mark_mixed(ui, label);
-        let types = [ResType::NSS, ResType::NCS];
         let what = format!("{what} script");
         let current = self.root.resref(label).unwrap_or(ResRef::EMPTY);
         let yield_to = resref_beside_buttons(ui);
-        ui.horizontal(|ui| {
-            let id = self.id(label);
-            let picked = crate::widgets::with_resref_width(ui, yield_to, |ui| {
-                resref_field(self.app, ui, id, current, &what, &types)
-            });
-            if let Some(v) = picked {
-                self.set(&what, label, Value::resref(v));
+        let id = self.id(label);
+        let field = ui
+            .horizontal(|ui| {
+                let field = crate::widgets::with_resref_width(ui, yield_to, |ui| {
+                    crate::script_field::script_field(self.app, ui, id, current)
+                });
+                if let Some(v) = field.picked {
+                    self.set(&what, label, Value::resref(v));
+                }
+                self.hold_resref(ui, &what, label, current);
+                field
+            })
+            .inner;
+        match field.edit {
+            Some(name) if name.is_empty() => {
+                let targets = self.targets().map(|(k, p)| (k, p.clone())).collect();
+                let fill = crate::script_field::Fill::new(self.app, &what, label, targets);
+                self.app.open_untitled_script(Some(fill), false);
             }
-            self.hold_resref(ui, &what, label, current);
-            let field = self.id(label);
-            if let Some(name) = crate::widgets::edit_script_button(self.app, ui, field, current) {
-                self.app.actions.push(Action::EditScript { name, condition: false });
-            }
-        });
+            Some(name) => self.app.actions.push(Action::EditScript { name, condition: false }),
+            None => {}
+        }
     }
 
     /// Load Script Set and Save Script Set (`.ini`, `mg_module::script_set`)
@@ -2423,6 +2635,10 @@ impl Form<'_> {
             let set = script_set::read(&text);
             let mut fields = Vec::new();
             for (key, field) in &keyed {
+                // (A field the project hides keeps its value.)
+                if self.field_rule(field).is_some_and(|r| r.hidden) {
+                    continue;
+                }
                 let name = set.get(key).map_or("", String::as_str);
                 match ResRef::from_str(name) {
                     Ok(r) => fields.push((*field, Value::resref(r))),
@@ -2583,6 +2799,8 @@ impl Form<'_> {
     /// The Variables page: the list in place ([`crate::widgets::variables_page`]),
     /// read-only for an object of a read-only area.
     pub(crate) fn variables_page(&mut self, ui: &mut Ui) {
+        // (The page is the list, titled by the project's name for it.)
+        self.known("VarTable");
         self.mark_mixed(ui, "VarTable");
         let locked =
             crate::claims::area_of(&self.key).and_then(|a| crate::claims::read_only(self.app, a));
@@ -2786,6 +3004,20 @@ fn held_item_at(path: &GffPath) -> Option<usize> {
         matches!(step, mg_edit::Step::Item(list, _) if HELD_LISTS.contains(&list.as_str()))
     })
     .map(|i| i + 2)
+}
+
+/// Of a Properties form's `pages`, those the project shows (a door's,
+/// placeable's, or creature's: `project_fields::shown_pages`), their
+/// titles, and the titles of those it hides.
+pub(crate) fn project_pages(
+    app: &Moonglow,
+    restype: ResType,
+    pages: &[&'static str],
+) -> (Vec<&'static str>, Vec<String>, Vec<String>) {
+    match app.ws.as_ref().map(|ws| &ws.module.project_file.fields) {
+        Some(rules) if !rules.is_empty() => fields::shown_pages(rules, restype, pages),
+        _ => (pages.to_vec(), pages.iter().map(|p| p.to_string()).collect(), Vec::new()),
+    }
 }
 
 /// The pages of a placed object's Properties: its blueprint's, less the
@@ -3110,6 +3342,10 @@ pub(crate) fn edit_many(
     // Multi-selection edits all targets' lists together.
     let pages: Vec<&str> =
         if path.0.is_empty() { pages(restype).to_vec() } else { instance_pages(restype) };
+    let pages = project_vars::with_page(app, pages, project_vars::owner_of(restype));
+    let (pages, titles, hidden_pages) = project_pages(app, restype, &pages);
+    let (pages, titles) =
+        crate::plugin_pages::with_titled_pages(app, pages, titles, restype, &path);
     let page_key = (key, path.clone());
     let asked = app.blueprint_pages.get(&page_key).copied();
     let page = asked.or_else(|| app.open_tabs.page(&tab, &pages)).unwrap_or(pages[0]);
@@ -3118,8 +3354,16 @@ pub(crate) fn edit_many(
     // `blueprint_pages` keeps the page at the top, and a page put there
     // from elsewhere, Inventory… or a test, is brought to the top.)
     let id = window_state_id(app, key, &path, "pages");
-    let mut listed = crate::form_pages::list(ui, id, mg_uikit::pages::PAGES, &pages, &mut top);
-    let all = AllPages { id, pages: &pages, top: &mut top, bring: listed.chosen, panel: false };
+    let mut listed =
+        crate::form_pages::list_titled(ui, id, mg_uikit::pages::PAGES, &pages, &titles, &mut top);
+    let all = AllPages {
+        id,
+        pages: &pages,
+        titles: &titles,
+        top: &mut top,
+        bring: listed.chosen,
+        panel: false,
+    };
     let shown = FormShown {
         key,
         path,
@@ -3130,6 +3374,7 @@ pub(crate) fn edit_many(
         held,
         is_viewed,
         heading: None,
+        hidden_pages,
         all: Some(all),
     };
     let pending = form_ui(app, &mut listed.body, shown);
@@ -3203,6 +3448,9 @@ fn kind_name(t: ResType) -> &'static str {
 pub(crate) struct AllPages<'p> {
     pub id: egui::Id,
     pub pages: &'p [&'static str],
+    /// The pages' titles: the project's names for their lists
+    /// (`project_fields::shown_pages`), else the pages' own.
+    pub titles: &'p [String],
     pub top: &'p mut usize,
     pub bring: bool,
     pub panel: bool,
@@ -3309,6 +3557,8 @@ pub(crate) struct FormShown<'p> {
     pub held: Option<String>,
     pub is_viewed: bool,
     pub heading: Option<(&'p str, Option<String>)>,
+    /// The titles of the pages the project hides, said under the first.
+    pub hidden_pages: Vec<String>,
     /// Every page on one scroll (the window's), not `page` alone (the
     /// Properties panel's).
     pub all: Option<AllPages<'p>>,
@@ -3321,7 +3571,23 @@ pub(crate) struct FormShown<'p> {
 /// a change only the first would take dropped. Returns where the page's
 /// actions began in `app.actions` (what a window notes for its Cancel).
 pub(crate) fn form_ui(app: &mut Moonglow, ui: &mut Ui, shown: FormShown<'_>) -> usize {
-    let FormShown { key, path, also, root, restype, page, held, is_viewed, heading, all } = shown;
+    let FormShown {
+        key,
+        path,
+        also,
+        root,
+        restype,
+        page,
+        held,
+        is_viewed,
+        heading,
+        hidden_pages,
+        all,
+    } = shown;
+    let hidden_pages: Vec<fields::Hidden> = hidden_pages
+        .into_iter()
+        .map(|name| fields::Hidden { kind: fields::HiddenKind::Page, name })
+        .collect();
     let several = !also.is_empty();
     let viewed = is_viewed || held.is_some();
     let refused_id = egui::Id::unique(("view-refused", key));
@@ -3391,7 +3657,16 @@ pub(crate) fn form_ui(app: &mut Moonglow, ui: &mut Ui, shown: FormShown<'_>) -> 
     // (A window's own pages, not the panel's on one scroll.)
     let window = all.as_ref().is_some_and(|a| !a.panel);
     let own_tab = window;
-    let mut form = Form { app, key, path, also, root, together: Default::default(), own_tab };
+    let mut form = Form {
+        app,
+        key,
+        path,
+        also,
+        root,
+        together: Default::default(),
+        own_tab,
+        hidden: Vec::new(),
+    };
     // (Sideways too: the window fits its pane, `TabViewer::scroll_bars`;
     // in a narrow room, the panel's, down alone, its rows fitting it.)
     // (The Properties panel's always: it has no sideways scroll, at any
@@ -3420,19 +3695,22 @@ pub(crate) fn form_ui(app: &mut Moonglow, ui: &mut Ui, shown: FormShown<'_>) -> 
                         d.insert_temp(egui::Id::unique(PANEL_PAGE_ID), (*title).to_string());
                     });
                 }
+                form.hidden.extend(hidden_pages.iter().cloned());
                 read_only_if(ui, viewed, |ui| page_ui(&mut form, ui, restype, page));
+                fields::hidden_note(ui, &std::mem::take(&mut form.hidden));
                 ui.data_mut(|d| d.remove::<String>(egui::Id::unique(PANEL_PAGE_ID)));
                 ui.add_space(12.0);
             });
         }
         // (The window's: every page on one scroll, drawn where in sight.)
-        Some(AllPages { id, pages, top, bring, panel }) => {
+        Some(AllPages { id, pages, titles, top, bring, panel }) => {
             let columns = match panel {
                 true => 1,
                 false => crate::form_pages::page_columns(ui.available_width()),
             };
             let scroll =
-                crate::form_pages::scroll(id, pages, !narrow, bring, columns).headings(panel);
+                crate::form_pages::scroll_titled(id, pages, titles, !narrow, bring, columns)
+                    .headings(panel);
             // (The panel's one object's place under its first page's
             // heading, as WideArea draws it under Basic.)
             let readout = heading.and_then(|(_, r)| r).filter(|_| panel);
@@ -3447,10 +3725,14 @@ pub(crate) fn form_ui(app: &mut Moonglow, ui: &mut Ui, shown: FormShown<'_>) -> 
                 }
                 if panel {
                     ui.data_mut(|d| {
-                        d.insert_temp(egui::Id::unique(PANEL_PAGE_ID), pages[i].to_string());
+                        d.insert_temp(egui::Id::unique(PANEL_PAGE_ID), titles[i].clone());
                     });
                 }
+                if i == 0 {
+                    form.hidden.extend(hidden_pages.iter().cloned());
+                }
                 read_only_if(ui, viewed, |ui| page_ui(&mut form, ui, restype, pages[i]));
+                fields::hidden_note(ui, &std::mem::take(&mut form.hidden));
                 if panel {
                     ui.data_mut(|d| d.remove::<String>(egui::Id::unique(PANEL_PAGE_ID)));
                 }
@@ -3521,6 +3803,16 @@ fn page_ui(form: &mut Form<'_>, ui: &mut Ui, restype: ResType, page: &str) {
     match restype {
         // (Every kind's, drawn alike.)
         _ if page == "Variables" => form.variables_page(ui),
+        _ if page == project_vars::PAGE => {
+            if let Some(owner) = project_vars::owner_of(restype) {
+                let target = form.target("VarTable");
+                form.project_variables(ui, target, owner);
+            }
+        }
+        _ if let Some(p) = crate::plugin_pages::named(form.app, restype, &form.path, page) => {
+            let on = form.targets().map(|(k, p)| crate::plugins::selected_at(k, p)).collect();
+            crate::plugin_pages::page_ui(form.app, ui, &p, on);
+        }
         ResType::UTW => waypoint::page(form, ui, page),
         ResType::UTS => sound::page(form, ui, page),
         ResType::UTT => trigger::page(form, ui, page),
@@ -3875,6 +4167,7 @@ mod tests {
                     root: root.clone(),
                     together: Together::default(),
                     own_tab: true,
+                    hidden: Vec::new(),
                 };
                 draw(&mut form, ui);
             });
@@ -3891,6 +4184,7 @@ mod tests {
                     root: root.clone(),
                     together: Together::default(),
                     own_tab: true,
+                    hidden: Vec::new(),
                 };
                 draw(&mut form, ui);
             });

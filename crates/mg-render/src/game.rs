@@ -410,6 +410,22 @@ impl Plan {
         let own = own.into_iter().map(|(m, k)| (Own::of(&m, &k), m, k)).collect();
         Plan { size: block.size, members, material, own }
     }
+
+    /// The bytes a draw of `n` bones fills of a bones block that holds
+    /// `m_bones` alone (`mat4`s from its start): the first `n` of them
+    /// (no more than the array holds); `None` for a block of any other
+    /// layout, all of which a draw fills.
+    fn bones_filled(&self, n: usize) -> Option<u32> {
+        match self.members.as_slice() {
+            [(m, Key::Bones)]
+                if m.offset == 0 && m.stride == 64 && m.ty == ValueType::Matrix(4, 4) =>
+            {
+                let count = m.count.unwrap_or(1) as usize;
+                Some((n.min(count) as u32 * 64).min(self.size))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a frame's draws share.
@@ -507,6 +523,11 @@ pub(crate) struct DrawValues<'a> {
     pub(crate) blend_mode: i32,
     /// A particle's `particleSoftness` (0: no fade).
     pub(crate) particle_softness: f32,
+    /// What its `bones` are made of, a skinned draw's: its pose's and its
+    /// mesh's addresses. Draws of one pose and one mesh in a frame (grass
+    /// of a tile turned alike, a crowd posed alike) have the same bones,
+    /// and share them ([`GameShaders::push`]); `None`: its own.
+    pub(crate) skin: Option<(usize, usize)>,
 }
 
 impl DrawValues<'_> {
@@ -1198,6 +1219,11 @@ impl GamePass {
         )
     }
 
+    /// The pass's depth test ([`crate::renderer::depth_compare`]).
+    fn depth_compare(self) -> wgpu::CompareFunction {
+        crate::renderer::depth_compare(self == GamePass::Sky)
+    }
+
     /// Whether its faces are drawn from behind whatever the material says.
     fn both_sides(self) -> bool {
         matches!(self, GamePass::Sky | GamePass::Particles(_))
@@ -1250,6 +1276,14 @@ fn text_hash(a: &Result<mg_shader::Assembled, String>) -> u64 {
 }
 
 impl PipelineKey {
+    /// What the pipeline is, for the order of its draws ([`Content`]): the
+    /// key's line. Not its programs' texts, which the line names: they hold
+    /// the preamble, so a game's patch would swap which of two touching
+    /// meshes wins.
+    pub(crate) fn content(&self) -> u64 {
+        Content::new().text(&self.line()).value()
+    }
+
     /// The key as a line of text (`vs fs pass` and its four switches as
     /// 0 or 1: `NO_DISCARD`, skinned, tangents, two-sided), as a module's
     /// pipelines are kept between sessions ([`PipelineKey::from_line`]).
@@ -1324,6 +1358,9 @@ impl PipelineKey {
 #[derive(Debug)]
 pub(crate) struct GamePipeline {
     id: u32,
+    /// Its key's content ([`PipelineKey::content`]): the order its draws
+    /// are drawn in.
+    content: u64,
     /// Its values' number: the same for every pipeline of the same
     /// programs (a see-through mesh's two parts share their values).
     values: u32,
@@ -1475,29 +1512,81 @@ impl GameDraw<'_> {
     pub(crate) fn pipeline_id(&self) -> u32 {
         self.pipeline.id
     }
+}
 
-    /// What its draws are best kept together by: the pipeline, the
-    /// material, then the mesh (one bound for all its draws in a row, as
-    /// instances of one draw), a mesh by `first`, the place of its first
-    /// draw among the frame's ([`sort`]).
-    pub(crate) fn order(&self, first: u32) -> (u32, u32, u32) {
-        (self.pipeline.id, self.material, first)
+/// What [`sort`] orders.
+pub(crate) trait Sorted {
+    /// What it draws, as a number of its own among the frame's.
+    fn geometry(&self) -> usize;
+    /// Its pipeline's and its material's content ([`Content`]);
+    /// `materials` by the material's place.
+    fn content(&self, materials: &[u64]) -> (u64, u64);
+}
+
+impl Sorted for GameDraw<'_> {
+    fn geometry(&self) -> usize {
+        self.geometry.id()
+    }
+
+    fn content(&self, materials: &[u64]) -> (u64, u64) {
+        (self.pipeline.content, materials[self.material as usize])
+    }
+}
+
+/// The hash of what is drawn that the order of draws goes by ([`sort`]):
+/// 64-bit FNV-1a over bytes written out here, so that its values are the
+/// same in each renderer, process and run, on every platform and with
+/// every compiler (the std's hashers promise no algorithm: a new one would
+/// swap which of two touching meshes wins). Nothing is found by it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Content(mg_core::fnv::Fnv1a);
+
+impl Content {
+    pub(crate) fn new() -> Content {
+        Content(mg_core::fnv::Fnv1a::new())
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> Content {
+        self.0.write(bytes);
+        self
+    }
+
+    /// A number, as eight bytes, the lowest first.
+    pub(crate) fn number(self, n: u64) -> Content {
+        self.bytes(&n.to_le_bytes())
+    }
+
+    /// A text: its length, then its bytes as they are.
+    pub(crate) fn text(self, s: &str) -> Content {
+        self.number(s.len() as u64).bytes(s.as_bytes())
+    }
+
+    pub(crate) fn value(self) -> u64 {
+        self.0.finish()
     }
 }
 
 /// `draws` in the order they are drawn: by `rank` (which comes first),
-/// then [`GameDraw::order`]. Draws of one pipeline and material keep the
-/// order of their meshes' first draws, as they were pushed: not their
-/// meshes' addresses, which change from run to run, so that where two
-/// meshes of a pipeline and material lie in one plane (a decal on the
-/// ground) the same one wins each run (it didn't, by a few scattered
-/// pixels in 8 of Tyrants of the Moonsea's 140 areas).
-pub(crate) fn sort<K: Ord>(draws: &mut [GameDraw<'_>], rank: impl Fn(&GameDraw<'_>) -> K) {
+/// then what they are best kept together by: the pipeline, the material
+/// and the mesh (one bound for all its draws in a row, as instances of
+/// one draw). Pipelines and materials by what they are ([`Content`]), not
+/// by their numbers, which are what was made before in this renderer, and
+/// when: where two meshes of different materials lie in one plane, the
+/// same one won only in a renderer with the same history. Draws of one
+/// pipeline and material keep the order of their meshes' first draws, as
+/// they were pushed: not their meshes' addresses, which change from run to
+/// run, so that where two meshes of a pipeline and material lie in one
+/// plane (a decal on the ground) the same one wins each run (it didn't, by
+/// a few scattered pixels in 8 of Tyrants of the Moonsea's 140 areas). (Two
+/// contents with one hash are drawn mixed, by the mesh's first draw: right,
+/// bound more often. So would two pipelines of one line be, but none are in
+/// a frame: a frame draws one source, which has one pipeline a key.)
+pub(crate) fn sort<D: Sorted, K: Ord>(draws: &mut [D], materials: &[u64], rank: impl Fn(&D) -> K) {
     let mut first: Fast<usize, u32> = Fast::default();
     for (i, d) in draws.iter().enumerate() {
-        first.entry(d.geometry.id()).or_insert(i as u32);
+        first.entry(d.geometry()).or_insert(i as u32);
     }
-    draws.sort_by_cached_key(|d| (rank(d), d.order(first[&d.geometry.id()])));
+    draws.sort_by_cached_key(|d| (rank(d), d.content(materials), first[&d.geometry()]));
 }
 
 impl GameDraw<'_> {
@@ -1602,25 +1691,45 @@ struct Blocks {
     bytes: Vec<u8>,
     buffer: wgpu::Buffer,
     label: &'static str,
+    /// The end of the furthest binding of a block: past `bytes` where
+    /// the last block written is shorter than its binding.
+    reach: usize,
 }
 
 impl Blocks {
     fn new(gpu: &Gpu, label: &'static str) -> Blocks {
-        Blocks { bytes: Vec::new(), buffer: blocks_buffer(gpu, label, 1 << 16), label }
+        Blocks { bytes: Vec::new(), buffer: blocks_buffer(gpu, label, 1 << 16), label, reach: 0 }
     }
 
     /// Room for `size` bytes at an offset aligned to `align`, zeroed: its
     /// offset.
     fn take(&mut self, size: u32, align: u32) -> u32 {
+        self.take_bound(size, size, align)
+    }
+
+    /// Room for `size` bytes at an offset aligned to `align`, zeroed, of
+    /// a block bound `bound` bytes long from there: its offset. (The
+    /// binding past what is written reads the next block's bytes, or
+    /// whatever the buffer holds past the last: the buffer is made to
+    /// reach as far, which wgpu requires of a dynamic offset.)
+    fn take_bound(&mut self, size: u32, bound: u32, align: u32) -> u32 {
         let align = align as usize;
         let at = self.bytes.len().div_ceil(align) * align;
         self.bytes.resize(at + size as usize, 0);
+        self.reach = self.reach.max(at + bound.max(size) as usize);
         at as u32
     }
 
-    /// Makes the buffer anew where the bytes outgrew it: whether it did.
+    /// Lets go of what was written.
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.reach = 0;
+    }
+
+    /// Makes the buffer anew where the bytes, or a binding, outgrew it:
+    /// whether it did.
     fn fit(&mut self, gpu: &Gpu) -> bool {
-        let bytes = self.bytes.len() as u64;
+        let bytes = self.bytes.len().max(self.reach) as u64;
         if self.buffer.size() >= bytes {
             return false;
         }
@@ -1682,9 +1791,15 @@ pub(crate) struct GameShaders {
     pub(crate) failures: Vec<(String, String)>,
     zero: wgpu::Buffer,
     /// The skinned draws' bones, made anew each frame; the first bytes
-    /// zero (the bones of a draw without).
+    /// zero (the bones of a draw without). A draw's slice holds its mesh's
+    /// bones alone, bound as long as the program's block.
     bones: Blocks,
     zero_bones: u32,
+    /// The slices written this frame of the draws that share theirs
+    /// ([`DrawValues::skin`]), by pose, mesh and block size: their offsets.
+    shared_bones: Fast<(usize, usize, u32), u32>,
+    /// The slices of bones written this frame.
+    bone_slices: usize,
     /// The frame's draws' values and lights', by pipeline's values
     /// ([`GamePipeline::values`], numbers from 1) and region (by stage, the
     /// draws' then the lights'): laid out in `data` as the frame is
@@ -2304,7 +2419,7 @@ impl Worker {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: crate::DEPTH_FORMAT,
                     depth_write_enabled: Some(key.pass.depth_write()),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(key.pass.depth_compare()),
                     stencil: Default::default(),
                     bias: key.pass.depth_bias(),
                 }),
@@ -2399,6 +2514,8 @@ impl GameShaders {
             zero,
             bones: Blocks::new(gpu, "game bones"),
             zero_bones: 0,
+            shared_bones: Fast::default(),
+            bone_slices: 0,
             regions: Vec::new(),
             value_ids: HashMap::new(),
             light_places: Vec::new(),
@@ -2452,7 +2569,7 @@ impl GameShaders {
         self.next_values_id = 0;
         self.filled.clear();
         self.filled_base = self.next_id;
-        self.frames.bytes.clear();
+        self.frames.clear();
         self.zero_bones = 0;
         self.failures.clear();
     }
@@ -2465,6 +2582,29 @@ impl GameShaders {
         }
         self.groups.retain(|&(_, m), _| !gone.contains(&m));
         self.templates.retain(|&(_, _, m, _), _| !gone.contains(&m));
+    }
+
+    /// Forgets the bind groups that hold the materials' textures and
+    /// samplers (the samplers changed: the anisotropy), made again as
+    /// their draws are prepared. The pipelines and templates are kept.
+    pub(crate) fn forget_material_groups(&mut self) {
+        self.groups.clear();
+        self.stage0_groups.clear();
+    }
+
+    /// The preamble's `SHADER_QUALITY_MODE` from now on
+    /// ([`crate::ShaderQuality`]). A change forgets which pipeline each
+    /// source's pairs were assembled to, so that they are assembled again
+    /// with it (and made, where no pipeline has that text yet), and the
+    /// material groups of the pipelines drawn before. The pipelines made
+    /// are kept by their programs' text: a change back finds them.
+    pub(crate) fn set_quality(&mut self, quality: u8) {
+        if self.preamble.quality == quality {
+            return;
+        }
+        self.preamble.quality = quality;
+        self.by_source.clear();
+        self.forget_material_groups();
     }
 
     pub(crate) fn fail(&mut self, what: &str, why: String) {
@@ -2725,6 +2865,7 @@ impl GameShaders {
                     });
                 Some(Arc::new(GamePipeline {
                     id: self.next_id,
+                    content: key.key.content(),
                     values,
                     pipeline: b.pipeline,
                     layouts: b.layouts,
@@ -2756,7 +2897,9 @@ impl GameShaders {
         self.lights.extend_from_slice(lights);
         self.frame += 1;
         self.written.clear();
-        self.bones.bytes.clear();
+        self.bones.clear();
+        self.shared_bones.clear();
+        self.bone_slices = 0;
         let zeros = self.zero_bones;
         self.bones.take(zeros, self.align);
         for r in self.regions.iter_mut().flatten() {
@@ -2824,11 +2967,24 @@ impl GameShaders {
                 };
             }
         }
+        // (A slice of the mesh's bones alone, bound as long as the block:
+        // its vertices name none past them. Draws of one pose and mesh
+        // share one.)
         let bones = std::array::from_fn(|s| {
             pipeline.stages[s].bones.as_ref().filter(|_| !d.bones.is_empty()).map(|b| {
-                let at = self.bones.take(b.plan.size, self.align);
-                let end = (at + b.plan.size) as usize;
+                let filled = b.plan.bones_filled(d.bones.len());
+                let key = d.skin.filter(|_| filled.is_some()).map(|(p, m)| (p, m, b.plan.size));
+                if let Some(&at) = key.as_ref().and_then(|k| self.shared_bones.get(k)) {
+                    return at;
+                }
+                let size = filled.unwrap_or(b.plan.size);
+                let at = self.bones.take_bound(size, b.plan.size, self.align);
+                let end = (at + size) as usize;
                 fill(&b.plan, f, d, &mut self.bones.bytes[at as usize..end]);
+                self.bone_slices += 1;
+                if let Some(k) = key {
+                    self.shared_bones.insert(k, at);
+                }
                 at
             })
         });
@@ -2976,6 +3132,12 @@ impl GameShaders {
             && self.frame_key(&draw.pipeline).is_none_or(|k| {
                 self.fb_groups.get(&draw.pipeline.id).is_some_and(|(of, _)| *of == k)
             })
+    }
+
+    /// The slices of bones this frame wrote, and the bytes of them (the
+    /// zeros of the draws without among them).
+    pub(crate) fn bones_written(&self) -> (usize, usize) {
+        (self.bone_slices, self.bones.bytes.len())
     }
 
     /// The framebuffer's copies this frame's draws read (`None`: white).
@@ -3590,6 +3752,96 @@ mod tests {
         }
     }
 
+    /// A draw as [`sort`](super::sort) sees it: its pipeline's content,
+    /// its material's place and its mesh.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Stub(u64, usize, usize);
+
+    impl super::Sorted for Stub {
+        fn geometry(&self) -> usize {
+            self.2
+        }
+
+        fn content(&self, materials: &[u64]) -> (u64, u64) {
+            (self.0, materials[self.1])
+        }
+    }
+
+    /// The content's hash is FNV-1a's, and what is written to it, by values
+    /// known: another release or platform draws in the same order.
+    #[test]
+    fn contents_hash_to_known_values() {
+        let new = super::Content::new;
+        // (FNV-1a's own.)
+        assert_eq!(new().bytes(b"foobar").value(), 0x8594_4171_f739_67e8);
+        assert_eq!(new().text("tnr_wall").number(7).text("").value(), 0x5049_6c87_ed78_a05b);
+        // A material's key, as the renderer writes it.
+        let mut names: [Option<String>; 11] = Default::default();
+        names[0] = Some("tno01_wall01".into());
+        names[1] = Some("Tno01_wall01_n".into());
+        use crate::renderer::Filtering;
+        let mut key = (names, "chrome1".to_string(), ((true, false), Filtering::Linear));
+        let linear = crate::renderer::material_content(&key);
+        assert_eq!(linear, 0x8331_1d09_5a61_3d33);
+        // (Another sampler is another material.)
+        key.2.1 = Filtering::Nearest;
+        let nearest = crate::renderer::material_content(&key);
+        key.2.1 = Filtering::NearestFar;
+        let far = crate::renderer::material_content(&key);
+        assert!(linear != nearest && nearest != far && far != linear);
+        // A pipeline's: its line.
+        let key = super::PipelineKey {
+            vs: "vslit".into(),
+            fs: "fslit".into(),
+            no_discard: false,
+            skinned: false,
+            tangents: true,
+            twosided: false,
+            pass: super::GamePass::Opaque,
+        };
+        assert_eq!(key.content(), 0xb90d_89ce_e3a4_c5a2);
+    }
+
+    /// Where the materials' places are does not decide the order of the
+    /// draws, what they are does; draws of one pipeline and material stay
+    /// together, in the order of their meshes' first draws, and two
+    /// contents of one hash are in that order too.
+    #[test]
+    fn draws_are_sorted_by_content_and_not_by_place() {
+        // (The draws of a frame, by the materials' names 0 to 5.)
+        let frame: Vec<(u64, usize, usize)> =
+            (0..60).map(|i| ((i * 7 % 3) as u64, i * 5 % 6, 100 + i * 11 % 20)).collect();
+        let contents = [40u64, 10, 70, 20, 70, 5];
+        let drawn = |place: [usize; 6]| {
+            let mut materials = [0; 6];
+            for (name, &p) in place.iter().enumerate() {
+                materials[p] = contents[name];
+            }
+            let mut draws: Vec<Stub> =
+                frame.iter().map(|&(p, m, g)| Stub(p, place[m], g)).collect();
+            super::sort(&mut draws, &materials, |_| ());
+            let back = |p: usize| place.iter().position(|&q| q == p).unwrap();
+            draws.iter().map(|d| (d.0, back(d.1), d.2)).collect::<Vec<_>>()
+        };
+        let one = drawn([0, 1, 2, 3, 4, 5]);
+        for place in [[5, 4, 3, 2, 1, 0], [3, 0, 5, 1, 4, 2], [1, 2, 3, 4, 5, 0]] {
+            assert_eq!(drawn(place), one, "{place:?}");
+        }
+        let keys: Vec<(u64, u64)> = one.iter().map(|d| (d.0, contents[d.1])).collect();
+        assert!(keys.is_sorted(), "by pipeline, then material: {keys:?}");
+        // One pipeline and content's draws, by their meshes' first draws.
+        let first = |g: usize| frame.iter().position(|d| d.2 == g).unwrap();
+        for w in one.windows(2) {
+            if (w[0].0, contents[w[0].1]) == (w[1].0, contents[w[1].1]) {
+                assert!(first(w[0].2) <= first(w[1].2), "{w:?}");
+            }
+        }
+        // Ranks before all.
+        let mut draws = vec![Stub(1, 0, 1), Stub(0, 0, 2), Stub(0, 0, 3)];
+        super::sort(&mut draws, &[0], |d| d.2 != 3);
+        assert_eq!(draws, [Stub(0, 0, 3), Stub(0, 0, 2), Stub(1, 0, 1)]);
+    }
+
     /// The quick hasher spreads keys that differ in their high bits alone
     /// over a table's buckets (which go by the low bits): the meshes'
     /// balls of an area, their floats' bits on a grid of tiles, landed in
@@ -3673,6 +3925,29 @@ mod tests {
             "a b opaque 1000 x",
         ] {
             assert_eq!(PipelineKey::from_line(bad), None, "{bad}");
+        }
+    }
+
+    /// The sky tests no depth and writes none, and no other pass is so
+    /// ([`crate::renderer::depth_compare`]).
+    #[test]
+    fn the_sky_alone_tests_no_depth() {
+        use crate::particles::ParticleBlend as B;
+        let passes = [
+            GamePass::Opaque,
+            GamePass::Solid,
+            GamePass::Fringe,
+            GamePass::Ordered,
+            GamePass::Additive,
+            GamePass::Sky,
+            GamePass::Particles(B::Normal),
+            GamePass::Particles(B::Lighten),
+            GamePass::Particles(B::PunchThrough),
+        ];
+        for pass in passes {
+            let sky = pass == GamePass::Sky;
+            assert_eq!(pass.depth_compare() == wgpu::CompareFunction::Always, sky, "{pass:?}");
+            assert!(!(sky && pass.depth_write()), "{pass:?}");
         }
     }
 

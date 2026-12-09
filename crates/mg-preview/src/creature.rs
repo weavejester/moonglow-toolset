@@ -14,7 +14,14 @@ use crate::{
 };
 
 /// The robe, among the armor's parts.
-const ROBE: usize = 18;
+pub(crate) const ROBE: usize = 18;
+
+/// Whether a robe (its parts_robe.2da row; 0 is none) hides the body part
+/// `mdlname`.
+pub(crate) fn robe_hides(robes: &mg_2da::TwoDa, robe: i64, mdlname: &str) -> bool {
+    robe > 0
+        && cell(robes, robe as usize, &format!("HIDE{}", mdlname.to_ascii_uppercase())) == Some("1")
+}
 
 /// A creature's looks without a blueprint: an appearance row and the body
 /// a blueprint would choose, wearing nothing (for browsing appearances).
@@ -207,11 +214,7 @@ pub(crate) fn dressed_with(
         // #42, a Vault hak's robes that hid the head in Moonglow alone).
         let robe = armor.map_or(0, |a| i64::from(a.armor_parts[ROBE]));
         let robes = game.table("parts_robe")?;
-        let hidden = |mdlname: &str| {
-            robe > 0
-                && cell(&robes, robe as usize, &format!("HIDE{}", mdlname.to_ascii_uppercase()))
-                    == Some("1")
-        };
+        let hidden = |mdlname: &str| robe_hides(&robes, robe, mdlname);
         if robe > 0
             && let Some(m) = part_model("robe", robe)
         {
@@ -363,7 +366,9 @@ pub(crate) fn dressed_with(
             // (One that names no model, nor a default one, is left off, as
             // a helmet or a cloak whose model is nowhere is: the creature
             // is drawn without it.)
-            let Ok(parts) = crate::item::item_parts(game, it, colors, false) else { continue };
+            let Ok(parts) = crate::item::item_parts(game, it, colors, &Default::default()) else {
+                continue;
+            };
             for mut p in parts {
                 p.attach = Some(node.into());
                 p.scale = weapon_scale;
@@ -440,15 +445,14 @@ pub fn item_light(game: &GameData, light: crate::LightProperty) -> Option<crate:
     let step = usize::from(light.brightness).checked_sub(1).filter(|s| *s < 4)?;
     let effect = LIGHT_EFFECTS.get(usize::from(light.color))? + step;
     let effects = game.table("visualeffects").ok()?;
+    // (The effect's row read for its progfx row alone: unlike
+    // [`crate::vfx::row`], one without a `Label` gives its light too.)
     let progfx = usize::try_from(cell_int(&effects, effect, "ProgFX_Duration")?).ok()?;
-    let rows = game.table("progfx").ok()?;
-    if cell_int(&rows, progfx, "Type") != Some(4) {
-        return None;
-    }
+    let (model, animation, shadows) = crate::vfx::progfx_light(game, progfx)?;
     Some(crate::EffectLight {
-        model: cell(&rows, progfx, "Param7")?.to_ascii_lowercase(),
-        animation: cell(&rows, progfx, "Param1")?.to_string(),
-        shadows: cell_int(&rows, progfx, "Param3").is_some_and(|v| v != 0),
+        model,
+        animation,
+        shadows,
         attach: Some(CREATURE_LIGHT_NODE.into()),
         offset: CREATURE_LIGHT_OFFSET,
     })

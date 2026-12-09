@@ -24,6 +24,7 @@ use mg_module::dialog::{
 use mg_resman::ResKey;
 use mg_schema::{GffValue, StructExt, jrl};
 
+use crate::menu::{self, MenuGroup};
 use crate::text::{decode, encode, with_edited_text};
 use crate::widgets::{FieldTarget, LocStringEdit, commit_text, resref_field};
 use crate::{Action, Moonglow, Tab};
@@ -1572,12 +1573,24 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
         pressed(crate::keys::Cmd::AddLine) || asked == Some(Asked::Add),
         pressed(crate::keys::Cmd::DeleteLine) || asked == Some(Asked::Delete),
     );
-    let (key_find, key_find_next) =
-        (pressed(crate::keys::Cmd::DialogFind), pressed(crate::keys::Cmd::DialogFindNext));
+    // (Not Find while Problems' filter takes it: the pointer over Problems
+    // with its keys.)
+    let problems = crate::problems::takes_find(ui.ctx());
+    let (key_find, key_find_next) = (
+        pressed(crate::keys::Cmd::DialogFind) && !problems,
+        pressed(crate::keys::Cmd::DialogFindNext),
+    );
     // (Toggle Bookmark, F5 as the script's: M5's W4, the owner's ruling
     // 28. A bookmark changes no line: a conversation only looked at takes
     // one too.)
     let key_bookmark = pressed(crate::keys::Cmd::DialogBookmark) || asked == Some(Asked::Bookmark);
+    // (Next and Previous Bookmark, the script's and the 2DA editor's
+    // keys: Some(true) and Some(false).)
+    let key_step = match () {
+        _ if pressed(crate::keys::Cmd::DialogNextBookmark) => Some(true),
+        _ if pressed(crate::keys::Cmd::DialogPreviousBookmark) => Some(false),
+        _ => None,
+    };
     let (key_copy, key_cut, key_paste) =
         if here { crate::widgets::copy_cut_paste(ui) } else { (false, false, false) };
     let (key_copy, key_cut, key_paste) = (
@@ -1788,6 +1801,27 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
     {
         toggle_bookmark(&mut view, (r.parent.child_kind(), link_index(l)));
     }
+    // Next and Previous Bookmark: in the bookmarks' order, the Outliner's,
+    // from the line chosen where it is one, else from the first or the
+    // last; round from the end.
+    if let Some(forward) = key_step
+        && !view.bookmarks.is_empty()
+    {
+        let chosen = sel.and_then(|r| {
+            let l = links(&g, r.parent).get(r.pos)?;
+            Some((r.parent.child_kind(), link_index(l)))
+        });
+        let at = chosen.and_then(|c| view.bookmarks.iter().position(|b| *b == c));
+        let places: std::collections::BTreeSet<usize> = (0..view.bookmarks.len()).collect();
+        let to = match at {
+            Some(at) => crate::widgets::next_mark(&places, at, forward),
+            None if forward => places.first().copied(),
+            None => places.last().copied(),
+        };
+        if let Some(&(kind, index)) = to.and_then(|to| view.bookmarks.get(to)) {
+            go_to_line(&mut view, &g, kind, index);
+        }
+    }
     // Find and Replace, and Find Next (Options › Keyboard): the Node
     // section's Search, brought to the front (`search_forward`).
     if key_find || key_find_next {
@@ -1806,9 +1840,23 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
     // The tree, in the Options' colours.
     let hl = view.highlight;
     let mut dropped: Option<Drop> = None;
-    let mut look =
-        Look::new(&app.settings, ui.visuals().dark_mode, mg_uikit::tokens(ui.ctx()).text_3);
+    let colors = theme_colors(ui.ctx(), ui.visuals().dark_mode);
+    let mut look = Look::new(&app.settings, colors, mg_uikit::tokens(ui.ctx()).text_3);
     look.bookmark_key = app.keymap.label(crate::keys::Cmd::DialogBookmark, ui.ctx());
+    look.line_keys = {
+        // (Cut, Copy, and Paste are the platform's, as `copy_cut_paste` reads them.)
+        let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+        let platform = |key| {
+            crate::keys::shown(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key), mac)
+        };
+        LineKeys {
+            add: app.keymap.label(crate::keys::Cmd::AddLine, ui.ctx()),
+            delete: app.keymap.label(crate::keys::Cmd::DeleteLine, ui.ctx()),
+            cut: platform(egui::Key::X),
+            copy: platform(egui::Key::C),
+            paste: platform(egui::Key::V),
+        }
+    };
     // (Each line cut at the tree's right edge, the owner's ruling 29: the
     // tree scrolls up and down only. What was laid out the frame before is
     // taken again where nothing changed: `cut_words`.)
@@ -1929,7 +1977,7 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
     });
 
     let pitch = mg_uikit::row_metrics(ui).1;
-    view.page = ((shown.inner_rect.height() / pitch) as usize).saturating_sub(1).max(1);
+    view.page = crate::list_keys::page_rows(shown.inner_rect.height(), pitch);
     // A line folded over the selection (its − button, the keypad's −,
     // Collapse All) is selected in its place, as in Windows' tree control:
     // the selection stays in sight, and the keys go on from there.
@@ -2570,8 +2618,9 @@ pub(crate) fn conversation_panel(
     // (Its height as drawn, for its section's least height from the next
     // frame, `conversation_least`: a frame more where it changed, once.)
     let high = shown.content_size.y.ceil();
-    if titled && (high - app.dialog_conversation_height).abs() > 0.5 {
-        app.dialog_conversation_height = high;
+    let was = app.dialog_conversation_heights.get(&key).copied().unwrap_or(0.0);
+    if titled && (high - was).abs() > 0.5 {
+        app.dialog_conversation_heights.insert(key, high);
         ui.ctx().request_repaint();
     }
     end_panel(app, ui, (key, viewed), view, actions, usual);
@@ -2582,15 +2631,19 @@ pub(crate) fn conversation_panel(
 /// Aborted, Stop camera zoom in) at the editor's text size, with its
 /// margins: nothing of it cut at rest (the coordinator's ruling at U14's
 /// review; `shell::section_least`).
-pub(crate) fn conversation_least(app: &Moonglow) -> f32 {
+pub(crate) fn conversation_least(app: &Moonglow, key: Option<ResKey>) -> f32 {
     let body = mg_uikit::metrics::BODY_SIZE;
     let by = app.settings.dialog_font_size.map_or(1.0, |s| f32::from(s.clamp(6, 48)) / body);
     let row = mg_uikit::metrics::CONTROL_HEIGHT * by.max(1.0) + 6.0;
     let margins = f32::from(PANEL_MARGIN.top + PANEL_MARGIN.bottom);
     let rows = (mg_uikit::metrics::DOCK_TABS + 3.0 * row + margins + 4.0).ceil();
     // (Or as tall as it was drawn last, where its rows stood their labels
-    // over their fields: the narrow dock at the larger text.)
-    let drawn = mg_uikit::metrics::DOCK_TABS + app.dialog_conversation_height + 2.0;
+    // over their fields: the narrow dock at the larger text, or Edit's
+    // room beside an end script. Each conversation's own: two windows of
+    // different widths, one with its labels over, took turns at one
+    // height and never came to rest.)
+    let high = key.and_then(|k| app.dialog_conversation_heights.get(&k).copied());
+    let drawn = mg_uikit::metrics::DOCK_TABS + high.unwrap_or(0.0) + 2.0;
     rows.max(drawn.ceil())
 }
 
@@ -2654,6 +2707,29 @@ fn resref_row<R>(ui: &mut Ui, label: &str, trailing: f32, add: impl FnOnce(&mut 
             }
         }
     })
+}
+
+/// A conversation's script field's Edit (`edit`, the name in it): the
+/// script opened, or with none an untitled one whose Save sets the
+/// field `label` (`what` its Undo line) at `path` of conversation `key`.
+fn edit_from(
+    app: &mut Moonglow,
+    edit: Option<ResRef>,
+    condition: bool,
+    (what, label): (&str, &str),
+    key: ResKey,
+    path: &GffPath,
+    actions: &mut Vec<Action>,
+) {
+    match edit {
+        Some(name) if name.is_empty() => {
+            let targets = vec![(key, path.clone())];
+            let fill = crate::script_field::Fill::new(app, what, label, targets);
+            app.open_untitled_script(Some(fill), condition);
+        }
+        Some(name) => actions.push(Action::EditScript { name, condition }),
+        None => {}
+    }
 }
 
 /// The width of a button reading `words` after the gap before it.
@@ -2791,6 +2867,20 @@ struct Look {
     /// Toggle Bookmark's key (Options › Keyboard), beside its entry in a
     /// row's right-click menu; empty where it has none.
     bookmark_key: String,
+    /// The keys of Add, Delete, Cut, Copy, and Paste, beside their entries
+    /// in a row's right-click menu.
+    line_keys: LineKeys,
+}
+
+/// The keys the conversation editor reads for a line's commands, as a
+/// menu shows them (empty where a command has none).
+#[derive(Default)]
+struct LineKeys {
+    add: String,
+    delete: String,
+    cut: String,
+    copy: String,
+    paste: String,
 }
 
 /// The NPC's and the player's text colors by default, for the dark theme
@@ -2803,14 +2893,26 @@ pub(crate) fn default_colors(dark: bool) -> ([u8; 3], [u8; 3]) {
     }
 }
 
+/// The NPC's and the player's text colors where Options › Conversation
+/// Editor chooses none: the applied theme's (a user theme's
+/// `[conversation]`), else [`default_colors`] of its lightness.
+pub(crate) fn theme_colors(ctx: &egui::Context, dark: bool) -> ([u8; 3], [u8; 3]) {
+    let (npc, pc) = default_colors(dark);
+    let editors = mg_uikit::editor_colors(ctx);
+    let rgb = |c: Option<Color32>, d: [u8; 3]| c.map_or(d, |c| [c.r(), c.g(), c.b()]);
+    (rgb(editors.npc, npc), rgb(editors.pc, pc))
+}
+
 impl Look {
-    /// `link`: a link's lines' color (the theme's weak text).
-    fn new(s: &crate::Settings, dark: bool, link: Color32) -> Look {
+    /// `link`: a link's lines' color (the theme's weak text); `colors`:
+    /// the NPC's and the player's where Options chooses none
+    /// ([`theme_colors`]).
+    fn new(s: &crate::Settings, colors: ([u8; 3], [u8; 3]), link: Color32) -> Look {
         let rgb = |c: Option<[u8; 3]>, [r, g, b]: [u8; 3]| {
             let [r, g, b] = c.unwrap_or([r, g, b]);
             Color32::from_rgb(r, g, b)
         };
-        let (npc, pc) = default_colors(dark);
+        let (npc, pc) = colors;
         Look {
             names: !s.dialog_hide_names,
             scripts: !s.dialog_hide_scripts,
@@ -2820,6 +2922,7 @@ impl Look {
             levels: usize::MAX,
             least: 0.0,
             bookmark_key: String::new(),
+            line_keys: LineKeys::default(),
         }
     }
 }
@@ -3238,38 +3341,90 @@ fn draw_flat_row(
         }
         mg_uikit::context_menu(&r, |ui| {
             view.selected = Some(row);
-            if linked
-                && ui
-                    .button("Go to Linked")
-                    .on_hover_text("The line this row links to, where it is owned")
-                    .clicked()
-            {
-                go_to_line(view, g, kind, index);
-                ui.close();
-            }
-            for (label, asked) in [
-                ("Add", Asked::Add),
-                ("Copy", Asked::Copy),
-                ("Cut", Asked::Cut),
-                ("Paste", Asked::Paste),
-                ("Paste As Link", Asked::PasteLink),
-                ("Delete", Asked::Delete),
-            ] {
-                if ui.button(label).clicked() {
-                    view.menu = Some(asked);
+            if menu::rulings::CONVERSATION_IN_AURORA_ORDER {
+                if linked
+                    && ui
+                        .button("Go to Linked")
+                        .on_hover_text("The line this row links to, where it is owned")
+                        .clicked()
+                {
+                    go_to_line(view, g, kind, index);
                     ui.close();
                 }
+                for (label, asked) in [
+                    ("Add", Asked::Add),
+                    ("Copy", Asked::Copy),
+                    ("Cut", Asked::Cut),
+                    ("Paste", Asked::Paste),
+                    ("Paste As Link", Asked::PasteLink),
+                    ("Delete", Asked::Delete),
+                ] {
+                    if ui.button(label).clicked() {
+                        view.menu = Some(asked);
+                        ui.close();
+                    }
+                }
+                mg_uikit::menu_separator(ui);
+                let mut entry = egui::Button::new("Bookmark");
+                if !look.bookmark_key.is_empty() {
+                    let keys = mg_uikit::MenuKeys::new(ui, look.bookmark_key.clone());
+                    entry = entry.shortcut_text(keys.atom());
+                }
+                if ui.add(entry).on_hover_text(BOOKMARK_TIP).clicked() {
+                    view.menu = Some(Asked::Bookmark);
+                    ui.close();
+                }
+                return;
             }
-            ui.separator();
-            let mut entry = egui::Button::new("Bookmark");
-            if !look.bookmark_key.is_empty() {
-                let keys = mg_uikit::MenuKeys::new(ui, look.bookmark_key.clone());
-                entry = entry.shortcut_text(keys.atom());
-            }
-            if ui.add(entry).on_hover_text(BOOKMARK_TIP).clicked() {
-                view.menu = Some(Asked::Bookmark);
-                ui.close();
-            }
+            let keys = &look.line_keys;
+            menu::menu_groups(ui, |ui, group| match group {
+                MenuGroup::Open => {
+                    if linked
+                        && ui
+                            .button("Go to Linked")
+                            .on_hover_text("The line this row links to, where it is owned")
+                            .clicked()
+                    {
+                        go_to_line(view, g, kind, index);
+                        ui.close();
+                    }
+                }
+                MenuGroup::Clipboard => {
+                    for (label, key, asked) in [
+                        (menu::labels::CUT, keys.cut.as_str(), Asked::Cut),
+                        (menu::labels::COPY, keys.copy.as_str(), Asked::Copy),
+                        (menu::labels::PASTE, keys.paste.as_str(), Asked::Paste),
+                        ("Paste As Link", "", Asked::PasteLink),
+                    ] {
+                        if menu::keyed(ui, label, key).clicked() {
+                            view.menu = Some(asked);
+                            ui.close();
+                        }
+                    }
+                }
+                MenuGroup::New => {
+                    if menu::keyed(ui, "Add", &keys.add).clicked() {
+                        view.menu = Some(Asked::Add);
+                        ui.close();
+                    }
+                }
+                MenuGroup::View => {
+                    if menu::keyed(ui, "Bookmark", &look.bookmark_key)
+                        .on_hover_text(BOOKMARK_TIP)
+                        .clicked()
+                    {
+                        view.menu = Some(Asked::Bookmark);
+                        ui.close();
+                    }
+                }
+                MenuGroup::Delete
+                    if menu::keyed(ui, menu::labels::DELETE, &keys.delete).clicked() =>
+                {
+                    view.menu = Some(Asked::Delete);
+                    ui.close();
+                }
+                _ => {}
+            });
         });
         let r = match cond {
             Some(c) => r.on_hover_text(format!("Appears when {c} returns TRUE")),
@@ -3556,15 +3711,12 @@ fn script_with_params(
     let edit = button_room(ui, "Edit");
     resref_row(ui, "Script", edit, |ui| {
         let id = egui::Id::unique(("dlg-script", key, salt, path.to_string()));
-        let types = [ResType::NSS, ResType::NCS];
-        let picked = resref_field(app, ui, id, current, "Select a script", &types);
-        if let Some(v) = picked {
+        let field = crate::script_field::script_field(app, ui, id, current);
+        if let Some(v) = field.picked {
             actions.push(set(key, "Script", path.clone(), label, Value::resref(v)));
             script_now = v;
         }
-        if let Some(name) = crate::widgets::edit_script_button(app, ui, id, current) {
-            actions.push(Action::EditScript { name, condition });
-        }
+        edit_from(app, field.edit, condition, ("Script", label), key, &path, actions);
     });
     // (As wide as they are, not as the page: the page stretches what is
     // put in it, which squeezed the parameters' fields to a few letters.)
@@ -4061,17 +4213,18 @@ fn file_tab(
     focus: bool,
 ) {
     for (label, field) in [("Normal end", "EndConversation"), ("Aborted", "EndConverAbort")] {
-        resref_row(ui, label, 0.0, |ui| {
+        let edit = button_room(ui, "Edit");
+        resref_row(ui, label, edit, |ui| {
             let current = g.root.resref(field).unwrap_or(ResRef::EMPTY);
             let id = egui::Id::unique(("dlg-end", key, field));
             if focus && field == "EndConversation" {
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            let types = [ResType::NSS, ResType::NCS];
-            let picked = resref_field(app, ui, id, current, "Select a script", &types);
-            if let Some(v) = picked {
+            let picked = crate::script_field::script_field(app, ui, id, current);
+            if let Some(v) = picked.picked {
                 actions.push(set(key, label, GffPath::root(), field, Value::resref(v)));
             }
+            edit_from(app, picked.edit, false, (label, field), key, &GffPath::root(), actions);
         });
     }
     let mut zoom = g.root.byte("PreventZoomIn").unwrap_or(0) != 0;

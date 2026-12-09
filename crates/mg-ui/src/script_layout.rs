@@ -23,24 +23,30 @@ fn fonts_id() -> egui::Id {
     egui::Id::unique("script-layout-fonts")
 }
 
-/// Counts the times egui made its fonts again (its font atlas full, or the
-/// text options changed): a galley laid out before is drawn from the old
-/// atlas's places, wrong, and the editors' kept lines are laid out again.
+/// Numbers each font atlas egui makes: a galley laid out before is drawn
+/// from the old atlas's places, wrong, and what keeps galleys lays them out
+/// again. egui makes its fonts again when its atlas is full or the text
+/// options change, and another context (a test's next harness, given the
+/// same window) has fonts of its own. The numbers are the process's, never
+/// a context's count, so two contexts never share one.
 /// Called once a frame (a tiny text egui keeps laid out while it is asked
 /// for: another galley for it is another font atlas).
 pub(crate) fn watch_fonts(ctx: &egui::Context) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let fresh = || NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let probe = ctx
         .fonts_mut(|f| f.layout_no_wrap("0".into(), egui::FontId::monospace(10.0), Color32::WHITE));
     ctx.data_mut(|d| {
-        let (held, made) = d.get_temp_mut_or_insert_with(fonts_id(), || (probe.clone(), 0_u64));
+        let (held, made) = d.get_temp_mut_or_insert_with(fonts_id(), || (probe.clone(), fresh()));
         if !Arc::ptr_eq(held, &probe) {
             *held = probe;
-            *made += 1;
+            *made = fresh();
         }
     });
 }
 
-/// How many times egui has made its fonts again ([`watch_fonts`]).
+/// The number of the font atlas that galleys are laid out in now
+/// ([`watch_fonts`]; 0 before it first runs).
 pub(crate) fn fonts_made(ctx: &egui::Context) -> u64 {
     ctx.data(|d| d.get_temp::<(Arc<Galley>, u64)>(fonts_id()).map_or(0, |(_, made)| made))
 }
@@ -78,7 +84,8 @@ pub(crate) struct LaidOut {
     /// Widest line in display columns (tabs counted as 4), used to estimate
     /// horizontal scroll bounds before off-screen lines are shaped.
     max_cols: usize,
-    /// Widest shaped line galley seen so far in points.
+    /// Widest shaped line galley in points (of the lines there now: made
+    /// again where an edit takes the widest away).
     max_width: f32,
     /// Measured monospace column advance (`"M"`).
     char_advance: f32,
@@ -311,6 +318,9 @@ impl LaidOut {
         }
         drop(was);
         let shrank_max = self.lines[first..tail].iter().any(|l| l.cols >= self.max_cols);
+        // (And the widest shaped line, which the horizontal scroll goes by.)
+        let shrank_width =
+            self.galleys[first..tail].iter().flatten().any(|g| g.size().x >= self.max_width);
         let kept = first + fresh.len();
         if tail < self.lines.len() {
             let char_delta = char_pos as isize - self.lines[tail].char_start as isize;
@@ -331,6 +341,9 @@ impl LaidOut {
             self.max_cols = fresh_max_cols;
         } else if shrank_max {
             self.max_cols = self.lines.iter().map(|l| l.cols).max().unwrap_or(0);
+        }
+        if shrank_width {
+            self.max_width = self.galleys.iter().flatten().map(|g| g.size().x).fold(0.0, f32::max);
         }
         self.galley = None;
         self.synced_hash = Some(new_hash);
@@ -646,6 +659,7 @@ fn paint_mark_badges(
     mut place: impl FnMut(usize) -> Option<egui::Rect>,
 ) {
     let painter = ui.painter();
+    let accent = mg_uikit::theme::tokens(ui.ctx()).accent;
     for &line in marks.bookmarks {
         if marks.numbered.contains(&Some(line)) {
             continue;
@@ -653,7 +667,8 @@ fn paint_mark_badges(
         let Some(rect) = place(line) else { continue };
         let side = rect.height().min(rect.width());
         let square = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
-        mg_uikit::Icon::Bookmark.paint(painter, square, weakest);
+        // (In the accent, as the 2DA grid's: a mark found at a glance.)
+        mg_uikit::Icon::Bookmark.paint(painter, square, accent);
     }
     for (n, line) in marks.numbered.iter().enumerate() {
         let Some(line) = *line else { continue };
@@ -1269,9 +1284,7 @@ pub(crate) fn code_edit(
                         {
                             let redo = *key == Key::Y || modifiers.shift;
                             let oh = buf.text_hash();
-                            if let Some((next_range, at, old_end, new_end)) =
-                                buf.undo.step(&mut buf.text, redo)
-                            {
+                            if let Some((next_range, at, old_end, new_end)) = buf.undo_step(redo) {
                                 buf.invalidate_hash();
                                 let nh = buf.text_hash();
                                 laid.apply_edit(&buf.text, at, old_end, new_end, oh, nh);
@@ -1488,10 +1501,10 @@ pub(crate) fn code_edit(
     let first_vis = first_vis.min(last_vis);
 
     let code_tokens = match palette.background {
-        Some(g) if crate::script_view::ground_is_dark([g.r(), g.g(), g.b()]) => {
-            mg_uikit::Tokens::DARK
-        }
-        Some(_) => mg_uikit::Tokens::LIGHT,
+        Some(g) => crate::script_view::tokens_for_ground(
+            &ctx,
+            crate::script_view::ground_is_dark([g.r(), g.g(), g.b()]),
+        ),
         None => mg_uikit::tokens(&ctx),
     };
     let (cursor_line, cursor_col) = laid.line_col(usize::from(cursor_range.primary.index));
@@ -2023,6 +2036,32 @@ mod tests {
         });
     }
 
+    /// The widest line taken away (Undo of a long line pasted), the width
+    /// the horizontal scroll goes by is the widest line's that stays: it
+    /// kept the long line's. Review 5.16: SC2.
+    #[test]
+    fn the_widest_line_removed_the_width_shrinks() {
+        let ctx = egui::Context::default();
+        run(&ctx, |ui| {
+            let palette = Palette::for_ui(&ScriptStyle::default(), ui);
+            let hash = crate::script_tools::hash;
+            let short = "a\nb";
+            let mut laid = LaidOut::default();
+            laid.sync_full(ui, short, hash(short), &palette);
+            let long = format!("a\n{}\nb", "x".repeat(2000));
+            laid.apply_edit(&long, 2, 2, 2003, hash(short), hash(&long));
+            assert!(laid.in_sync(&long, hash(&long)));
+            laid.ensure_line(ui, &long, 1, &palette);
+            assert!(laid.max_width > 1000.0, "the long line's width: {}", laid.max_width);
+            laid.apply_edit(short, 2, 2003, 2, hash(&long), hash(short));
+            assert!(laid.in_sync(short, hash(short)));
+            for i in 0..laid.line_count() {
+                laid.ensure_line(ui, short, i, &palette);
+            }
+            assert!(laid.max_width < 100.0, "the width after: {}", laid.max_width);
+        });
+    }
+
     /// A word move lands where egui's lands in the whole text, from every
     /// character of texts with blank, indented and CR LF lines (they read
     /// only the lines back to one with something but spaces: review K's N10).
@@ -2273,5 +2312,29 @@ mod tests {
         ctx.all_styles_mut(|s| s.visuals.text_options.max_texture_side /= 2);
         run(&ctx, |_| {});
         assert!(!Arc::ptr_eq(&first, &frame(&ctx)), "laid out again");
+    }
+
+    /// Another context (a test's next harness given the same window) has
+    /// its own font atlas: what was laid out in the first is laid out
+    /// again, where it was drawn from the first atlas's places (garbled).
+    #[test]
+    fn another_context_lays_the_lines_out_again() {
+        let palette = Palette::new(&ScriptStyle::default(), true, Color32::WHITE);
+        let mut laid = LaidOut::default();
+        let mut frame = |ctx: &egui::Context| {
+            let mut out = None;
+            run(ctx, |ui| {
+                watch_fonts(ui.ctx());
+                laid.begin(ui, &palette);
+                out = Some(laid.text(ui, "void main()\n{\n}\n", &palette));
+            });
+            out.unwrap()
+        };
+        let (one, two) = (egui::Context::default(), egui::Context::default());
+        let first = frame(&one);
+        assert!(Arc::ptr_eq(&first, &frame(&one)), "kept");
+        let again = frame(&two);
+        assert_ne!(fonts_made(&one), fonts_made(&two), "each context's atlas its own number");
+        assert!(!Arc::ptr_eq(&first, &again), "laid out again in the other");
     }
 }

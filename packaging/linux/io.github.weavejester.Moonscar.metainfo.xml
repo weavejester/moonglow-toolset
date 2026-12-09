@@ -72,6 +72,149 @@
         below this one are Moonglow's.</p>
       </description>
     </release>
+    <release version="5.21.2" date="2026-12-08">
+      <description>
+        <p>W, A, S, and D move the area view's camera after a click on a
+        picture in a palette's Gallery. The Gallery's grid has the same
+        margin on both sides.</p>
+      </description>
+    </release>
+    <release version="5.21.1" date="2026-12-08">
+      <description>
+        <p>Paint's Fill covers the whole rectangle, spaces flat pieces by
+        their width, and keeps to the ground where you press. Row keeps to
+        that ground too. Rippling textures, such as lava, are drawn from
+        their TGA, as the game draws them.</p>
+      </description>
+    </release>
+    <release version="5.21.0" date="2026-12-07">
+      <description>
+        <p>Open in Moonglow Viewer shows a model, texture, blueprint,
+        appearance row, or placed object in the Viewer. Theme files change
+        the colors of the whole window. New Palette starts a palette's
+        categories from nothing, from the game's, or from a file. The Scale
+        row has ScaleX, ScaleY, and ScaleZ with a lock. The area view turns
+        doors, placeables, and items as the game client does. A hak's name
+        in Verify's leave-outs takes globs.</p>
+      </description>
+    </release>
+    <release version="5.20.0" date="2026-12-07">
+      <description>
+        <p>A project can rename, explain, and hide Properties fields, show
+        its described variables as fields, and show a plugin's panel as a
+        page of Properties. The palette can be grouped by where a
+        blueprint comes from, and can mark or hide the game's own
+        blueprints. Go to Destination follows a door or trigger to where it
+        leads. The area toolbar is narrower. Placeables can be placed and
+        painted on water and on ground that is not walkable.</p>
+      </description>
+    </release>
+    <release version="5.19.0" date="2026-12-06">
+      <description>
+        <p>The palette can be narrowed by groups of several groupings at
+        once. The area grid can be divided into smaller squares. Verify's
+        leave-outs take wildcards, and a project can list them in
+        moonglow.toml. The title bars of dialogs and floating windows are
+        a step lighter than their bodies. The Textures list no longer
+        shows the textures of a model's supermodels.</p>
+      </description>
+    </release>
+    <release version="5.18.0" date="2026-12-05">
+      <description>
+        <p>The Appearance Gallery lists the textures of a model and hides
+        rows that have no model. You can delete a category of your own
+        from the Custom palette.</p>
+      </description>
+    </release>
+    <release version="5.17.0" date="2026-12-05">
+      <description>
+        <p>Corner handles change the shape of triggers and encounters in
+        the area view. A Sky button shows or hides the area's skybox.
+        Areas and blueprints have separate options to list them by name.
+        This release also has the fixes from a full review of the code.</p>
+      </description>
+    </release>
+    <release version="5.16.0" date="2026-12-04">
+      <description>
+        <p>A Traps overlay shows trapped doors and placeables, and Problems
+        has a filter. Challenge ratings agree with Aurora's for all stock
+        creatures, and the creature editor shows the calculated value.
+        Objects a little above the ground stay on the ground when you drag
+        or paste them.</p>
+      </description>
+    </release>
+    <release version="5.15.2" date="2026-12-04">
+      <description>
+        <p>Hold V, not F, during a drag to turn snapping on or off. It also
+        works with Shift held. F is Focus Selection again.</p>
+      </description>
+    </release>
+    <release version="5.15.1" date="2026-12-04">
+      <description>
+        <p>Hold F, not Ctrl, during a drag to turn snapping on or off. Ctrl
+        moves the camera again. The Ruler measures with a click-drag. The
+        color dots of the light lists have a margin.</p>
+      </description>
+    </release>
+    <release version="5.15.0" date="2026-12-04">
+      <description>
+        <p>A Ruler measures between two points in an area, and alignment
+        guides show when a moved object lines up with another. A held Ctrl
+        key turns snapping on or off during a drag. A hak can be linked to
+        its source folder. Plugins can set a cell of the claims table.
+        Page Up and Page Down choose among door hooks stacked one above
+        another. Pasted objects stand at the correct height, and pasted
+        doors go on door hooks.</p>
+      </description>
+    </release>
+    <release version="5.14.0" date="2026-12-03">
+      <description>
+        <p>Plugin API 0.13 gives plugins the claims table, the module's
+        haks, and a line in the status bar. A project can run a command as
+        its module opens. Texture replacements on meshes with materials
+        show as the game shows them. The hak editor's right-click menu
+        extracts and removes all the selected rows. The manual is
+        rewritten in simple, short sentences.</p>
+      </description>
+    </release>
+    <release version="5.13.0" date="2026-12-02">
+      <description>
+        <p>Script fields as Aurora's, with Select Resource and Edit; the
+        palette's Delete can take a blueprint's placed instances with it;
+        the 2DA editor bands the current row and bookmarks rows; the
+        Outliner lists the start location; properties forms with a rail of
+        icons, an Inventory page with its palette beside the contents,
+        inner lists that keep the wheel, and lists that are one Tab stop
+        each; the area view draws faster.</p>
+      </description>
+    </release>
+    <release version="5.12.0" date="2026-12-02">
+      <description>
+        <p>The color lists have every row of a palette, up to 256 in a
+        builder's own; Add Category on the Custom palette's right-click
+        menus; textures drawn by their TXI's filter and mipmap; a material
+        mesh sorted among see-through meshes as the game sorts it; text
+        models' blank skin-weight lines and stray node lines read as the
+        game reads them; the Areas list opens out to the bar at the pane's
+        foot.</p>
+      </description>
+    </release>
+    <release version="5.11.0" date="2026-12-01">
+      <description>
+        <p>The Areas list opened out by default; All Tiles with Expand, and
+        its list no longer one row tall; plugins that draw layers over an
+        area, with a tile magic example; fixes to which of two surfaces in
+        one place shows, and to water with the Shaders off.</p>
+      </description>
+    </release>
+    <release version="5.10.0" date="2026-11-30">
+      <description>
+        <p>A Scale in the Properties of placed creatures, and of placeables
+        and items, placed and blueprints; Show Another Tile on a tile's
+        menu; armor and cloaks shown on any player race and phenotype; a
+        fix to meshes showing through nearer ones under a sky with RADV.</p>
+      </description>
+    </release>
     <release version="5.9.0" date="2026-11-30">
       <description>
         <p>Find in Palette on a placed object's menu; an option that opens a

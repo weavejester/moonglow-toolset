@@ -17,6 +17,7 @@ use mg_2da::{TwoDa, overlong_rows};
 use mg_core::{Codepage, ResRef, ResType};
 use mg_gff::{GffPath, Step, Struct, Value};
 use mg_resman::{Layer, LayerClass, ResKey, ResMan, priority};
+use mg_rules::appearance::ItemWithoutModel;
 use mg_set::Tileset;
 pub use mg_shader::ProgramCache;
 use mg_shader::{Assembled, Preamble, Stage, assemble, program_stage};
@@ -86,6 +87,8 @@ pub enum Check {
     VarName,
     VarRuntime,
     VarRequires,
+    VarTag,
+    VarResref,
     VarScript,
     ClaimsMerged,
     ClaimsTag,
@@ -93,6 +96,7 @@ pub enum Check {
     PaletteRules,
     PaletteGroupEmpty,
     PaletteListMissing,
+    StockBlueprint,
     BakeRules,
     BakeRowPending,
     BakeUnused,
@@ -101,7 +105,7 @@ pub enum Check {
 macro_rules! check_table {
     ($(($variant:ident, $id:expr, $group:ident, $about:expr),)+) => {
         impl Check {
-            pub const ALL: [Check; 58] = [$(Check::$variant),+];
+            pub const ALL: [Check; 61] = [$(Check::$variant),+];
 
             pub fn id(self) -> &'static str {
                 match self {
@@ -399,6 +403,21 @@ check_table! {
          object"
     ),
     (
+        VarTag,
+        "var-tag",
+        Objects,
+        "a variable the project describes as a tag (variables.toml's tag = \"waypoint\") \
+         names the tag of an object of that kind in the module: GetObjectByTag finds \
+         nothing for one no object has"
+    ),
+    (
+        VarResref,
+        "var-resref",
+        Objects,
+        "a variable the project describes as a resource's name (variables.toml's resref = \
+         \"dlg\") names a resource of that type in the module, its haks or the game"
+    ),
+    (
         VarScript,
         "var-script",
         Objects,
@@ -449,6 +468,15 @@ check_table! {
         Module,
         "a blueprint a palette grouping's from file lists is in the module, its haks or \
          the game, of a type the group is offered in"
+    ),
+    (
+        StockBlueprint,
+        "stock-blueprint",
+        Objects,
+        "where the project hides the game's own blueprints from its palettes \
+         (moonglow.toml's [palette] stock = \"hide\"), no object of its areas is placed \
+         from one (its TemplateResRef, a store's ResRef, names a blueprint the game's own \
+         files give, not the module, a hak or the override)"
     ),
     (
         BakeRules,
@@ -546,7 +574,12 @@ impl Group {
 /// (`references:creatures`: Build Module's Missing Resources' categories),
 /// what a hak or folder holds (`hak:tdod_tiles01` or `tdod_tiles01.hak`,
 /// `override`, `development`) and one resource (a tileset, `ttr01.set`,
-/// with its tiles' models; a 2DA; a model). What is left out is not
+/// with its tiles' models; a 2DA; a model) or the resources a glob matches
+/// on their whole name (`ashto_*.mdl`, `[tz]cn01.set`: the glob rule of
+/// [`crate::project_file::Patterns`], `[used]`'s), found with
+/// [`Skip::resolve`]; a hak's name takes the same globs (`hak:cep2*`,
+/// `cep2*.hak`). Each word keeps where it was given ([`Given`]: the
+/// project's `[verify] skip`, Options, `--skip`). What is left out is not
 /// checked where that can be told beforehand (a group's checks, a check's
 /// costly part, a hak's or a resource's own checks: [`examine_groups`],
 /// and Verify's missing references and plugins), so nothing is counted of
@@ -563,8 +596,54 @@ pub struct Skip {
     /// Layers' labels, in lower case: `hak:tdod_tiles01`, `override`.
     sources: BTreeSet<String>,
     resources: BTreeSet<ResKey>,
-    /// The words, as read, in their order, once each.
+    /// The words, as read, in their order, once each...
     words: Vec<String>,
+    /// ...where each was given...
+    given: Vec<Vec<Given>>,
+    /// The words that name resources, exactly or by a glob, in their order.
+    resource_words: Vec<String>,
+    /// The globs among them.
+    globs: Vec<String>,
+    /// What each resource word matched, by [`Skip::resolve`] (none before).
+    matched: Option<BTreeMap<String, Vec<ResKey>>>,
+    /// The hak words (as read) that name no hak of the module, by
+    /// [`Skip::resolve`].
+    absent_haks: BTreeSet<String>,
+    /// The hak words that are globs, each with the glob of the name...
+    hak_globs: Vec<(String, String)>,
+    /// ...and the layers each matched, by [`Skip::resolve`].
+    hak_matched: BTreeMap<String, Vec<String>>,
+}
+
+/// Where a word of what Verify leaves out was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Given {
+    /// The project's `[verify] skip` (moonglow.toml).
+    Project,
+    /// Options › Verify.
+    Options,
+    /// `mg verify --skip`.
+    Command,
+}
+
+impl Given {
+    /// As `mg verify --json` says it: `project`, `options`, `--skip`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Given::Project => "project",
+            Given::Options => "options",
+            Given::Command => "--skip",
+        }
+    }
+
+    /// As a summary says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Given::Project => "the project",
+            Given::Options => "Options",
+            Given::Command => "--skip",
+        }
+    }
 }
 
 impl Skip {
@@ -577,6 +656,13 @@ impl Skip {
         sources: BTreeSet::new(),
         resources: BTreeSet::new(),
         words: Vec::new(),
+        given: Vec::new(),
+        resource_words: Vec::new(),
+        globs: Vec::new(),
+        matched: None,
+        absent_haks: BTreeSet::new(),
+        hak_globs: Vec::new(),
+        hak_matched: BTreeMap::new(),
     };
 
     /// The words `mg verify --skip` takes beside groups and checks, for its
@@ -585,8 +671,33 @@ impl Skip {
          module, plugins), a check's id (`mg checks`), references:CATEGORY (creatures, doors, \
          placeables, items, sounds, triggers, waypoints, stores, conversations, encounters, \
          areas, module, scripts, other), references:override, references:userpatch, \
-         references:workshop or references:local (what only the player's own content has), a hak (hak:NAME or NAME.hak), override, development, \
-         or a resource (ttr01.set, appearance.2da, a model's name.mdl)";
+         references:workshop or references:local (what only the player's own content has), a hak (hak:NAME or NAME.hak) or haks by a glob on their name (hak:cep2*), override, development, \
+         or a resource (ttr01.set, appearance.2da, a model's name.mdl) or resources by a glob on \
+         their whole name (ashto_*.mdl, [tz]cn01.set, c_horse_pack?.mdl, {a,b}*.2da)";
+
+    /// The words of a list as typed (Options' field, `--skip`): separated
+    /// by commas or spaces, but not within a glob's `{a,b}`.
+    pub fn split(text: &str) -> Vec<String> {
+        let (mut words, mut word, mut depth) = (Vec::new(), String::new(), 0usize);
+        for c in text.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 && (c == ',' || c.is_whitespace()) {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
 
     /// Whole groups left out.
     pub fn groups(groups: &[Group]) -> Skip {
@@ -597,30 +708,62 @@ impl Skip {
         skip
     }
 
-    /// Words read; or the first that isn't one.
+    /// Words read, given with `--skip`; or the first that isn't one.
     pub fn parse<S: AsRef<str>>(words: &[S]) -> Result<Skip, String> {
         let mut skip = Skip::default();
         for w in words {
-            skip.add(w.as_ref())?;
+            skip.add_given(w.as_ref(), Given::Command)?;
         }
         Ok(skip)
     }
 
-    /// Words read, passing over those that aren't (a setting written by a
-    /// later version).
+    /// Words read, given in Options, passing over those that aren't (a
+    /// setting written by a later version).
     pub fn read<S: AsRef<str>>(words: &[S]) -> Skip {
         let mut skip = Skip::default();
-        for w in words {
-            let _ = skip.add(w.as_ref());
-        }
+        skip.extend(words, Given::Options);
         skip
     }
 
-    /// One word more left out; an empty one is nothing.
+    /// Words more, given in one place, passing over those that aren't
+    /// (the project file says those as it is read).
+    pub fn extend<S: AsRef<str>>(&mut self, words: &[S], given: Given) {
+        for w in words {
+            let _ = self.add_given(w.as_ref(), given);
+        }
+    }
+
+    /// One word more left out, given with `--skip`; an empty one is
+    /// nothing.
     pub fn add(&mut self, word: &str) -> Result<(), String> {
+        self.add_given(word, Given::Command)
+    }
+
+    /// One word more left out, given in one place; an empty one is
+    /// nothing, and one given before is said once, with both places.
+    pub fn add_given(&mut self, word: &str, given: Given) -> Result<(), String> {
         let word = word.trim().to_ascii_lowercase();
-        if word.is_empty() || self.words.contains(&word) {
+        if word.is_empty() {
             return Ok(());
+        }
+        if let Some(i) = self.words.iter().position(|w| *w == word) {
+            if !self.given[i].contains(&given) {
+                self.given[i].push(given);
+                self.given[i].sort();
+            }
+            return Ok(());
+        }
+        self.add_word(&word)?;
+        self.words.push(word);
+        self.given.push(vec![given]);
+        Ok(())
+    }
+
+    /// Takes a word (in lower case, not taken before) in.
+    fn add_word(&mut self, word: &str) -> Result<(), String> {
+        let word = word.to_string();
+        if crate::nasher::glob::has_magic(&word) {
+            return self.add_glob(word);
         }
         if let Some(g) = Group::from_id(&word) {
             self.groups.insert(g);
@@ -637,7 +780,6 @@ impl Skip {
             };
             if !locals.is_empty() {
                 self.locals.extend(locals);
-                self.words.push(word);
                 return Ok(());
             }
             let c = crate::verify::Category::from_id(c)
@@ -654,13 +796,183 @@ impl Skip {
             ResKey::from_filename(&word).filter(|k| k.restype != ResType::INVALID)
         {
             self.resources.insert(key);
+            self.resource_words.push(word);
         } else {
             return Err(format!("not something Verify can leave out: {word} (one of: {})", {
                 Skip::WORDS
             }));
         }
-        self.words.push(word);
         Ok(())
+    }
+
+    /// A glob, which a hak's name (`hak:cep2*`, `cep2*.hak`) and a
+    /// resource's whole name (`ashto_*.mdl`) take: one in a group's, a
+    /// check's or a category's word is refused, as is one that can't be
+    /// read (an unclosed `[`).
+    fn add_glob(&mut self, word: String) -> Result<(), String> {
+        let hak = word.strip_prefix("hak:").or_else(|| word.strip_suffix(".hak"));
+        let named = hak.unwrap_or(&word);
+        if named.contains('/') || named.contains(':') {
+            return Err(format!(
+                "{word}: only the name of a resource or a hak takes a glob (ashto_*.mdl, \
+                 hak:cep2*); a group, a check, and references:CATEGORY are named in full"
+            ));
+        }
+        if let Some(hak) = hak {
+            if hak.is_empty() {
+                return Err(format!("no hak named: {word}"));
+            }
+            let glob = hak.to_string();
+            crate::project_file::Patterns::new(&[&glob])
+                .map_err(|e| format!("not a glob Verify can read: {e}"))?;
+            self.hak_globs.push((word, glob));
+            return Ok(());
+        }
+        let Some((_, ext)) = word.rsplit_once('.').filter(|(s, e)| !s.is_empty() && !e.is_empty())
+        else {
+            return Err(format!(
+                "{word}: a glob is matched on a resource's whole name, with its extension \
+                 (ashto_*.mdl, *.set)"
+            ));
+        };
+        let ext_read = word.contains('{')
+            || crate::nasher::glob::has_magic(ext)
+            || ResType::from_extension(ext).is_some_and(|t| t != ResType::INVALID);
+        if !ext_read {
+            return Err(format!("{word}: .{ext} is not a resource type"));
+        }
+        crate::project_file::Patterns::new(&[&word])
+            .map_err(|e| format!("not a glob Verify can read: {e}"))?;
+        self.resource_words.push(word.clone());
+        self.globs.push(word);
+        Ok(())
+    }
+
+    /// Finds what each resource word names among the resources of the
+    /// module and its custom content (every type; the game's own are never
+    /// checked), which haks each hak glob matches, and which hak words
+    /// name no hak of the module: each resource and each hak a glob
+    /// matches is left out from then on.
+    pub fn resolve(&mut self, rm: &ResMan) {
+        self.resolve_in(&custom_keys(rm), &custom_labels(rm));
+    }
+
+    /// [`Skip::resolve`] over these resources and layers' labels
+    /// (`hak:tdod_tiles01`). Each glob is compiled once, and a resource
+    /// is tried against all of them at once.
+    pub fn resolve_in(&mut self, keys: &[ResKey], labels: &[String]) {
+        let globs: Vec<&str> = self.globs.iter().map(String::as_str).collect();
+        let patterns = crate::project_file::Patterns::new(&globs).unwrap_or_default();
+        let exact: HashMap<ResKey, &str> = (self.resource_words.iter())
+            .filter(|w| !self.globs.contains(w))
+            .filter_map(|w| Some((ResKey::from_filename(w)?, w.as_str())))
+            .collect();
+        let mut matched: BTreeMap<String, Vec<ResKey>> =
+            self.resource_words.iter().map(|w| (w.clone(), Vec::new())).collect();
+        let mut found = Vec::new();
+        for key in keys {
+            if let Some(w) = exact.get(key) {
+                matched.get_mut(*w).expect("a word").push(*key);
+            }
+            if patterns.is_empty() {
+                continue;
+            }
+            let name = key.to_string().to_ascii_lowercase();
+            for i in patterns.hits(&name) {
+                matched.get_mut(&self.globs[i]).expect("a glob").push(*key);
+                found.push(*key);
+            }
+        }
+        for list in matched.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        self.resources.extend(found);
+        self.matched = Some(matched);
+        let globs: Vec<&str> = self.hak_globs.iter().map(|(_, g)| g.as_str()).collect();
+        let patterns = crate::project_file::Patterns::new(&globs).unwrap_or_default();
+        let mut haks: BTreeMap<String, Vec<String>> =
+            self.hak_globs.iter().map(|(w, _)| (w.clone(), Vec::new())).collect();
+        for label in labels {
+            let label = label.to_ascii_lowercase();
+            let Some(name) = label.strip_prefix("hak:") else { continue };
+            for i in patterns.hits(name) {
+                haks.get_mut(&self.hak_globs[i].0).expect("a glob").push(label.clone());
+            }
+        }
+        for list in haks.values_mut() {
+            list.sort();
+            list.dedup();
+            self.sources.extend(list.iter().cloned());
+        }
+        self.hak_matched = haks;
+        // (A hak word read as `add_word` reads it.)
+        self.absent_haks = (self.words.iter())
+            .filter(|w| !crate::nasher::glob::has_magic(w))
+            .filter(|w| {
+                let hak = w.strip_prefix("hak:").or_else(|| w.strip_suffix(".hak"));
+                hak.is_some_and(|h| !labels.contains(&format!("hak:{h}")))
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Where a word was given (none: it isn't one of these words).
+    pub fn given(&self, word: &str) -> &[Given] {
+        self.words.iter().position(|w| w == word).map_or(&[], |i| &self.given[i])
+    }
+
+    /// What a resource word matched, by [`Skip::resolve`] (none: not
+    /// resolved, or not a resource word).
+    pub fn matched(&self, word: &str) -> Option<&[ResKey]> {
+        self.matched.as_ref()?.get(word).map(Vec::as_slice)
+    }
+
+    /// The layers a hak glob matched, as `hak:NAME`, by [`Skip::resolve`]
+    /// (none: not resolved, or not a hak glob).
+    pub fn matched_haks(&self, word: &str) -> Option<&[String]> {
+        self.hak_matched.get(word).map(Vec::as_slice)
+    }
+
+    /// Whether a word is a glob of resources.
+    pub fn is_glob(&self, word: &str) -> bool {
+        self.globs.iter().any(|g| g == word)
+    }
+
+    /// The words that leave nothing out, by [`Skip::resolve`]: a resource
+    /// word no resource matches, a hak the module doesn't have, a hak
+    /// glob no hak matches. Each with
+    /// why, as a warning says it.
+    pub fn unmatched(&self) -> Vec<(String, &'static str)> {
+        let Some(matched) = &self.matched else { return Vec::new() };
+        (self.words.iter())
+            .filter_map(|w| {
+                let why = if matched.get(w).is_some_and(Vec::is_empty) {
+                    "no resource of the module or its custom content matches it"
+                } else if self.absent_haks.contains(w) {
+                    "the module has no such hak"
+                } else if self.matched_haks(w).is_some_and(<[String]>::is_empty) {
+                    "no hak of the module matches it"
+                } else {
+                    return None;
+                };
+                Some((w.clone(), why))
+            })
+            .collect()
+    }
+
+    /// The warnings of [`Skip::unmatched`]: `ashto_*.mdl (from --skip)
+    /// leaves nothing out: no resource ... matches it`.
+    pub fn unmatched_warnings(&self) -> Vec<String> {
+        (self.unmatched().into_iter())
+            .map(|(w, why)| format!("{w} ({}) leaves nothing out: {why}", self.from(&w)))
+            .collect()
+    }
+
+    /// `from Options and the project`: where a word was given, said.
+    pub fn from(&self, word: &str) -> String {
+        let names: Vec<&str> = self.given(word).iter().map(|g| g.name()).collect();
+        format!("from {}", names.join(" and "))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -732,11 +1044,40 @@ impl Skip {
     }
 
     /// What the report's summary names: a group by its title, the rest by
-    /// its word.
+    /// its word; with how many resources a resource word left out (once
+    /// resolved) and where it was given: `ashto_*.mdl (36 resources, from
+    /// --skip)`.
     pub fn named(&self) -> Vec<String> {
         (self.words.iter())
-            .map(|w| Group::from_id(w).map_or_else(|| w.clone(), |g| g.title().to_string()))
+            .map(|w| {
+                let name = Group::from_id(w).map_or_else(|| w.clone(), |g| g.title().to_string());
+                format!("{name}{}", self.about(w))
+            })
             .collect()
+    }
+
+    /// What follows a word in a summary: ` (36 resources, from --skip)`,
+    /// how many resources a resource word left out, or haks a hak glob
+    /// (once resolved), and
+    /// where it was given; empty where neither is known.
+    pub fn about(&self, word: &str) -> String {
+        let mut said = Vec::new();
+        if let Some(m) = self.matched(word) {
+            said.push(match m.len() {
+                1 => "1 resource".to_string(),
+                n => format!("{n} resources"),
+            });
+        }
+        if let Some(h) = self.matched_haks(word) {
+            said.push(match h.len() {
+                1 => "1 hak".to_string(),
+                n => format!("{n} haks"),
+            });
+        }
+        if !self.given(word).is_empty() {
+            said.push(self.from(word));
+        }
+        if said.is_empty() { String::new() } else { format!(" ({})", said.join(", ")) }
     }
 }
 
@@ -847,6 +1188,63 @@ impl Cache {
 }
 
 /// Whether a layer holds custom content (the user's or the module's).
+/// The custom resources Verify looks at (tilesets, 2DAs, materials,
+/// models, shaders, and DDS textures), each with the index of the layer
+/// that gives it: those the load order takes from a custom layer that is
+/// not left out. The layers below the last such layer (the game's own,
+/// tens of thousands of names) can give none, and are not read.
+fn custom_resources(layers: &[Layer], skip: &Skip) -> BTreeMap<ResKey, usize> {
+    let kept = |layer: &Layer| {
+        layer.label != crate::bake::PENDING_LABEL && is_custom(layer) && !skip.source(&layer.label)
+    };
+    let mut custom: BTreeMap<ResKey, usize> = BTreeMap::new();
+    let Some(last) = layers.iter().rposition(kept) else { return custom };
+    let mut seen: HashSet<ResKey> = HashSet::new();
+    for (i, layer) in layers[..=last].iter().enumerate() {
+        if layer.label == crate::bake::PENDING_LABEL {
+            continue;
+        }
+        let keep_layer = kept(layer);
+        for key in layer.container.keys() {
+            if !matches!(
+                key.restype,
+                ResType::SET
+                    | ResType::TWODA
+                    | ResType::MTR
+                    | ResType::MDL
+                    | ResType::SHD
+                    | ResType::DDS
+            ) {
+                continue;
+            }
+            if seen.insert(key) && keep_layer && !skip.resource(&key) {
+                custom.insert(key, i);
+            }
+        }
+    }
+    custom
+}
+
+/// Every resource of the module and its custom content (haks, override,
+/// development...), each once: what a word of [`Skip`] can name.
+pub fn custom_keys(rm: &ResMan) -> Vec<ResKey> {
+    let mut seen = HashSet::new();
+    (rm.layers().iter())
+        .filter(|l| l.label != crate::bake::PENDING_LABEL && is_custom(l))
+        .flat_map(|l| l.container.keys())
+        .filter(|k| seen.insert(*k))
+        .collect()
+}
+
+/// The labels of the layers of custom content, in lower case
+/// (`hak:tdod_tiles01`): what a hak word of [`Skip`] can name.
+pub fn custom_labels(rm: &ResMan) -> Vec<String> {
+    (rm.layers().iter())
+        .filter(|l| l.label != crate::bake::PENDING_LABEL && is_custom(l))
+        .map(|l| l.label.to_ascii_lowercase())
+        .collect()
+}
+
 fn is_custom(layer: &Layer) -> bool {
     matches!(
         layer.priority,
@@ -886,6 +1284,14 @@ struct Doctor<'a> {
     /// or it is the game's own), read once a run: shared by the doctors
     /// beside this one, which look at the module's objects on other cores.
     models_read: ModelsRead,
+    /// Item blueprints this doctor has judged in front of
+    /// [`Doctor::items_read`].
+    items: HashMap<ResRef, Option<ItemWithoutModel>>,
+    /// Why the game can't make each item blueprint a creature blueprint
+    /// names (`None`: it can, or the blueprint is not there), judged once a
+    /// run: shared by the doctors beside this one, which look at the other
+    /// creatures that carry it.
+    items_read: ItemsRead,
 }
 
 /// [`Doctor::tables_read`].
@@ -893,6 +1299,9 @@ type TablesRead = std::sync::Arc<std::sync::Mutex<HashMap<String, Option<std::sy
 
 /// [`Doctor::models_read`].
 type ModelsRead = std::sync::Arc<std::sync::Mutex<HashMap<ResKey, Option<String>>>>;
+
+/// [`Doctor::items_read`].
+type ItemsRead = std::sync::Arc<std::sync::Mutex<HashMap<ResRef, Option<ItemWithoutModel>>>>;
 
 /// Nothing left out.
 static NOTHING: Skip = Skip::NONE;
@@ -912,6 +1321,8 @@ impl<'a> Doctor<'a> {
             tables_read: self.tables_read.clone(),
             models: HashMap::new(),
             models_read: self.models_read.clone(),
+            items: HashMap::new(),
+            items_read: self.items_read.clone(),
         }
     }
 
@@ -1015,6 +1426,32 @@ impl<'a> Doctor<'a> {
         why
     }
 
+    /// Why the game can't make the item blueprint `resref` (the load
+    /// order's), as `judge` says: `None` where it can, or where the
+    /// blueprint is not there (another check's). Read and judged once a
+    /// run, however many creatures carry it.
+    fn item_judged(
+        &mut self,
+        resref: ResRef,
+        judge: impl Fn(&Struct) -> Option<ItemWithoutModel>,
+    ) -> Option<ItemWithoutModel> {
+        if let Some(known) = self.items.get(&resref) {
+            return known.clone();
+        }
+        let known = self.items_read.lock().ok().and_then(|read| read.get(&resref).cloned());
+        if let Some(known) = known {
+            self.items.insert(resref, known.clone());
+            return known;
+        }
+        let read = self.rm.get(&ResKey::new(resref, ResType::UTI)).ok();
+        let why = read.and_then(|d| mg_gff::Gff::read(&d).ok()).and_then(|item| judge(&item.root));
+        if let Ok(mut read) = self.items_read.lock() {
+            read.insert(resref, why.clone());
+        }
+        self.items.insert(resref, why.clone());
+        why
+    }
+
     /// Whether a 2DA row exists: within the table and with something in the
     /// given column.
     fn row_has(&mut self, table: &str, row: i64, column: &str) -> bool {
@@ -1074,34 +1511,10 @@ pub fn examine_groups(
         tables_read: TablesRead::default(),
         models: HashMap::new(),
         models_read: ModelsRead::default(),
+        items: HashMap::new(),
+        items_read: ItemsRead::default(),
     };
-    let custom = timings.time("the custom resources", || {
-        let mut custom: BTreeMap<ResKey, usize> = BTreeMap::new();
-        let mut seen: HashSet<ResKey> = HashSet::new();
-        for (i, layer) in layers.iter().enumerate() {
-            if layer.label == crate::bake::PENDING_LABEL {
-                continue;
-            }
-            let keep_layer = is_custom(layer) && !skip.source(&layer.label);
-            for key in layer.container.keys() {
-                if !matches!(
-                    key.restype,
-                    ResType::SET
-                        | ResType::TWODA
-                        | ResType::MTR
-                        | ResType::MDL
-                        | ResType::SHD
-                        | ResType::DDS
-                ) {
-                    continue;
-                }
-                if seen.insert(key) && keep_layer && !skip.resource(&key) {
-                    custom.insert(key, i);
-                }
-            }
-        }
-        custom
-    });
+    let custom = timings.time("the custom resources", || custom_resources(layers, skip));
     if runs(&[ErfSize]) {
         timings.time("archives' sizes", || {
             for layer in layers.iter().filter(|l| is_custom(l)) {
@@ -1152,6 +1565,8 @@ pub fn examine_groups(
                 tables_read: tables_read.clone(),
                 models: HashMap::new(),
                 models_read: ModelsRead::default(),
+                items: HashMap::new(),
+                items_read: ItemsRead::default(),
             };
             let source = &layers[layer].label;
             match key.restype {
@@ -1375,6 +1790,65 @@ pub fn talk_range(module: &Module, table: Option<&mg_tlk::Tlk>, skip: &Skip) -> 
     out
 }
 
+/// Objects of the module's areas placed from the game's own blueprints
+/// (`stock-blueprint`), where the project hides those from its palettes
+/// (`[palette] stock = "hide"`): each with its area and its place there.
+/// Where a blueprint comes from is the palette's [`Source`] of it: the
+/// module where it has the file, else the load order's layer that gives
+/// it. Every tool says the same (Verify, `mg verify`).
+///
+/// [`Source`]: crate::palette::Source
+pub fn stock_blueprints(module: &Module, resman: &ResMan, skip: &Skip) -> Vec<Finding> {
+    use crate::palette::Source;
+    use crate::palette_groups::Stock;
+    let mut out = Vec::new();
+    if module.project_file.palette.stock != Stock::Hide
+        || skip.check(Check::StockBlueprint)
+        || skip.source("module")
+    {
+        return out;
+    }
+    let q = crate::query::Query { placed: Some(true), ..Default::default() };
+    // (Each blueprint's source once.)
+    let mut game: HashMap<ResKey, bool> = HashMap::new();
+    for f in crate::query::find(module, &q) {
+        let (Some(resref), Some((area, index))) = (f.resref, f.placed) else { continue };
+        if resref.is_empty() {
+            continue;
+        }
+        let blueprint = ResKey::new(resref, f.restype);
+        let stock = *game
+            .entry(blueprint)
+            .or_insert_with(|| Source::of(&blueprint, Some(module), resman) == Some(Source::Game));
+        let git = ResKey::new(area, ResType::GIT);
+        if !stock || skip.resource(&git) {
+            continue;
+        }
+        let kind = mg_rules::ObjectKind::from_restype(f.restype)
+            .map_or_else(|| "object".to_string(), |k| format!("{k:?}").to_lowercase());
+        let ext = f.restype.extension().unwrap_or_default();
+        let called = match (f.name.trim(), f.tag.trim()) {
+            ("", "") => String::new(),
+            ("", tag) => format!(" ({tag})"),
+            (name, _) => format!(" ({name})"),
+        };
+        out.push(Finding {
+            severity: Severity::Warning,
+            check: Cow::Borrowed(Check::StockBlueprint.id()),
+            source: "module".into(),
+            resource: git,
+            at: format!("{kind} {index} in {area}"),
+            message: format!(
+                "the {kind}{called} is placed from {resref}.{ext}, one of the game's own \
+                 blueprints, which the project hides from its palettes ([palette] stock = \
+                 \"hide\" in moonglow.toml): a blueprint of the module or a hak in its place \
+                 keeps it the project's"
+            ),
+        });
+    }
+    out
+}
+
 /// The project's palette groupings (`[palette.*]`,
 /// [`crate::palette_groups`]), held to the palettes they are offered in:
 /// what of their rules and lists wasn't understood (`palette-rules`), a
@@ -1440,7 +1914,8 @@ pub fn palette_groups(
         let mut filled = vec![false; g.groups.len()];
         for kind in BlueprintKind::ALL.into_iter().filter(|k| empty && g.offered(*k)) {
             let listed = palettes.entry(kind).or_insert_with(|| read(kind));
-            let keyed: Vec<(ResRef, &str)> = listed.iter().map(|(r, n)| (*r, n.as_str())).collect();
+            let keyed: Vec<crate::palette_groups::Keyed> =
+                listed.iter().map(|(r, n)| (*r, n.as_str(), None)).collect();
             for (i, members) in g.sort(kind, &keyed).groups.iter().enumerate() {
                 filled[i] |= !members.is_empty();
             }
@@ -1595,6 +2070,8 @@ pub fn examine_tileset(resman: &ResMan, key: ResKey, data: &[u8]) -> Vec<Finding
         tables_read: TablesRead::default(),
         models: HashMap::new(),
         models_read: ModelsRead::default(),
+        items: HashMap::new(),
+        items_read: ItemsRead::default(),
     };
     tileset_data(&mut d, "tileset", key, data);
     d.out
@@ -2115,7 +2592,7 @@ fn texture(d: &mut Doctor, source: &str, key: ResKey, layer: usize) {
     }
     let Ok(start) = d.rm.layers()[layer].container.read_start(&key, 128) else { return };
     if !mg_image::dds::is_luminance_alone(&start)
-        || d.rm.texture_layer(key.resref) != Some((ResType::DDS, layer))
+        || mg_rules::drawn_texture_layer(d.rm, key.resref) != Some((ResType::DDS, layer))
         || d.rm.contains(&ResKey::new(key.resref, ResType::PLT))
     {
         return;
@@ -3345,7 +3822,9 @@ impl Once {
             Once::MusicDelay => &[MusicDelay],
             Once::Transitions => &[TransitionHidden],
             Once::Tags => &[TagUnique],
-            Once::Described => &[VarType, VarValue, VarObject, VarName, VarRuntime, VarRequires],
+            Once::Described => {
+                &[VarType, VarValue, VarObject, VarName, VarRuntime, VarRequires, VarTag, VarResref]
+            }
             Once::Read => &[VarScript],
         }
     }
@@ -3409,6 +3888,7 @@ struct OfOne {
 struct KeptOnce<'a> {
     tables: HashMap<String, Option<std::sync::Arc<TwoDa>>>,
     models: HashMap<ResKey, Option<String>>,
+    items: HashMap<ResRef, Option<ItemWithoutModel>>,
     replaced: HashMap<String, bool>,
     choices: HashMap<String, crate::var_desc::Choices>,
     lookup: Option<crate::var_desc::ModuleLookup<'a>>,
@@ -3477,6 +3957,9 @@ fn resources_once(
     let indexes = TileIndexes::default();
     // (What each sound file holds, read once for every area that names it.)
     let judged = crate::sounds::Judged::default();
+    // (Every area's and placed object's tag, read once a run where a
+    // described variable is a tag: `var-tag`.)
+    let module_tags = std::sync::OnceLock::new();
     let (rm, beside) = (d.rm, &*d);
     let started = Instant::now();
     let found: Vec<Option<OfOne>> = keys
@@ -3490,6 +3973,7 @@ fn resources_once(
             let mut w = beside.beside();
             w.tables = std::mem::take(&mut kept.tables);
             w.models = std::mem::take(&mut kept.models);
+            w.items = std::mem::take(&mut kept.items);
             // (Timed where it runs.)
             let mut run = |o: Once, check: &mut dyn FnMut()| {
                 if asked(o, t) {
@@ -3533,11 +4017,13 @@ fn resources_once(
                 let lookup = (kept.lookup)
                     .get_or_insert_with(|| var_desc::ModuleLookup::new(module, Some(rm)));
                 let lists = (lookup as &var_desc::ModuleLookup, &mut kept.choices);
-                described_variables(&mut w, module, key, &gff, variables, lists, &mut unlisted);
+                let found = (key, &gff, variables);
+                described_variables(&mut w, module, found, lists, &module_tags, &mut unlisted);
             });
             run(Once::Read, &mut || variables_read(&mut w, module, key, &gff, variables, reads));
             kept.tables = std::mem::take(&mut w.tables);
             kept.models = std::mem::take(&mut w.models);
+            kept.items = std::mem::take(&mut w.items);
             Some(OfOne { key, first, after: w.out, unlisted, tags, learned: w.learned, took })
         })
         .collect();
@@ -3671,18 +4157,15 @@ fn items_without_model(d: &mut Doctor, key: ResKey, gff: &mg_gff::Gff) {
                     // (A placed creature's entry is the item; a blueprint's
                     // names the item's blueprint, the load order's.)
                     let by_name = entry.resref(reference).filter(|r| !r.is_empty());
-                    let (field, item, item_name) = match (entry.get("BaseItem"), by_name) {
-                        (Some(_), _) => ("BaseItem", None, name(entry)),
+                    let (field, problem, item_name) = match (entry.get("BaseItem"), by_name) {
+                        (Some(_), _) => ("BaseItem", judge(entry), name(entry)),
+                        // (A blueprint that isn't there is another check's.)
                         (None, Some(r)) => {
-                            let read = rm.get(&ResKey::new(r, ResType::UTI)).ok();
-                            let item = read.and_then(|d| mg_gff::Gff::read(&d).ok());
-                            // (A blueprint that isn't there is another check's.)
-                            let Some(item) = item else { continue };
-                            (reference, Some(item.root), Some(r.to_string()))
+                            (reference, d.item_judged(r, judge), Some(r.to_string()))
                         }
                         _ => continue,
                     };
-                    let Some(problem) = judge(item.as_ref().unwrap_or(entry)) else { continue };
+                    let Some(problem) = problem else { continue };
                     let item_name = item_name.unwrap_or_else(|| format!("#{}", i + 1));
                     let message = format!(
                         "{who} {verb} the item {item_name}: {problem}. The game can't make it, \
@@ -4477,10 +4960,9 @@ fn merged_areas(d: &mut Doctor, module: &Module) {
 fn described_variables(
     d: &mut Doctor,
     module: &Module,
-    key: ResKey,
-    gff: &mg_gff::Gff,
-    found: &[crate::var_desc::Found],
+    (key, gff, found): (ResKey, &mg_gff::Gff, &[crate::var_desc::Found]),
     lists: (&crate::var_desc::ModuleLookup, &mut HashMap<String, crate::var_desc::Choices>),
+    tags: &std::sync::OnceLock<crate::tags::TagIndex>,
     unlisted: &mut Vec<Unlisted>,
 ) {
     use crate::var_desc::{self, Unknown, type_label};
@@ -4490,6 +4972,7 @@ fn described_variables(
     }
     let file = vars.file();
     let (lookup, choices) = lists;
+    let tags = || tags.get_or_init(|| tags_of_module(module));
     let mut unread: HashSet<&str> = HashSet::new();
     // What each object (by its path) has without what one of its
     // variables needs beside it. (An object's variables are found
@@ -4589,6 +5072,47 @@ fn described_variables(
             );
             d.push(Severity::Warning, Check::VarObject, "module", key, at.clone(), message);
         }
+        let text = (f.var_type == Some(crate::vars::VarType::String))
+            .then_some(f.value.as_str())
+            .filter(|v| !v.is_empty());
+        if let (Some(kind), Some(tag)) = (desc.tag, text)
+            && !tags().places(tag.as_bytes()).iter().any(|p| kind.is_of(*p))
+        {
+            let any = tags().places(tag.as_bytes()).first().map(|p| p.describe());
+            let other = any.map(|p| format!(" (only {p} has it)")).unwrap_or_default();
+            let message = format!(
+                "{}: no {} in the module has the tag {tag}{other} ({file}:{} says it is the tag \
+                 of {} {}): GetObjectByTag finds nothing",
+                f.name,
+                kind.name(),
+                desc.line,
+                var_desc::article_of(kind.name()),
+                kind.name()
+            );
+            d.push(Severity::Warning, Check::VarTag, "module", key, at.clone(), message);
+        }
+        if let (Some(t), Some(name)) = (desc.resref, text) {
+            let there = |t: ResType| {
+                ResRef::from_str(name).is_ok_and(|r| {
+                    let k = ResKey::new(r, t);
+                    module.contains(&k) || d.rm.contains(&k)
+                })
+            };
+            // (A script is run compiled: its source or what it compiles to.)
+            let found = match t {
+                ResType::NSS | ResType::NCS => there(ResType::NSS) || there(ResType::NCS),
+                t => there(t),
+            };
+            if !found {
+                let ext = t.extension().unwrap_or("?");
+                let message = format!(
+                    "{}: there is no {name}.{ext} in the module, its haks or the game ({file}:{} \
+                     says it names a {ext} resource)",
+                    f.name, desc.line
+                );
+                d.push(Severity::Warning, Check::VarResref, "module", key, at.clone(), message);
+            }
+        }
         let typed = matches!(
             f.var_type,
             Some(
@@ -4597,7 +5121,8 @@ fn described_variables(
                     | crate::vars::VarType::String
             )
         );
-        if !typed || !(desc.has_list() || desc.min.is_some() || desc.max.is_some()) {
+        if !typed || !(desc.has_list() || desc.min.is_some() || desc.max.is_some() || desc.boolean)
+        {
             continue;
         }
         let c = choices.entry(desc.name.clone()).or_insert_with(|| desc.choices(lookup));
@@ -4616,6 +5141,34 @@ fn described_variables(
             d.push(Severity::Warning, Check::VarValue, "module", key, at, message);
         }
     }
+}
+
+/// Every area's and placed object's tag in the module, its areas read on
+/// every core ([`crate::tags::TagIndex::of_module`]'s, in its order).
+fn tags_of_module(module: &Module) -> crate::tags::TagIndex {
+    let mut keys: Vec<ResKey> = (module.keys())
+        .filter(|k| matches!(k.restype, ResType::ARE | ResType::GIT))
+        .copied()
+        .collect();
+    keys.sort();
+    let parts: Vec<crate::tags::TagIndex> = keys
+        .par_iter()
+        .map(|key| {
+            let mut index = crate::tags::TagIndex::default();
+            if let Some(Ok(g)) = module.gff(key) {
+                match key.restype {
+                    ResType::ARE => index.add_area(key.resref, &g.root),
+                    _ => index.add_git(key.resref, &g.root),
+                }
+            }
+            index
+        })
+        .collect();
+    let mut all = crate::tags::TagIndex::default();
+    for part in &parts {
+        all.absorb(part);
+    }
+    all
 }
 
 /// Variables kept in the module's files as another type than every one of
@@ -4802,6 +5355,80 @@ mod tests {
         rm.add(priority::KEY, "game", LayerClass::Key, game);
         rm.add(priority::HAK_USER, "my.hak", LayerClass::Erf, h);
         rm
+    }
+
+    /// The custom resources, read down to the last custom layer, are
+    /// those a walk of every layer finds: a layer above the custom ones
+    /// still hides its names, and the layers below give none.
+    #[test]
+    fn the_custom_resources_stop_at_the_last_custom_layer() {
+        fn every_layer(layers: &[Layer], skip: &Skip) -> BTreeMap<ResKey, usize> {
+            let mut custom = BTreeMap::new();
+            let mut seen = HashSet::new();
+            for (i, layer) in layers.iter().enumerate() {
+                if layer.label == crate::bake::PENDING_LABEL {
+                    continue;
+                }
+                let keep_layer = is_custom(layer) && !skip.source(&layer.label);
+                for key in layer.container.keys() {
+                    if !matches!(
+                        key.restype,
+                        ResType::SET
+                            | ResType::TWODA
+                            | ResType::MTR
+                            | ResType::MDL
+                            | ResType::SHD
+                            | ResType::DDS
+                    ) {
+                        continue;
+                    }
+                    if seen.insert(key) && keep_layer && !skip.resource(&key) {
+                        custom.insert(key, i);
+                    }
+                }
+            }
+            custom
+        }
+        let layer = |names: &[(&str, ResType)]| {
+            let mut c = MemContainer::new();
+            for (n, t) in names {
+                c.insert(key(n, *t), b"x".to_vec());
+            }
+            c
+        };
+        let mut rm = ResMan::new();
+        rm.add(priority::TEMP, "temp", LayerClass::Directory, layer(&[("hidden", ResType::MDL)]));
+        rm.add(
+            priority::HAK_USER,
+            "hak:mine",
+            LayerClass::Erf,
+            layer(&[("hidden", ResType::MDL), ("mine", ResType::TWODA), ("x", ResType::NSS)]),
+        );
+        rm.add(priority::HAK, "hak:stock", LayerClass::Erf, layer(&[("stock", ResType::MDL)]));
+        rm.add(
+            priority::OVERRIDE,
+            "override",
+            LayerClass::Directory,
+            layer(&[("over", ResType::DDS), ("mine", ResType::TWODA), ("left", ResType::MTR)]),
+        );
+        rm.add(priority::MUSIC, "music", LayerClass::Directory, layer(&[("low", ResType::SET)]));
+        rm.add(
+            priority::KEY,
+            "game",
+            LayerClass::Key,
+            layer(&[("over", ResType::DDS), ("base", ResType::MDL)]),
+        );
+        let layers = rm.layers();
+        assert_eq!(layers.last().unwrap().priority, priority::KEY);
+        let skips: [&[&str]; 5] =
+            [&[], &["override"], &["hak:mine"], &["hak:mine", "override"], &["mine.2da"]];
+        for skip in skips {
+            let skip = Skip::parse(skip).unwrap();
+            assert_eq!(custom_resources(layers, &skip), every_layer(layers, &skip), "{skip:?}");
+        }
+        let found = custom_resources(layers, &Skip::default());
+        let names: Vec<String> = found.keys().map(|k| k.resref.to_string()).collect();
+        assert_eq!(names, ["left", "mine", "over"]);
     }
 
     fn checks(f: &[Finding]) -> Vec<(&str, String)> {
@@ -5072,6 +5699,8 @@ mod tests {
             tables_read: TablesRead::default(),
             models: HashMap::new(),
             models_read: ModelsRead::default(),
+            items: HashMap::new(),
+            items_read: ItemsRead::default(),
         };
         let (mut one, mut two) = (d.beside(), d.beside());
         let first = one.table_shared("placeables").unwrap();
@@ -5327,7 +5956,7 @@ mod tests {
         let mut missing = Vec::new();
         let skip = Skip::groups(&[Group::Models, Group::Tilesets]);
         skip.leave_out(&mut missing, &mut findings);
-        assert_eq!(skip.named(), ["Models and materials", "Tilesets"]);
+        assert_eq!(skip.named(), ["Models and materials (from --skip)", "Tilesets (from --skip)"]);
         assert_eq!(checks(&findings), [("2da-row", String::new())]);
     }
 
@@ -5685,7 +6314,7 @@ endmodelgeom fx\ndonemodel fx\n";
         assert!(skip.source("hak:tdod_tiles01") && skip.source("hak:tdod_tiles02"));
         assert!(skip.source("override") && !skip.source("module") && !skip.source("hak:other"));
         assert!(skip.resource(&key("ttr01", ResType::SET)));
-        assert_eq!(skip.named()[0], "Tilesets");
+        assert_eq!(skip.named()[0], "Tilesets (from --skip)");
         let finding = |check: &'static str, source: &str, resource: ResKey| Finding {
             severity: Severity::Error,
             check: check.into(),
@@ -5749,6 +6378,201 @@ endmodelgeom fx\ndonemodel fx\n";
         assert!(Skip::parse(&["hak:"]).is_err());
         // The settings' words pass over what isn't one.
         assert_eq!(Skip::read(&["tilesetz", "2das"]).words(), ["2das"]);
+    }
+
+    /// Globs on a resource's whole name (GitHub issue 62): each syntax
+    /// element, whatever the case, never across the extension; exact names
+    /// as before; a glob in a word that isn't a resource's, or one that
+    /// can't be read, refused with why.
+    #[test]
+    fn skip_globs_match_whole_names_and_say_what_they_matched() {
+        let keys = [
+            key("ashto_256", ResType::MDL),
+            key("ASHTO_257", ResType::MDL),
+            key("ashto_256", ResType::MTR),
+            key("tcn01", ResType::SET),
+            key("zcn01", ResType::SET),
+            key("xcn01", ResType::SET),
+            key("c_horse_pack1", ResType::MDL),
+            key("c_horse_pack12", ResType::MDL),
+            key("helm_271", ResType::MDL),
+            key("helm_272", ResType::MDL),
+            key("appearance", ResType::TWODA),
+            key("pfe14_pelvis156", ResType::MDL),
+        ];
+        let labels = ["hak:cep2_core7".to_string(), "override".to_string()];
+        let matched = |word: &str| {
+            let mut skip = Skip::parse(&[word]).unwrap();
+            skip.resolve_in(&keys, &labels);
+            let m = skip.matched(&word.to_ascii_lowercase()).unwrap().to_vec();
+            m.iter().map(|k| k.to_string().to_ascii_lowercase()).collect::<Vec<_>>()
+        };
+        assert_eq!(matched("ashto_*.mdl"), ["ashto_256.mdl", "ashto_257.mdl"]);
+        assert_eq!(matched("ASHTO_25?.MDL"), ["ashto_256.mdl", "ashto_257.mdl"]);
+        assert_eq!(matched("[tz]cn01.set"), ["tcn01.set", "zcn01.set"]);
+        assert_eq!(matched("[s-u]cn01.set"), ["tcn01.set"]);
+        assert_eq!(matched("[!tz]cn01.set"), ["xcn01.set"]);
+        assert_eq!(matched("c_horse_pack?.mdl"), ["c_horse_pack1.mdl"]);
+        assert_eq!(matched("helm_27[13].mdl"), ["helm_271.mdl"]);
+        assert_eq!(
+            matched("{helm_27,ashto_25}*.mdl"),
+            ["ashto_256.mdl", "ashto_257.mdl", "helm_271.mdl", "helm_272.mdl"]
+        );
+        assert_eq!(matched("ashto_256.{mdl,mtr}"), ["ashto_256.mdl", "ashto_256.mtr"]);
+        assert_eq!(matched("pfe1[47]_pelvis156.mdl"), ["pfe14_pelvis156.mdl"]);
+        // (`*.set` can't reach past the dot into a model.)
+        assert_eq!(matched("*.set"), ["tcn01.set", "xcn01.set", "zcn01.set"]);
+        // An exact name, as before, with what it matched.
+        assert_eq!(matched("Appearance.2da"), ["appearance.2da"]);
+        let mut skip =
+            Skip::parse(&["ashto_*.mdl", "nothing_*.mdl", "gone.2da", "tilesets"]).unwrap();
+        assert!(!skip.resource(&key("ashto_256", ResType::MDL)), "not before it is resolved");
+        skip.resolve_in(&keys, &labels);
+        assert!(skip.resource(&key("ashto_256", ResType::MDL)));
+        assert!(skip.resource(&key("ashto_257", ResType::MDL)));
+        assert!(!skip.resource(&key("ashto_256", ResType::MTR)));
+        assert!(skip.is_glob("ashto_*.mdl") && !skip.is_glob("gone.2da"));
+        assert_eq!(skip.matched("tilesets"), None, "a group matches no resources");
+        assert_eq!(
+            skip.unmatched_warnings(),
+            [
+                "nothing_*.mdl (from --skip) leaves nothing out: no resource of the module or \
+                 its custom content matches it",
+                "gone.2da (from --skip) leaves nothing out: no resource of the module or its \
+                 custom content matches it",
+            ]
+        );
+        assert_eq!(
+            skip.named(),
+            [
+                "ashto_*.mdl (2 resources, from --skip)",
+                "nothing_*.mdl (0 resources, from --skip)",
+                "gone.2da (0 resources, from --skip)",
+                "Tilesets (from --skip)",
+            ]
+        );
+        // A hak the module doesn't have warns too.
+        let mut skip =
+            Skip::parse(&["cep2_core7.hak", "hak:cep2_core9", "hak:cep2_core7.hak"]).unwrap();
+        skip.resolve_in(&keys, &labels);
+        assert_eq!(
+            skip.unmatched_warnings(),
+            [
+                "hak:cep2_core9 (from --skip) leaves nothing out: the module has no such hak",
+                "hak:cep2_core7.hak (from --skip) leaves nothing out: the module has no such hak",
+            ]
+        );
+        // Refused, with why: a glob where a resource's whole name isn't, an
+        // extension that isn't a type, one that can't be read.
+        let refused = |word: &str| Skip::parse(&[word]).unwrap_err();
+        assert!(refused("ashto_*").contains("with its extension"), "{}", refused("ashto_*"));
+        let kind = "only the name of a resource or a hak takes a glob";
+        for word in ["references:*", "example.*/x", "references:*.hak", "hak:a/*"] {
+            assert!(refused(word).contains(kind), "{word}: {}", refused(word));
+        }
+        assert!(refused("hak:[ab").contains("missing ']'"), "{}", refused("hak:[ab"));
+        assert!(refused("hak:").contains("no hak named"));
+        assert!(refused("ashto_*.sett").contains(".sett is not a resource type"));
+        let unclosed = refused("[tz.set");
+        assert!(unclosed.contains("[tz.set") && unclosed.contains("missing ']'"), "{unclosed}");
+        assert!(refused("{a,{b}}.set").contains("nested"), "{}", refused("{a,{b}}.set"));
+        // A word given twice is said once, with both places.
+        let mut skip = Skip::read(&["ashto_*.mdl"]);
+        skip.extend(&["ASHTO_*.MDL", "tilesets"], Given::Project);
+        assert_eq!(skip.words(), ["ashto_*.mdl", "tilesets"]);
+        assert_eq!(skip.given("ashto_*.mdl"), [Given::Project, Given::Options]);
+        assert_eq!(skip.from("ashto_*.mdl"), "from the project and Options");
+    }
+
+    /// A hak's name takes the globs resource names take (GitHub issue
+    /// 66), as `hak:NAME` and as `NAME.hak`, whatever the case: each hak
+    /// matched is left out and said; one that matches none is warned of.
+    #[test]
+    fn skip_hak_globs_leave_out_each_hak_they_match() {
+        let labels = [
+            "hak:cep2_core",
+            "hak:CEP2_Tex",
+            "hak:cep2_top",
+            "hak:cep3_core",
+            "override",
+            "development",
+        ]
+        .map(String::from);
+        let matched = |word: &str| {
+            let mut skip = Skip::parse(&[word]).unwrap();
+            skip.resolve_in(&[], &labels);
+            let word = word.to_ascii_lowercase();
+            assert_eq!(skip.matched(&word), None, "not a resource word");
+            let m = skip.matched_haks(&word).unwrap().to_vec();
+            for label in &labels {
+                assert_eq!(skip.source(label), m.contains(&label.to_ascii_lowercase()), "{label}");
+            }
+            m
+        };
+        let all = ["hak:cep2_core", "hak:cep2_tex", "hak:cep2_top"];
+        assert_eq!(matched("hak:cep2*"), all);
+        assert_eq!(matched("HAK:CEP2_*"), all);
+        assert_eq!(matched("cep2*.hak"), all);
+        assert_eq!(matched("hak:cep2_{core,tex}"), all[..2]);
+        assert_eq!(matched("cep2_{core,tex}.hak"), all[..2]);
+        assert_eq!(matched("hak:cep?_core"), ["hak:cep2_core", "hak:cep3_core"]);
+        assert_eq!(matched("hak:cep[3-9]_core"), ["hak:cep3_core"]);
+        assert_eq!(matched("hak:cep[!3]_core"), ["hak:cep2_core"]);
+        // (The whole name, and haks only: no folder.)
+        assert_eq!(matched("hak:cep2?"), Vec::<String>::new());
+        assert_eq!(matched("hak:over*"), Vec::<String>::new());
+    }
+
+    /// A hak glob before and after it is resolved, one that matches no
+    /// hak, and one given in two places.
+    #[test]
+    fn skip_hak_globs_warn_and_keep_their_sources() {
+        let labels = ["hak:cep2_core".to_string(), "override".to_string()];
+        let mut skip = Skip::read(&["hak:cep2*"]);
+        skip.extend(&["HAK:CEP2*", "gone*.hak", "o*.hak"], Given::Project);
+        assert!(!skip.source("hak:cep2_core"), "not before it is resolved");
+        assert_eq!(skip.matched_haks("hak:cep2*"), None);
+        skip.resolve_in(&[], &labels);
+        assert!(skip.source("hak:cep2_core") && !skip.source("override"));
+        assert_eq!(
+            skip.unmatched_warnings(),
+            [
+                "gone*.hak (from the project) leaves nothing out: no hak of the module matches it",
+                "o*.hak (from the project) leaves nothing out: no hak of the module matches it",
+            ]
+        );
+        assert_eq!(
+            skip.named(),
+            [
+                "hak:cep2* (1 hak, from the project and Options)",
+                "gone*.hak (0 haks, from the project)",
+                "o*.hak (0 haks, from the project)",
+            ]
+        );
+    }
+
+    /// The words of a list as typed: commas or spaces, but a glob's
+    /// `{a,b}` stays one word.
+    #[test]
+    fn skip_words_split_outside_braces() {
+        assert_eq!(
+            Skip::split("tilesets, {helm,ashto}_*.mdl  ttr01.set,,x.{mdl,mtr}"),
+            ["tilesets", "{helm,ashto}_*.mdl", "ttr01.set", "x.{mdl,mtr}"]
+        );
+        assert_eq!(Skip::split(" "), Vec::<String>::new());
+        assert_eq!(Skip::split("{a,b"), ["{a,b"], "unclosed: one word, refused as a glob");
+    }
+
+    /// Patterns: one regular expression tried first, then which matched.
+    #[test]
+    fn patterns_say_each_glob_a_name_matches() {
+        let p = crate::project_file::Patterns::new(&["a*", "*b", "c?"]).unwrap();
+        assert_eq!(p.hits("ab").collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(p.hits("CX").collect::<Vec<_>>(), [2]);
+        assert_eq!(p.hits("zz").count(), 0);
+        assert_eq!(p.matching("xb"), Some("*b"));
+        let one = crate::project_file::Patterns::new(&["ai_*"]).unwrap();
+        assert_eq!(one.matching("AI_FIGHT"), Some("ai_*"));
     }
 
     /// The resources are examined in parallel, and the findings are as one
@@ -6083,6 +6907,124 @@ endmodelgeom fx\ndonemodel fx\n";
             None,
         );
         assert!(!f.iter().any(|f| f.check == "var-requires"));
+    }
+
+    /// Issue 63, part 3: a bool is 0 or 1 (`var-value`), a tag is one an
+    /// object of its kind has in the module (`var-tag`), and a resource's
+    /// name is one the load order has (`var-resref`; a script's source or
+    /// what it compiles to). An empty value is not set, and not said.
+    #[test]
+    fn a_variable_s_bool_tag_and_resref_are_checked() {
+        let dir = mg_testkit::scratch_dir("doctor-typed-variables");
+        let s = |t: &str| Value::String(t.as_bytes().to_vec());
+        let var = |name: &str, value: Value| {
+            let mut v = Struct::new(0);
+            v.set("Name", s(name));
+            v.set("Type", Value::Dword(if matches!(value, Value::Int(_)) { 1 } else { 3 }));
+            v.set("Value", value);
+            v
+        };
+        let object = |id: u32, tag: &str, vars: Vec<Struct>| {
+            let mut o = Struct::new(id);
+            o.set("Tag", s(tag));
+            o.set("VarTable", Value::List(vars));
+            o
+        };
+        let mut m = Module::new();
+        m.set_gff(key("module", ResType::IFO), &Gff::new(*b"IFO ")).unwrap();
+        let mut are = Gff::new(*b"ARE ");
+        are.root.set("Tag", s("INN"));
+        m.set_gff(key("inn", ResType::ARE), &are).unwrap();
+        let mut git = Gff::new(*b"GIT ");
+        let crate_ = object(
+            9,
+            "CRATE",
+            vec![
+                var("breakable", Value::Int(2)),
+                var("sealed", Value::Int(1)),
+                var("return_point", s("WP_HOME")),
+                var("rally_point", s("CRATE")),
+                var("lost_point", s("WP_NOWHERE")),
+                var("empty_point", s("")),
+                var("home_area", s("INN")),
+                var("chat_dialog", s("innkeeper")),
+                var("lost_dialog", s("nobody")),
+                var("on_open", s("crate_open")),
+                var("on_shut", s("crate_shut")),
+            ],
+        );
+        git.root.set("Placeable List", Value::List(vec![crate_]));
+        git.root.set("WaypointList", Value::List(vec![object(5, "WP_HOME", Vec::new())]));
+        m.set_gff(key("inn", ResType::GIT), &git).unwrap();
+        // (A script's source in the module, another compiled only.)
+        m.set(key("crate_open", ResType::NSS), b"void main() {}\n".to_vec());
+        m.save_as(&crate::ModuleLocation::Folder(dir.clone())).unwrap();
+        std::fs::write(
+            dir.join("variables.toml"),
+            "[breakable]\ntype = \"bool\"\nform = true\n\
+             [sealed]\ntype = \"bool\"\n\
+             [return_point]\ntype = \"string\"\ntag = \"waypoint\"\n\
+             [rally_point]\ntype = \"string\"\ntag = \"waypoint\"\n\
+             [lost_point]\ntype = \"string\"\ntag = \"waypoint\"\n\
+             [empty_point]\ntype = \"string\"\ntag = \"waypoint\"\n\
+             [home_area]\ntype = \"string\"\ntag = \"area\"\n\
+             [chat_dialog]\ntype = \"string\"\nresref = \"dlg\"\n\
+             [lost_dialog]\ntype = \"string\"\nresref = \"dlg\"\n\
+             [on_open]\ntype = \"string\"\nresref = \"ncs\"\n\
+             [on_shut]\ntype = \"string\"\nresref = \"nss\"\n",
+        )
+        .unwrap();
+        let rm = resman(&[
+            ("innkeeper", ResType::DLG, b"DLG V3.2"),
+            ("crate_shut", ResType::NCS, b"NCS V1.0"),
+        ]);
+        let m = Module::open(&dir).unwrap();
+        assert_eq!(m.project_file.warnings, Vec::<String>::new());
+        let found: Vec<(String, String, String)> = examine(&m, &rm, TalkTables::default())
+            .iter()
+            .filter(|x| x.check.starts_with("var-"))
+            .map(|x| (x.check.to_string(), x.at.clone(), x.message.clone()))
+            .collect();
+        let at = |name: &str| format!("placeable 0 (CRATE) › {name}");
+        let said: Vec<(&str, &str)> =
+            found.iter().map(|(c, a, _)| (c.as_str(), a.rsplit(" › ").next().unwrap())).collect();
+        assert_eq!(
+            said,
+            [
+                ("var-value", "breakable"),
+                ("var-tag", "rally_point"),
+                ("var-tag", "lost_point"),
+                ("var-resref", "lost_dialog")
+            ],
+            "{found:#?}"
+        );
+        assert!(found[0].1.ends_with("breakable"), "{}", at("breakable"));
+        assert_eq!(
+            found[0].2,
+            "breakable: 2 is neither 0 nor 1: a bool is 0 (false) or 1 (true) (variables.toml:1)"
+        );
+        assert_eq!(
+            found[1].2,
+            "rally_point: no waypoint in the module has the tag CRATE (only placeable 0 in inn \
+             has it) (variables.toml:9 says it is the tag of a waypoint): GetObjectByTag finds \
+             nothing"
+        );
+        assert_eq!(
+            found[2].2,
+            "lost_point: no waypoint in the module has the tag WP_NOWHERE (variables.toml:12 says \
+             it is the tag of a waypoint): GetObjectByTag finds nothing"
+        );
+        assert_eq!(
+            found[3].2,
+            "lost_dialog: there is no nobody.dlg in the module, its haks or the game \
+             (variables.toml:24 says it names a dlg resource)"
+        );
+        // Each left out by its id.
+        let skip = Skip::parse(&["var-tag", "var-resref"]).unwrap();
+        let f =
+            examine_groups(&m, &rm, TalkTables::default(), &skip, &mut Timings::default(), None);
+        assert!(!f.iter().any(|f| f.check == "var-tag" || f.check == "var-resref"));
+        assert!(f.iter().any(|f| f.check == "var-value"));
     }
 
     #[test]
@@ -7047,6 +7989,68 @@ Top=Road\nBottom=Road\n[GROUPS]\nCount=0\n";
         assert!(talk_range(&m, Some(&t), &skip).is_empty());
     }
 
+    /// With `[palette] stock = "hide"`, each object placed from one of
+    /// the game's blueprints is said, with its area and place; not one
+    /// placed from the module's or a hak's (nor the module's copy of a
+    /// game's blueprint), nor anything without "hide", nor when skipped.
+    #[test]
+    fn objects_placed_from_the_game_s_blueprints_are_said_where_the_project_hides_them() {
+        use mg_gff::{Gff, Struct, Value};
+        let mut game = MemContainer::new();
+        for r in ["plc_chest1", "plc_barrel", "nw_guard"] {
+            game.insert(key(r, if r == "nw_guard" { ResType::UTC } else { ResType::UTP }), vec![0]);
+        }
+        let mut hak = MemContainer::new();
+        hak.insert(key("hak_table", ResType::UTP), vec![0]);
+        let mut rm = ResMan::new();
+        rm.add(priority::KEY, "game", LayerClass::Key, game);
+        rm.add(priority::HAK, "hak:a", LayerClass::Erf, hak);
+        let mut m = Module::new();
+        let mut ifo = Gff::new(*b"IFO ");
+        let mut a = Struct::new(6);
+        a.set("Area_Name", Value::ResRef(b"inn".to_vec()));
+        ifo.root.set("Mod_Area_list", Value::List(vec![a]));
+        m.set_info(&ifo).unwrap();
+        // (The module's own copy of the barrel.)
+        m.set(key("plc_barrel", ResType::UTP), vec![0]);
+        let placed = |template: &str, tag: &str| {
+            let mut s = Struct::new(9);
+            s.set("TemplateResRef", Value::resref(ResRef::from_str(template).unwrap()));
+            s.set("Tag", Value::String(tag.as_bytes().to_vec()));
+            s
+        };
+        let mut git = Gff::new(*b"GIT ");
+        git.root.set(
+            "Placeable List",
+            Value::List(vec![
+                placed("hak_table", "TABLE"),
+                placed("plc_chest1", "CHEST"),
+                placed("plc_barrel", "BARREL"),
+            ]),
+        );
+        git.root.set("Creature List", Value::List(vec![placed("nw_guard", "GUARD")]));
+        m.set_gff(key("inn", ResType::GIT), &git).unwrap();
+        assert!(stock_blueprints(&m, &rm, &Skip::default()).is_empty(), "shown: nothing said");
+        m.project_file.apply("moonglow.toml", "[palette]\nstock = \"mark\"\n", false);
+        assert!(stock_blueprints(&m, &rm, &Skip::default()).is_empty(), "marked: nothing said");
+        m.project_file.apply("moonglow.toml", "[palette]\nstock = \"hide\"\n", false);
+        let f = stock_blueprints(&m, &rm, &Skip::default());
+        let said: Vec<(&str, &str)> = f.iter().map(|f| (f.check.as_ref(), f.at.as_str())).collect();
+        assert_eq!(
+            said,
+            [("stock-blueprint", "creature 0 in inn"), ("stock-blueprint", "placeable 1 in inn")]
+        );
+        assert!(
+            f.iter()
+                .all(|f| f.severity == Severity::Warning && f.resource == key("inn", ResType::GIT))
+        );
+        assert!(f[1].message.contains("(CHEST) is placed from plc_chest1.utp"), "{}", f[1].message);
+        assert_eq!(Check::from_id("stock-blueprint").map(Check::group), Some(Group::Objects));
+        for skip in [&["stock-blueprint"][..], &["objects"], &["inn.git"]] {
+            assert!(stock_blueprints(&m, &rm, &Skip::parse(skip).unwrap()).is_empty(), "{skip:?}");
+        }
+    }
+
     /// A palette grouping's rules not understood, a group no blueprint of
     /// its palettes falls in, and blueprints its list names that are
     /// nowhere: each said, by its check.
@@ -7459,6 +8463,26 @@ endmodelgeom fx\ndonemodel fx\n";
         assert!(errors[0].message.contains("reference node") && errors[0].at == "line 7");
         let warned = found.iter().filter(|f| f.severity == Severity::Warning).count();
         assert_eq!(warned, 1, "the second twin, not the keyword the game skips: {found:?}");
+    }
+
+    /// A line of white space among a text skin's weights is warned of, and
+    /// an empty one is nothing (rule E).
+    #[test]
+    fn a_white_line_among_a_skins_weights_is_warned_of() {
+        let text = "newmodel s\nbeginmodelgeom s\nnode dummy s\n  parent NULL\nendnode\n\
+                    node skin hide\n  parent s\n  weights 2\n    s 1\n    \nendnode\n\
+                    endmodelgeom s\ndonemodel s\n";
+        let found = |text: &str| {
+            let rm = resman(&[("s", ResType::MDL, text.as_bytes())]);
+            let f = examine(&Module::new(), &rm, TalkTables::default());
+            (f.into_iter().filter(|f| f.check == "mdl-text"))
+                .map(|f| (f.severity, f.at, f.message))
+                .collect::<Vec<_>>()
+        };
+        let white = found(text);
+        let [(Severity::Warning, at, message)] = &white[..] else { panic!("{white:?}") };
+        assert!(at == "line 10" && message.contains("no bone weighs"), "{white:?}");
+        assert_eq!(found(&text.replace("    \nendnode", "\n    s 1\nendnode")), []);
     }
 
     #[test]

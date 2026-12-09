@@ -2,7 +2,7 @@
 //! into `target/test-output/screens/` (kept from run to run: each test adds
 //! its pictures). Not checks; run by hand:
 //! `cargo test -p mg-ui --test screens -- --ignored`. With `MG_LIGHT` set,
-//! in the light theme (Options › General › Light theme), into
+//! in the light theme (Options › General › Theme: Light), into
 //! `target/test-output/screens-light/` (a folder of the same name for
 //! each: `screens-light/screens-area/`...); the tests' own files then
 //! belong in another folder, or the dark run's pictures beside them are
@@ -1225,6 +1225,73 @@ fn table_editor() {
     shoot(&mut h, &dir, "table-editor-edit-menu");
 }
 
+/// The 2DA editor's current row banded and two rows bookmarked, the
+/// Outliner listing them over the columns (no module open: the Outliner
+/// alone in the Left Dock); with a range chosen, the band on the row of
+/// the cell with the keys; and rows past 20,000, a mark beside a number of
+/// five digits. At 1 and 2 pixels a point, dark and light.
+#[test]
+#[ignore]
+fn table_bookmarks() {
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::scratch_dir("screens-table-bookmarks");
+    let file = dir.join("weapons.2da");
+    let names = ["Dagger", "Shortsword", "Longsword", "Mace", "Spear", "Halberd", "Sling"];
+    let mut text = String::from("2DA V2.0\n\n   Label  Cost  Weight  Damage  Range\n");
+    for r in 0..20_012 {
+        let name = names[r % names.len()];
+        text +=
+            &format!("{r}  {name}{r}  {}  {}  d{}  ****\n", 2 + r % 40, 1 + r % 9, 4 + 2 * (r % 4));
+    }
+    std::fs::write(&file, text).unwrap();
+    for (scale, size) in [(1.0, (1280.0, 720.0)), (2.0, (1000.0, 600.0))] {
+        for light in [false, true] {
+            let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+            app.settings.hide_log = true;
+            // (Docked: the Outliner in the Left Dock beside the grid.)
+            app.settings.open_editors = mg_ui::OpenEditors::Tabs;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(size.0, size.1))
+                .with_pixels_per_point(scale)
+                .wgpu()
+                .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+            h.run_steps(3);
+            let id = mg_ui::table_view::open_path(h.state_mut(), &file).unwrap();
+            h.run_steps(4);
+            // (The Outliner, folded to its strip in a window under 1500.)
+            unfold_left_dock(&mut h);
+            h.run_steps(2);
+            let at = format!("@{scale}x{}", if light { "-light" } else { "" });
+            {
+                let doc = h.state_mut().tables.iter_mut().find(|d| d.id == id).unwrap();
+                doc.toggle_bookmark(5);
+                doc.toggle_bookmark(14);
+                doc.go_to(12, 1);
+            }
+            mg_ui::table_view::take_keys(&h.ctx, id);
+            h.run_steps(6);
+            shoot_in(&mut h, &dir, &format!("table-bookmarks{at}"), light);
+            // A range from row 9 to row 12, the keys on 12.
+            {
+                let doc = h.state_mut().tables.iter_mut().find(|d| d.id == id).unwrap();
+                doc.go_to(9, 1);
+                doc.select_to((12, 3));
+            }
+            h.run_steps(4);
+            shoot_in(&mut h, &dir, &format!("table-bookmarks-range{at}"), light);
+            // Past row 20,000: a bookmark beside a five-digit number.
+            {
+                let doc = h.state_mut().tables.iter_mut().find(|d| d.id == id).unwrap();
+                doc.toggle_bookmark(20_004);
+                doc.toggle_bookmark(20_008);
+                doc.go_to(20_006, 2);
+            }
+            h.run_steps(6);
+            shoot_in(&mut h, &dir, &format!("table-bookmarks-wide{at}"), light);
+        }
+    }
+}
+
 /// Take Rows with a row both copies changed (the override's feat.2da over
 /// the game's), its cells being chosen; and a talk-table string's cell,
 /// its strings found by a part of their text.
@@ -2000,6 +2067,38 @@ fn options_pages_whole() {
     draft.test_joins = true;
     h.run();
     shoot(&mut h, &dir, "test-module");
+    eprintln!("{}", dir.display());
+}
+
+/// Options › Keyboard in a tall window and in a narrow, shorter one (as a
+/// builder's): the list of commands down to the buttons at the page's
+/// foot.
+#[test]
+#[ignore]
+fn options_keyboard_sizes() {
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::scratch_dir("screens-options-keyboard");
+    for (name, size) in [
+        ("tall", egui::vec2(1100.0, 1300.0)),
+        ("narrow", egui::vec2(960.0, 780.0)),
+        ("owner", egui::vec2(950.0, 740.0)),
+    ] {
+        let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+        app.options = Some(mg_ui::OptionsDraft::from_settings(&app.settings));
+        app.options.as_mut().unwrap().page = mg_ui::OptionsPage::Keyboard;
+        // (A plugin's command with a long name: cut short, never wider than
+        // the page.)
+        app.options.as_mut().unwrap().plugin_commands.push((
+            "plugin.long".into(),
+            "A plugin's command with a name much longer than any of the window's own".into(),
+        ));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        h.run();
+        shoot(&mut h, &dir, &format!("keyboard-{name}"));
+    }
     eprintln!("{}", dir.display());
 }
 
@@ -3458,6 +3557,85 @@ fn creature_appearance_pictures() {
     shoot(&mut h, &dir, "appearance-gallery-creature");
 }
 
+/// An armor and a cloak on the bodies of a human, a dwarf, a half-orc and
+/// a large human, the item's Appearance page with its Race and Phenotype
+/// and its Preview, with a part no body has too
+/// (`worn-{armor,cloak}-{body}.png`, the models `-3d`, `worn-missing.png`),
+/// and, narrow and wide at two interface sizes, the lists
+/// (`worn-layout-*.png`) and Options › General (`worn-options-*.png`).
+#[test]
+#[ignore]
+fn armor_and_cloaks_worn_by_races() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let size = egui::vec2(1400.0, 900.0);
+    let bodies =
+        [("human", None, 0), ("dwarf", Some(0), 0), ("halforc", Some(5), 0), ("large", None, 2)];
+    for (what, name) in [("armor", "nw_aarcl001"), ("cloak", "nw_maarcl055")] {
+        let mut h = pictured_blueprint(&root, &dir, (name, ResType::UTI), "Appearance", size);
+        for (body, race, phenotype) in bodies {
+            let s = &mut h.state_mut().settings;
+            (s.armor_race, s.armor_phenotype) = (race, phenotype);
+            h.run_steps(60);
+            shoot(&mut h, &dir, &format!("worn-{what}-{body}"));
+        }
+        // The models on those bodies, in the item's Preview.
+        let key = ResKey::parse(name, ResType::UTI).unwrap();
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Model(key)));
+        for (body, race, phenotype) in bodies {
+            let s = &mut h.state_mut().settings;
+            (s.armor_race, s.armor_phenotype) = (race, phenotype);
+            h.run_steps(60);
+            shoot(&mut h, &dir, &format!("worn-{what}-{body}-3d"));
+        }
+        // (A part no body has: its line beside the lists, the model without it.)
+        if what == "armor" {
+            let key = ResKey::parse(name, ResType::UTI).unwrap();
+            let edit = mg_edit::Edit::SetField {
+                key,
+                path: mg_edit::GffPath::root(),
+                label: "ArmorPart_Torso".into(),
+                value: Some(mg_gff::Value::Byte(255)),
+            };
+            let command = mg_edit::Command::new("torso", vec![edit]);
+            h.state_mut().actions.push(mg_ui::Action::Apply(command));
+            h.run_steps(60);
+            shoot(&mut h, &dir, "worn-missing");
+        }
+    }
+    // The lists in a narrow and a wide window, at two interface sizes.
+    for (size, zoom, name) in [
+        (egui::vec2(520.0, 900.0), 100, "narrow-100"),
+        (egui::vec2(1400.0, 900.0), 100, "wide-100"),
+        (egui::vec2(1040.0, 1300.0), 200, "narrow-200"),
+        (egui::vec2(2400.0, 1300.0), 200, "wide-200"),
+    ] {
+        let item = ("nw_aarcl001", ResType::UTI);
+        let mut h = pictured_blueprint(&root, &dir, item, "Appearance", size);
+        let s = &mut h.state_mut().settings;
+        (s.ui_scale, s.armor_race, s.armor_phenotype) = (Some(zoom), Some(5), 2);
+        (s.right_dock_width, s.armor_on_woman) = (Some(280), true);
+        let edit = mg_edit::Edit::SetField {
+            key: ResKey::parse(item.0, item.1).unwrap(),
+            path: mg_edit::GffPath::root(),
+            label: "ArmorPart_Torso".into(),
+            value: Some(mg_gff::Value::Byte(255)),
+        };
+        let command = mg_edit::Command::new("torso", vec![edit]);
+        h.state_mut().actions.push(mg_ui::Action::Apply(command));
+        h.run_steps(60);
+        shoot(&mut h, &dir, &format!("worn-layout-{name}"));
+        h.state_mut().actions.push(mg_ui::Action::OptionsDialog);
+        h.run_steps(20);
+        h.state_mut().options.as_mut().unwrap().page = mg_ui::OptionsPage::General;
+        h.run_steps(20);
+        h.get_by_label("Show armor and cloaks on a woman").scroll_to_me();
+        h.run_steps(20);
+        shoot(&mut h, &dir, &format!("worn-options-{name}"));
+    }
+}
+
 /// Armor's icons in an inventory and its pictures in the palette, on a
 /// man and with Options' Show armor and cloaks on a woman
 /// (`shown-on-{man,woman}-{inventory,palette}.png`).
@@ -3658,6 +3836,7 @@ fn glyphs() {
                         I::Animations,
                         I::Lightbulb,
                         I::SoundRanges,
+                        I::AlignGuides,
                         I::ChevronRight,
                         I::ChevronDown,
                         I::Prefab,
@@ -4016,6 +4195,130 @@ fn inventory_pages_narrow() {
     }
 }
 
+/// A creature's Appearance page with its Scale, placed, its axes uneven
+/// (`scale-placed-*.png`), and what its blueprint's says in its place
+/// (`scale-blueprint-*.png`): narrow and wide, at two interface sizes.
+#[test]
+#[ignore]
+fn creature_scale() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let install = GameInstall::new(&root, None, "en");
+    let game = mg_rules::GameData::open(&install).unwrap();
+    let mut rng = fastrand::Rng::with_seed(5);
+    let mut m = mg_module::new::new_module(&game, "Scale", &mut rng).unwrap();
+    let spec = mg_module::new::AreaSpec {
+        name: "Camp".into(),
+        tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+        width: 2,
+        height: 2,
+    };
+    let area = mg_module::new::add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    let key = ResKey::parse("nw_bandit001", ResType::UTC).unwrap();
+    let data = game.resman.get(&key).unwrap().into_owned();
+    let mut bandit = mg_gff::Gff::read(&data).unwrap().root;
+    m.set(key, data);
+    let visual =
+        mg_area::VisualTransform { scale: glam::Vec3::new(1.5, 1.5, 2.0), ..Default::default() };
+    bandit.set("VisTransformList", mg_area::edit::visual_transform_list(visual));
+    let git = ResKey::new(area, ResType::GIT);
+    let mut g = m.gff(&git).unwrap().unwrap();
+    g.root.set("Creature List", mg_gff::Value::List(vec![bandit]));
+    m.set_gff(git, &g).unwrap();
+    let file = mg_testkit::scratch_dir("screens-creature-scale").join("scale.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(file.clone())).unwrap();
+    let path = GffPath::root().item("Creature List", 0);
+    for (name, tab, at) in [
+        ("placed", mg_ui::Tab::Instance { area, path: path.clone() }, (git, path)),
+        ("blueprint", mg_ui::Tab::Blueprint(key), (key, GffPath::root())),
+    ] {
+        for (zoom, shape, size) in [
+            (100, "narrow", 480.0),
+            (100, "wide", 1000.0),
+            (200, "narrow", 480.0),
+            (200, "wide", 1000.0),
+        ] {
+            let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+            app.open_module(&file);
+            app.palette_dock = false;
+            app.blueprint_pages.insert(at.clone(), "Appearance");
+            app.actions.push(mg_ui::Action::OpenTab(tab.clone()));
+            let scale = f32::from(zoom) / 100.0;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1100.0, 800.0) * scale)
+                .wgpu()
+                .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+            h.state_mut().settings.ui_scale = Some(zoom);
+            h.run_steps(20);
+            place(&mut h, &tab, (20.0, 60.0), (size, 672.0));
+            h.run_steps(20);
+            shoot(&mut h, &dir, &format!("scale-{name}-{shape}-{zoom}"));
+        }
+    }
+}
+
+/// A placed placeable's Properties with its Scale: its three axes alike
+/// (`scale-axes-locked-*.png`) and unequal (`scale-axes-unlocked-*.png`),
+/// narrow and wide, at two interface sizes.
+#[test]
+#[ignore]
+fn placeable_scale() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let install = GameInstall::new(&root, None, "en");
+    let game = mg_rules::GameData::open(&install).unwrap();
+    let mut rng = fastrand::Rng::with_seed(5);
+    let mut m = mg_module::new::new_module(&game, "Scale", &mut rng).unwrap();
+    let spec = mg_module::new::AreaSpec {
+        name: "Camp".into(),
+        tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+        width: 2,
+        height: 2,
+    };
+    let area = mg_module::new::add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    let key = ResKey::parse("plc_chest1", ResType::UTP).unwrap();
+    let data = game.resman.get(&key).unwrap().into_owned();
+    let mut chest = mg_gff::Gff::read(&data).unwrap().root;
+    chest.set("Static", mg_gff::Value::Byte(0));
+    let items = [glam::Vec3::splat(1.5), glam::Vec3::new(1.5, 1.0, 2.25)].map(|scale| {
+        let visual = mg_area::VisualTransform { scale, ..Default::default() };
+        let mut s = chest.clone();
+        s.set("VisTransformList", mg_area::edit::visual_transform_list(visual));
+        s
+    });
+    let git = ResKey::new(area, ResType::GIT);
+    let mut g = m.gff(&git).unwrap().unwrap();
+    g.root.set("Placeable List", mg_gff::Value::List(items.into()));
+    m.set_gff(git, &g).unwrap();
+    let file = mg_testkit::scratch_dir("screens-placeable-scale").join("scale.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(file.clone())).unwrap();
+    for (i, state) in ["locked", "unlocked"].into_iter().enumerate() {
+        let path = GffPath::root().item("Placeable List", i);
+        let tab = mg_ui::Tab::Instance { area, path: path.clone() };
+        for (zoom, shape, size) in
+            [(100, "narrow", 360.0), (100, "wide", 760.0), (200, "narrow", 360.0)]
+        {
+            let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+            app.open_module(&file);
+            app.palette_dock = false;
+            app.blueprint_pages.insert((git, path.clone()), "Basic");
+            app.actions.push(mg_ui::Action::OpenTab(tab.clone()));
+            let scale = f32::from(zoom) / 100.0;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(820.0, 800.0) * scale)
+                .wgpu()
+                .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+            h.state_mut().settings.ui_scale = Some(zoom);
+            h.run_steps(20);
+            place(&mut h, &tab, (20.0, 60.0), (size, 672.0));
+            h.run_steps(20);
+            shoot(&mut h, &dir, &format!("scale-axes-{state}-{shape}-{zoom}"));
+        }
+    }
+}
+
 /// A cleric's Classes page in windows narrow and wide: its two domain
 /// pickers in reach, not at (or past) the window's edge.
 #[test]
@@ -4087,6 +4390,47 @@ fn gallery_far_appearance() {
         }
     }
     shoot(&mut h, &dir, "gallery-far-appearance");
+}
+
+/// The Appearance Gallery's Doors (the game's genericdoors.2da) with Hide
+/// rows with no model on, as by default: the check box and the count of
+/// those hidden in the header (`gallery-hide-no-model`), then off
+/// (`gallery-show-no-model`).
+#[test]
+#[ignore]
+fn gallery_hide_no_model() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let install = GameInstall::new(&root, None, "en");
+    let mut app = Moonglow::new(Some(install), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.palette_dock = false;
+    app.settings.open_editors = mg_ui::OpenEditors::Tabs;
+    app.actions.push(mg_ui::Action::PlaceableGallery);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 760.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    let rest = |h: &mut Harness<'_, Moonglow>| {
+        for _ in 0..400 {
+            if h.try_run().is_ok() {
+                break;
+            }
+        }
+    };
+    rest(&mut h);
+    let g = h.state_mut().placeable_gallery.get_or_insert_with(Default::default);
+    (g.kind, g.filter) = (mg_ui::appearance_gallery::Kind::Door, String::new());
+    rest(&mut h);
+    shoot(&mut h, &dir, "gallery-hide-no-model");
+    h.state_mut().settings.show_rows_without_model = true;
+    rest(&mut h);
+    shoot(&mut h, &dir, "gallery-show-no-model");
 }
 
 /// A game blueprint viewed: its Tag field clicked and typed in (nothing
@@ -6333,11 +6677,22 @@ fn area_header_narrow() {
     };
     shoot(&mut h, &dir, "area-header-full");
     // An open combo box: `raised-hover` with its ring (`.combo.open`).
-    h.get_by_label("Area header").get_by_label("Snap").click();
+    h.get_by_label("Area header").get_by_label("Snap grid").click();
     h.run_steps(4);
     shoot(&mut h, &dir, "area-header-snap-open");
     h.key_press(egui::Key::Escape);
     h.run_steps(4);
+    // Snap and Turn on: their buttons lit (`accent-fill`).
+    for name in ["Snap", "Turn"] {
+        h.get_by_label("Area header").get_by_label(name).click();
+        h.run_steps(2);
+    }
+    h.run_steps(4);
+    shoot(&mut h, &dir, "area-header-snap-on");
+    for name in ["Snap", "Turn"] {
+        h.get_by_label("Area header").get_by_label(name).click();
+        h.run_steps(2);
+    }
     popover(&mut h, "Lighting", "area-header-lighting");
     popover(&mut h, "Overlays", "area-header-overlays");
     popover(&mut h, "Audio", "area-header-audio");
@@ -6357,6 +6712,341 @@ fn area_header_narrow() {
     h.set_size(egui::vec2(3000.0, 700.0));
     h.run_steps(6);
     shoot(&mut h, &dir, "area-header-wide");
+}
+
+/// The unfolded header's held menus (WideArea: Shadows, Grid and
+/// Walkmesh, each opened by a right click), cropped to the button and its
+/// menu, in both themes, and the Grid menu with a radio's tooltip: their
+/// rows 8 px in from the menu's edge, the menu as wide as its rows (the
+/// owner's report on 5.19.0: the radios flush with the edge). In
+/// `target/test-output/screens-held-menus/`.
+#[test]
+#[ignore]
+fn area_header_held_menus() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-held-menus");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(3000.0, 700.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    themed(&mut h);
+    h.run_steps(3);
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(15);
+    // (The button and what opens under it, at twice the size to read.)
+    let crop = |h: &mut Harness<'_, Moonglow>, at: egui::Rect, name: &str, light: bool| {
+        h.state_mut().settings.light_theme = light;
+        h.run_steps(3);
+        let image = h.render().expect("render");
+        let ppp = image.width() as f32 / 3000.0;
+        let x = ((at.left() - 12.0) * ppp).max(0.0) as u32;
+        let y = ((at.top() - 8.0) * ppp).max(0.0) as u32;
+        let (w, hh) = ((300.0 * ppp) as u32, (240.0 * ppp) as u32);
+        let part = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+        let big = image::imageops::resize(&part, w * 2, hh * 2, image::imageops::Nearest);
+        big.save(dir.join(format!("{name}.png"))).unwrap();
+    };
+    for (button, name) in [("Shadows", "shadows"), ("Grid", "grid"), ("Walkmesh", "walkmesh")] {
+        let at = h.get_by_label("Area header").get_by_label(button).rect();
+        h.get_by_label("Area header").get_by_label(button).click_secondary();
+        h.run_steps(4);
+        for light in [false, true] {
+            let theme = if light { "light" } else { "dark" };
+            crop(&mut h, at, &format!("{name}-{theme}"), light);
+        }
+        if button == "Grid" {
+            h.get_by_label("5 m").hover();
+            h.run_steps(30);
+            crop(&mut h, at, "grid-tip-dark", false);
+        }
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+    }
+    // The Overlays group whole (its switch, arrow and six joined icons),
+    // on and with the switch off (the six drawn disabled), both themes.
+    let at = h.get_by_label("Area header").get_by_label("Show overlays").rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(20.0, 650.0)));
+    for off in [false, true] {
+        if off {
+            h.get_by_label("Area header").get_by_label("Show overlays").click();
+            h.event(egui::Event::PointerMoved(egui::pos2(20.0, 650.0)));
+            h.run_steps(4);
+        }
+        for light in [false, true] {
+            let theme = if light { "light" } else { "dark" };
+            let state = if off { "off" } else { "on" };
+            crop(&mut h, at, &format!("overlays-{state}-{theme}"), light);
+        }
+    }
+    h.get_by_label("Area header").get_by_label("Show overlays").click();
+    h.run_steps(4);
+}
+
+/// The area header's toolbar at common window widths, for the toolbar
+/// proposal (`docs/area-toolbar-proposal.md`; the owner's request on
+/// 5.19.0: Player's light into a Lighting dropdown, the overlays an icon
+/// group). At each width, the docks as the window gives them (and at
+/// 2560 and 3440 also with one object selected, the Right Dock in two
+/// columns): the row's width, where each item went, each part's width,
+/// and the room left between the groups, written to `widths.txt`; the
+/// row cropped (the whole row, and the right group at twice the size,
+/// split where it is long, to read on a phone), dark, and 3440 light.
+/// In `target/test-output/screens-toolbar/`.
+#[test]
+#[ignore]
+fn area_header_toolbar_widths() {
+    use std::fmt::Write as _;
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-toolbar");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+    let mut recorded = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1920.0, 1000.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(
+            move |ui, app: &mut Moonglow| {
+                if !recorded {
+                    recorded = true;
+                    mg_uikit::header::record_headers(ui.ctx());
+                }
+                app.ui(ui)
+            },
+            app,
+        );
+    themed(&mut h);
+    h.run_steps(3);
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(15);
+    let header = "Area header";
+    let mut report = String::new();
+    // (A part's rectangle on the row, by its name.)
+    let rect_of = |h: &Harness<'_, Moonglow>, name: &str| -> Option<egui::Rect> {
+        let node = h.get_by_label(header);
+        node.query_all_by_label(name).next().map(|n| n.rect())
+    };
+    let cases: [(f32, bool); 9] = [
+        (1280.0, false),
+        (1600.0, false),
+        (1920.0, false),
+        (2560.0, false),
+        (2560.0, true),
+        (3000.0, false),
+        (3440.0, false),
+        (3440.0, true),
+        (6000.0, false),
+    ];
+    for (width, selected) in cases {
+        {
+            let view = h.state_mut().area_views.get_mut(&area).unwrap();
+            view.selection =
+                if selected { vec![(mg_area::ObjectKind::Placeable, 0)] } else { Vec::new() };
+        }
+        h.set_size(egui::vec2(width, 1000.0));
+        h.run_steps(12);
+        let record = mg_uikit::header::records(&h.ctx, header).into_iter().next().expect("drawn");
+        let row = record.row;
+        let mut parts: Vec<(String, mg_uikit::header::Place, Option<egui::Rect>)> = Vec::new();
+        for (name, place) in &record.places {
+            let on_row =
+                !matches!(place, mg_uikit::header::Place::More | mg_uikit::header::Place::Cut);
+            parts.push((name.clone(), *place, on_row.then(|| rect_of(&h, name)).flatten()));
+        }
+        // (The room between the groups: the widest gap between parts on
+        // the row, less the header's gap.)
+        // (Parts inside items, counted too: Day | Night is one item named
+        // Night, Snap and Turn each a toggle and a combo box.)
+        for name in ["Day", "Snap grid", "Turn angle"] {
+            if let Some(r) = rect_of(&h, name) {
+                parts.push((format!("({name})"), mg_uikit::header::Place::Row, Some(r)));
+            }
+        }
+        let mut spans: Vec<egui::Rect> = parts.iter().filter_map(|p| p.2).collect();
+        spans.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let (mut gap, mut gap_at) = (0.0f32, row.left());
+        for pair in spans.windows(2) {
+            let g = pair[1].left() - pair[0].right();
+            if g > gap {
+                (gap, gap_at) = (g, pair[1].left());
+            }
+        }
+        let more = record.more.map_or(0.0, |r| r.width());
+        let sel = if selected { " (one selected)" } else { "" };
+        writeln!(
+            report,
+            "== window {width}{sel}: row {:.0} wide, slack {:.0}, More {:.0}",
+            row.width(),
+            (gap - mg_uikit::header::HEADER_GAP).max(0.0),
+            more
+        )
+        .unwrap();
+        for (name, place, rect) in &parts {
+            let w = rect.map_or(String::from("-"), |r| format!("{:.0}", r.width()));
+            let x = rect.map_or(String::from("-"), |r| format!("{:.0}", r.left() - row.left()));
+            writeln!(report, "  {name:<28} {place:<9?} w {w:>4} x {x:>5}").unwrap();
+        }
+        // Pictures (not of the measuring-only 6000).
+        if width > 3500.0 {
+            continue;
+        }
+        let tag = format!("{}{}", width as u32, if selected { "-selected" } else { "" });
+        let shots: &[bool] = if width == 3440.0 && !selected { &[false, true] } else { &[false] };
+        for &light in shots {
+            h.state_mut().settings.light_theme = light;
+            h.run_steps(3);
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / width;
+            let theme = if light { "light" } else { "dark" };
+            let y = ((row.top() - 2.0) * ppp).max(0.0) as u32;
+            let hh = ((row.height() + 4.0) * ppp) as u32;
+            let x0 = (row.left() * ppp).max(0.0) as u32;
+            let full_w = ((row.width() * ppp) as u32).min(image.width() - x0);
+            let whole = image::imageops::crop_imm(&image, x0, y, full_w, hh).to_image();
+            whole.save(dir.join(format!("{tag}-row-{theme}.png"))).unwrap();
+            // The right group, from the room between the groups to the
+            // row's end, twice the size, in pieces of at most 560 points
+            // stacked (a phone's width at twice the size).
+            let from = ((gap_at - 4.0).max(row.left()) * ppp) as u32;
+            let right_w = ((row.right() * ppp) as u32).min(image.width()).saturating_sub(from);
+            let piece = (560.0 * ppp) as u32;
+            let count = right_w.div_ceil(piece).max(1);
+            let mut stacked =
+                image::RgbaImage::new(piece.min(right_w), hh * count + 4 * (count - 1));
+            for i in 0..count {
+                let px = from + i * piece;
+                let pw = piece.min(from + right_w - px);
+                let part = image::imageops::crop_imm(&image, px, y, pw, hh).to_image();
+                image::imageops::replace(&mut stacked, &part, 0, i64::from(i * (hh + 4)));
+            }
+            let big = image::imageops::resize(
+                &stacked,
+                stacked.width() * 2,
+                stacked.height() * 2,
+                image::imageops::Nearest,
+            );
+            big.save(dir.join(format!("{tag}-right-{theme}.png"))).unwrap();
+        }
+        h.state_mut().settings.light_theme = light();
+    }
+    // The least row on which each popover unfolds (the window widened
+    // from 2560 in steps of 2): what the kit needs, measured.
+    {
+        let view = h.state_mut().area_views.get_mut(&area).unwrap();
+        view.selection = Vec::new();
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut width = 2560.0;
+    while width <= 3000.0 && seen.len() < 3 {
+        h.set_size(egui::vec2(width, 1000.0));
+        h.run_steps(4);
+        let record = mg_uikit::header::records(&h.ctx, header).into_iter().next().expect("drawn");
+        for name in ["Lighting", "Overlays", "Audio"] {
+            let unfolded = (record.places.iter())
+                .any(|(n, p)| n == name && *p == mg_uikit::header::Place::Unfolded);
+            if unfolded && !seen.contains(&name) {
+                seen.push(name);
+                writeln!(
+                    report,
+                    "== all up to {name} unfolded from window {width} (row {:.0})",
+                    record.row.width()
+                )
+                .unwrap();
+            }
+        }
+        width += 2.0;
+    }
+    std::fs::write(dir.join("widths.txt"), &report).unwrap();
+    println!("{report}");
+}
+
+/// The wide row's two arrows open (the owner's ruling on the area
+/// toolbar, 2026-12-06): Lighting's and Overlays' popovers of the rows
+/// that the row does not show, each cropped with its arrow and the row
+/// around it at twice the size, dark and light, in a window 3440 wide.
+/// In `target/test-output/screens-arrows/`.
+#[test]
+#[ignore]
+fn area_header_arrows() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-arrows");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+    let mut recorded = false;
+    let width = 3440.0;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(width, 1000.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(
+            move |ui, app: &mut Moonglow| {
+                if !recorded {
+                    recorded = true;
+                    mg_uikit::header::record_headers(ui.ctx());
+                }
+                app.ui(ui)
+            },
+            app,
+        );
+    themed(&mut h);
+    h.run_steps(3);
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(15);
+    let header = "Area header";
+    for (arrow, name) in [("Lighting", "lighting"), ("Overlays", "overlays")] {
+        let at = h.get_by_label(header).get_by_label(arrow).rect();
+        h.get_by_label(header).get_by_label(arrow).click();
+        h.run_steps(3);
+        // (The pointer off the arrow, so that it is not drawn over it.)
+        h.event(egui::Event::PointerMoved(egui::pos2(20.0, 900.0)));
+        h.run_steps(6);
+        let record = mg_uikit::header::records(&h.ctx, header).into_iter().next().expect("drawn");
+        let popover = record.popover.expect("the arrow's popover");
+        // (From the switch before the arrow to the popover's far edge.)
+        let around = popover.union(at).union(at.translate(egui::vec2(-120.0, 0.0)));
+        for light in [false, true] {
+            h.state_mut().settings.light_theme = light;
+            h.run_steps(3);
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / width;
+            let x = ((around.left() - 12.0) * ppp).max(0.0) as u32;
+            let y = ((record.row.top() - 2.0) * ppp).max(0.0) as u32;
+            let w = (((around.width() + 24.0) * ppp) as u32).min(image.width() - x);
+            let hh = (((around.bottom() - record.row.top() + 12.0) * ppp) as u32)
+                .min(image.height() - y);
+            let part = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+            let big = image::imageops::resize(&part, w * 2, hh * 2, image::imageops::Nearest);
+            let theme = if light { "light" } else { "dark" };
+            big.save(dir.join(format!("{name}-arrow-{theme}.png"))).unwrap();
+        }
+        h.state_mut().settings.light_theme = light();
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+    }
 }
 
 /// The View menu: its panes ticked, the tick drawn in the room its row
@@ -6677,6 +7367,91 @@ fn palette_categories_window() {
     shoot(&mut h, &dir, "palette-categories");
     h.get_by_label("Remove").click();
     shoot(&mut h, &dir, "palette-categories-remove");
+}
+
+/// Palette Categories' New Palette…: the window from nothing, from the
+/// game's categories and from a skeleton file, each with what moves
+/// (`palette-new-nothing`, `palette-new-game`, `palette-new-file`); and
+/// the Custom palette after a palette from nothing is made
+/// (`palette-new-made`).
+#[test]
+#[ignore]
+fn palette_new_window() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let scratch = mg_testkit::scratch_dir("screens-palette-new");
+    let mut m = mg_module::Module::new();
+    m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+    let game = mg_rules::GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    for (name, from) in
+        [("mg_chest_a", "plc_chest1"), ("mg_chest_b", "plc_chest1"), ("mg_barrel", "plc_barrel")]
+    {
+        let data = game.resman.get_named(from, ResType::UTP).unwrap().into_owned();
+        let mut g = mg_gff::Gff::read(&data).unwrap();
+        g.root
+            .set("TemplateResRef", mg_gff::Value::resref(mg_core::ResRef::from_str(name).unwrap()));
+        if name == "mg_barrel" {
+            // (Military, which the file lacks.)
+            g.root.set("PaletteID", mg_gff::Value::Byte(8));
+        }
+        m.set_gff(ResKey::parse(name, ResType::UTP).unwrap(), &g).unwrap();
+    }
+    let path = scratch.join("palette.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    // A skeleton file: the game's Containers & Switches (6) and one of its
+    // own, first.
+    let mut file = mg_gff::Gff::new(*b"ITP ");
+    let category = |name: &str, id: u8| {
+        let mut s = mg_gff::Struct::new(1);
+        s.set("NAME", mg_gff::Value::String(name.as_bytes().to_vec()));
+        s.set("ID", mg_gff::Value::Byte(id));
+        s
+    };
+    let main = vec![category("Village Props", 40), category("Containers", 6)];
+    file.root.set("MAIN", mg_gff::Value::List(main));
+    file.root.set("RESTYPE", mg_gff::Value::Word(ResType::UTP.0));
+    let itp = scratch.join("village.itp");
+    std::fs::write(&itp, file.to_bytes().unwrap()).unwrap();
+    let dialogs = NoDialogs { open: vec![itp], ..Default::default() };
+    let mut app = Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(dialogs));
+    app.open_module(&path);
+    show_palette(&mut app);
+    app.palette.kind = mg_module::palette::BlueprintKind::Placeable;
+    app.palette.tiles = false;
+    app.palette.custom = true;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run();
+    h.get_by_label("More").click();
+    h.run();
+    h.get_by_label("Categories…").click();
+    h.run();
+    h.get_by_label("New Palette…").click();
+    h.run();
+    shoot(&mut h, &dir, "palette-new-nothing");
+    h.get_by_label("The game's categories").click();
+    h.run();
+    shoot(&mut h, &dir, "palette-new-game");
+    h.get_by_label("A skeleton file").click();
+    h.run();
+    h.get_by_label("Choose File…").click();
+    h.run();
+    shoot(&mut h, &dir, "palette-new-file");
+    h.get_by_label("Nothing: one category to begin with").click();
+    h.run();
+    h.get_by_label("Make").click();
+    h.run();
+    h.state_mut().palette_categories = None;
+    h.run();
+    // (Its one category opened.)
+    if let Some(n) = h.query_all_by_label_contains("Unsorted").last() {
+        n.click();
+    }
+    h.run();
+    shoot(&mut h, &dir, "palette-new-made");
 }
 
 #[test]
@@ -7635,6 +8410,72 @@ fn tile_textures() {
         h.run_steps(20);
         shoot(&mut h, &dir, &format!("tile-textures-{name}-tileset-editor-narrow"));
     }
+}
+
+/// The tiles palette's Gallery with a feature chosen by a click on its
+/// picture, then W held with the pointer over the area's view: the
+/// camera moves (br88), and the grid's margins either side (br88).
+#[test]
+#[ignore]
+fn tile_gallery_keys() {
+    use egui::accesskit::Role;
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+    app.settings.palette_gallery = true;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    h.run_steps(3);
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(5);
+    h.state_mut().palette.tiles = true;
+    h.state_mut().palette.filter = "wall".into();
+    for _ in 0..40 {
+        h.run_steps(2);
+    }
+    let view = egui::pos2(500.0, 450.0);
+    h.hover_at(view);
+    h.run_steps(2);
+    let count = h
+        .query_all_by(|n| n.role() == Role::List && n.label().as_deref() == Some("Groups"))
+        .next()
+        .and_then(|g| g.accesskit_node().data().size_of_set())
+        .expect("a grid of groups");
+    h.get_by(|n| {
+        n.role() != Role::List
+            && n.data().size_of_set() == Some(count)
+            && n.data().position_in_set() == Some(1)
+    })
+    .click();
+    for _ in 0..20 {
+        h.run_steps(2);
+    }
+    h.hover_at(view);
+    h.run_steps(2);
+    shoot(&mut h, &dir, "tile-gallery-keys-chosen");
+    let event = |pressed| egui::Event::Key {
+        key: egui::Key::W,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(event(true));
+    h.run_steps(4);
+    h.event(event(false));
+    h.run_steps(2);
+    shoot(&mut h, &dir, "tile-gallery-keys-after-w");
 }
 
 #[test]
@@ -8651,6 +9492,86 @@ fn delete_says_what_names_it() {
             [key("start", ResType::ARE), key("yard", ResType::ARE), key("caller", ResType::NSS)];
         h.state_mut().run(mg_ui::Action::DeleteChosenDialog(chosen.to_vec()));
         shoot(&mut h, &dir, "delete-several");
+    }
+}
+
+/// The palette's Delete of a blueprint placed in two areas
+/// (`palette-delete-1.png`, `-2` at twice the pixels), and of an item
+/// blueprint, one lying in an area, whose window says the items held stay
+/// (`palette-delete-item-1.png`, `-2`).
+#[test]
+#[ignore]
+fn palette_delete_with_instances() {
+    use mg_gff::{Gff, Struct, Value};
+    use mg_schema::{StructExt, ifo};
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::output_dir("screens");
+    let scratch = mg_testkit::scratch_dir("screens-palette-delete");
+    let key = |name: &str, t| ResKey::parse(name, t).unwrap();
+    let rr = |name: &str| mg_core::ResRef::from_str(name).unwrap();
+    let mut m = mg_module::Module::new();
+    let mut info = Gff::new(*b"IFO ");
+    for area in ["market", "harbor"] {
+        let mut listed = ifo::MOD_AREA_LIST.new_item();
+        listed.write(&ifo::mod_area_list::AREA_NAME, rr(area));
+        info.root.items_mut(&ifo::MOD_AREA_LIST).push(listed);
+        m.set(key(area, ResType::ARE), Gff::new(*b"ARE ").to_bytes().unwrap());
+    }
+    m.set_info(&info).unwrap();
+    let placed = |id: u32, template: &str, tag: &str| {
+        let mut s = Struct::new(id);
+        s.set("TemplateResRef", Value::resref(rr(template)));
+        s.set("Tag", Value::String(tag.as_bytes().to_vec()));
+        s
+    };
+    for (bp, t) in [("mg_gate", ResType::UTW), ("mg_lantern", ResType::UTI)] {
+        let mut g = Gff::new(*b"UTW ");
+        g.root.set("TemplateResRef", Value::resref(rr(bp)));
+        m.set_gff(key(bp, t), &g).unwrap();
+    }
+    for (area, gates, lying) in [("market", 2, 1), ("harbor", 1, 0)] {
+        let mut git = Gff::new(*b"GIT ");
+        let names = ["WP_GATE_NORTH", "WP_GATE_SOUTH"];
+        let list = (0..gates).map(|i| placed(5, "mg_gate", names[i])).collect();
+        git.root.set("WaypointList", Value::List(list));
+        let items = (0..lying).map(|_| placed(0, "mg_lantern", "LANTERN")).collect();
+        git.root.set("List", Value::List(items));
+        m.set_gff(key(area, ResType::GIT), &git).unwrap();
+    }
+    m.set(key("notes", ResType::NSS), b"void main() { }\n".to_vec());
+    let path = scratch.join("palette-delete.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    for scale in [1.0, 2.0] {
+        let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+        app.settings.no_last_area = true;
+        app.open_module(&path);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1100.0, 700.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        h.run();
+        h.state_mut().delete_blueprints(vec![key("mg_gate", ResType::UTW)]);
+        assert!(h.state().palette_delete.is_some());
+        shoot(&mut h, &dir, &format!("palette-delete-{scale}"));
+        h.state_mut().palette_delete = None;
+        h.state_mut().delete_blueprints(vec![key("mg_lantern", ResType::UTI)]);
+        assert!(h.state().palette_delete.is_some());
+        shoot(&mut h, &dir, &format!("palette-delete-item-{scale}"));
+        h.state_mut().palette_delete = None;
+        // The module tree's Delete… of the gate's blueprint and a script
+        // chosen together: the same choice, in its window.
+        let chosen = vec![key("mg_gate", ResType::UTW), key("notes", ResType::NSS)];
+        h.state_mut().run(mg_ui::Action::DeleteChosenDialog(chosen));
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.query_by_label("Reading the module's references…").is_none() {
+                break;
+            }
+        }
+        assert!(h.query_by_label("Delete with 3 Instances").is_some());
+        shoot(&mut h, &dir, &format!("tree-delete-instances-{scale}"));
+        h.state_mut().confirm_delete = None;
     }
 }
 
@@ -9837,7 +10758,7 @@ fn browser_overridden_copies() {
         .expect("its name");
     h.get_all_by_label("portraits.2da").find(|n| n.rect() == at).unwrap().click_secondary();
     h.run_steps(2);
-    apart(&h, "Open").click();
+    popup_item(&h, "View").click();
     h.run_steps(4);
     shoot(&mut h, &out, &format!("{shot}-copy"));
 }
@@ -11687,6 +12608,270 @@ names = ["bed", "beds", "cot", "bedroll"]
     eprintln!("{} (TDoD's: {})", dir.display(), tdod.is_some());
 }
 
+/// The placeables palette by where each blueprint comes from
+/// (`target/test-output/screens-palette-source/`), on a module of a few
+/// placeables of its own and a hak of two more, made here from the game's
+/// chest: the Custom palette with the Source filter on Module and Haks,
+/// its popover open (`palette-source-filter`, `-open`), the Standard one
+/// grouped by Source (`palette-source-grouped`); then the project's
+/// `[palette] stock = "mark"`, the game's blueprints marked in the list
+/// and the Gallery (`palette-stock-mark`, `-gallery`), and `"hide"`,
+/// the Standard palette without them and the More menu open
+/// (`palette-stock-hide`).
+#[test]
+#[ignore]
+fn palette_by_source() {
+    use mg_core::ResRef;
+    use mg_gff::{Gff, Value};
+    use mg_module::palette::BlueprintKind;
+    use mg_schema::{ExoString, StructExt, ifo};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-palette-source");
+    let user = dir.join("user");
+    let _ = std::fs::remove_dir_all(&user);
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    let mut app = Moonglow::new(
+        Some(GameInstall::new(&root, Some(user.clone()), "en")),
+        Box::new(NoDialogs::default()),
+    );
+    let game = app.game.clone().unwrap();
+    let chest = game.resman.get_named("plc_chest1", ResType::UTP).unwrap().to_vec();
+    let named = |resref: &str, name: &str| {
+        let mut g = Gff::read(&chest).unwrap();
+        let text =
+            mg_core::LocString::from_text(mg_core::Language::ENGLISH, mg_core::Gender::Male, name);
+        g.root.set("LocName", Value::LocString(text));
+        g.root.set("TemplateResRef", Value::resref(ResRef::from_str(resref).unwrap()));
+        g.to_bytes().unwrap()
+    };
+    let mut hak = mg_erf::ErfWriter::new(*b"HAK ");
+    for (r, n) in [("hk_crate", "Supply Crate"), ("hk_coffer", "Iron Coffer")] {
+        hak.add(ResRef::from_str(r).unwrap(), ResType::UTP, named(r, n)).unwrap();
+    }
+    std::fs::write(user.join("hak/mg_props.hak"), hak.to_bytes().unwrap()).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = mg_module::new::new_module(&game, "Sources", &mut rng).unwrap();
+    for (r, n) in [("my_chest", "Oak Chest"), ("my_strongbox", "Strongbox"), ("my_trunk", "Trunk")]
+    {
+        m.set(ResKey::parse(r, ResType::UTP).unwrap(), named(r, n));
+    }
+    // (No custom palette file: Moonglow makes it of the module's and its
+    // hak's blueprints.)
+    m.remove(&BlueprintKind::Placeable.custom_key());
+    let mut info = m.info().unwrap();
+    let mut item = ifo::MOD_HAK_LIST.new_item();
+    item.write(&ifo::mod_hak_list::MOD_HAK, ExoString::from("mg_props"));
+    info.root.set(ifo::MOD_HAK_LIST.label, Value::List(vec![item]));
+    m.set_info(&info).unwrap();
+    let path = dir.join("sources.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    // (Let go of, so the window can put the module's hak over it.)
+    drop(game);
+    let toml = dir.join("sources.moonglow.toml");
+    let _ = std::fs::remove_file(&toml);
+    app.open_module(&path);
+    app.palette_dock = true;
+    show_palette(&mut app);
+    app.palette.kind = BlueprintKind::Placeable;
+    (app.palette.tiles, app.palette.custom) = (false, true);
+    app.palette.filter.clear();
+    app.settings.palette_gallery = false;
+    app.settings.right_dock_width = Some(380);
+    let chosen = |specs: &[&str]| specs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    app.settings.palette_filter.insert("utp".into(), chosen(&["source/Module", "source/Haks"]));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 1000.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    settle(&mut h);
+    h.run_steps(8);
+    shoot(&mut h, &dir, "palette-source-filter");
+    if let Some(n) = h.query_by_label("Filter (2)") {
+        n.click();
+        h.run_steps(4);
+        shoot(&mut h, &dir, "palette-source-filter-open");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
+    h.state_mut().settings.palette_filter.clear();
+    h.state_mut().palette.custom = false;
+    h.state_mut().settings.palette_group_by.insert("utp".into(), "source".into());
+    h.run_steps(8);
+    shoot(&mut h, &dir, "palette-source-grouped");
+    h.state_mut().settings.palette_group_by.clear();
+    let stock = |h: &mut Harness<'_, Moonglow>, word: &str| {
+        std::fs::write(&toml, format!("[palette]\nstock = \"{word}\"\n")).unwrap();
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.module.project_file.apply(
+            "moonglow.toml",
+            &format!("[palette]\nstock = \"{word}\"\n"),
+            false,
+        );
+        h.run_steps(8);
+    };
+    stock(&mut h, "mark");
+    // (A search opens the categories with a match.)
+    h.state_mut().palette.filter = "chest".into();
+    h.run_steps(8);
+    shoot(&mut h, &dir, "palette-stock-mark");
+    h.state_mut().settings.palette_gallery = true;
+    // (Until the pictures are made.)
+    for _ in 0..40 {
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    settle(&mut h);
+    shoot(&mut h, &dir, "palette-stock-mark-gallery");
+    h.state_mut().settings.palette_gallery = false;
+    h.state_mut().palette.filter.clear();
+    stock(&mut h, "hide");
+    if let Some(n) = h.query_by_label("More") {
+        n.click();
+        h.run_steps(4);
+    }
+    shoot(&mut h, &dir, "palette-stock-hide");
+    eprintln!("{}", dir.display());
+}
+
+/// The placeables palette's Filter (`target/test-output/screens-palette-filter/`):
+/// `palette_grouped_by_kind`'s project with a second grouping
+/// (`[palette.property]`, authored here). Kind: Tables and Property:
+/// Large with Group by on Category, its popover open, in both themes; in
+/// a pane under 300 points wide; Group by Kind with Property: Large
+/// (`palette-filter-grouped`); and a group that is gone, which matches
+/// nothing (`palette-filter-stale`).
+#[test]
+#[ignore]
+fn palette_combined_filter() {
+    use mg_schema::{ExoString, StructExt, ifo};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-palette-filter");
+    let user = dir.join("user");
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    let tdod = (mg_testkit::builder_hak_dirs().into_iter())
+        .map(|d| d.join("tdod_blueprints.hak"))
+        .find(|h| h.is_file());
+    let mut m = mg_module::Module::new();
+    let mut info = mg_gff::Gff::new(*b"IFO ");
+    if let Some(hak) = &tdod {
+        let to = user.join("hak/tdod_blueprints.hak");
+        let _ = std::fs::remove_file(&to);
+        mg_testkit::link_or_copy(hak, &to).unwrap();
+        let mut item = ifo::MOD_HAK_LIST.new_item();
+        item.write(&ifo::mod_hak_list::MOD_HAK, ExoString::from("tdod_blueprints"));
+        info.root.set(ifo::MOD_HAK_LIST.label, mg_gff::Value::List(vec![item]));
+    }
+    m.set_info(&info).unwrap();
+    let path = dir.join("kinds.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    std::fs::write(
+        dir.join("kinds.moonglow.toml"),
+        r#"[palette.kind]
+types = ["utp"]
+words_of = '^.*?:\s*(.*?)\s*(?:,\s*after\b.*?)?\s*(?:\(|\[|$)'
+[[palette.kind.group]]
+name = "Plants"
+names = ["plant", "bush", "fern", "flower", "flowers", "ivy", "tree", "grass", "shrub", "weed"]
+[[palette.kind.group]]
+name = "Containers"
+names = ["chest", "barrel", "barrels", "crate", "crates", "box", "sack", "basket", "urn"]
+[[palette.kind.group]]
+name = "Food"
+names = ["food", "bread", "cheese", "meat", "fish", "fruit", "apple", "ham", "pie"]
+[[palette.kind.group]]
+name = "Lights"
+names = ["lamp", "lantern", "candle", "candles", "torch", "brazier", "chandelier"]
+[[palette.kind.group]]
+name = "Seats"
+names = ["chair", "chairs", "stool", "bench", "throne"]
+[[palette.kind.group]]
+name = "Tables"
+names = ["table", "tables", "desk", "counter"]
+[[palette.kind.group]]
+name = "Beds"
+names = ["bed", "beds", "cot", "bedroll"]
+
+[palette.property]
+types = ["utp"]
+words_of = '^.*?:\s*(.*?)\s*(?:,\s*after\b.*?)?\s*(?:\(|\[|$)'
+[[palette.property.group]]
+name = "Large"
+names = ["large", "big", "huge", "long", "tall"]
+[[palette.property.group]]
+name = "Small"
+names = ["small", "tiny", "short"]
+[[palette.property.group]]
+name = "Broken"
+names = ["broken", "ruined", "damaged", "rotten"]
+[[palette.property.group]]
+name = "Lit"
+names = ["lit", "burning", "fire", "glowing"]
+[[palette.property.group]]
+name = "Open"
+names = ["open", "opened"]
+"#,
+    )
+    .unwrap();
+    let mut app = Moonglow::new(
+        Some(GameInstall::new(&root, Some(user), "en")),
+        Box::new(NoDialogs::default()),
+    );
+    app.open_module(&path);
+    app.palette_dock = true;
+    show_palette(&mut app);
+    app.palette.kind = mg_module::palette::BlueprintKind::Placeable;
+    (app.palette.tiles, app.palette.custom) = (false, false);
+    app.palette.filter.clear();
+    app.settings.palette_gallery = false;
+    let chosen = |specs: &[&str]| specs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    app.settings.palette_filter.insert("utp".into(), chosen(&["kind/Tables", "property/Large"]));
+    let mut held = Some(app);
+    for light in [false, true] {
+        let theme = if light { "light" } else { "dark" };
+        let mut app = held.take().expect("the window");
+        app.settings.light_theme = light;
+        app.settings.right_dock_width = Some(380);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 1000.0))
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        h.run_steps(8);
+        shoot_in(&mut h, &dir, &format!("palette-filter-{theme}"), light);
+        h.get_by_label("Filter (2)").click();
+        h.run_steps(4);
+        shoot_in(&mut h, &dir, &format!("palette-filter-open-{theme}"), light);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        if light {
+            // A pane under 300 points: the chips wrap under Filter.
+            h.state_mut().settings.right_dock_width = Some(270);
+            h.run_steps(8);
+            shoot_in(&mut h, &dir, "palette-filter-narrow", light);
+            h.state_mut().settings.right_dock_width = Some(380);
+            // Group by Kind, Property: Large on top of it.
+            let s = &mut h.state_mut().settings;
+            s.palette_group_by.insert("utp".into(), "kind".into());
+            s.palette_filter.insert("utp".into(), chosen(&["property/Large"]));
+            h.run_steps(8);
+            shoot_in(&mut h, &dir, "palette-filter-grouped", light);
+            // A group renamed since: its chip grayed, nothing shown.
+            let s = &mut h.state_mut().settings;
+            s.palette_group_by.remove("utp");
+            s.palette_filter.insert("utp".into(), chosen(&["property/Huge"]));
+            h.run_steps(8);
+            shoot_in(&mut h, &dir, "palette-filter-stale", light);
+            h.state_mut()
+                .settings
+                .palette_filter
+                .insert("utp".into(), chosen(&["kind/Tables", "property/Large"]));
+        }
+        held = Some(h.into_state());
+    }
+    eprintln!("{} (TDoD's: {})", dir.display(), tdod.is_some());
+}
+
 /// The theme's second round (`target/test-output/screens-theme-rows/`): a
 /// game blueprint viewed (its check boxes read only, one under the
 /// pointer), a script's editor with the keys (no frame around the code)
@@ -12227,6 +13412,79 @@ fn shell_outliner() {
     }
     shoot(&mut h, &dir, "shell_outliner_filter");
     crop(&mut h, "shell_outliner_filter_crop");
+}
+
+/// The Outliner's Start Location row (5.13.0), first above the kinds of
+/// the area the module starts in: Chapter1's `map_m1q1a` made its start
+/// area, at scales 1 and 2, the row not selected
+/// (`shell_outliner_start_<scale>x.png`) and selected in the view, marked
+/// (`shell_outliner_start_marked_<scale>x.png`); the Left Dock's lower part.
+#[test]
+#[ignore]
+fn shell_outliner_start() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("shell");
+    std::fs::create_dir_all(&dir).unwrap();
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    for scale in [1.0_f32, 2.0] {
+        let rs = egui_kittest::wgpu::create_render_state(
+            mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        );
+        let mut app = Moonglow::new(
+            Some(GameInstall::new(&root, None, "en")),
+            Box::new(NoDialogs::default()),
+        );
+        app.set_render_state(rs.clone());
+        app.settings.no_last_area = true;
+        // (The game's module is changed in memory alone.)
+        app.settings.no_autosave = true;
+        app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 900.0))
+            .with_pixels_per_point(scale)
+            .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        h.run_steps(3);
+        let entry = mg_edit::Edit::SetField {
+            key: ResKey::parse("module", ResType::IFO).unwrap(),
+            path: GffPath::root(),
+            label: "Mod_Entry_Area".into(),
+            value: Some(mg_gff::Value::resref(area)),
+        };
+        h.state_mut()
+            .actions
+            .push(mg_ui::Action::Apply(mg_edit::Command::new("Start", vec![entry])));
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+        h.run_steps(5);
+        show_palette(h.state_mut());
+        for _ in 0..20 {
+            h.step();
+        }
+        let crop = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            let header = h.get_by_label(mg_ui::OUTLINER).get_by_label("Collapse All").rect();
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / 1600.0;
+            let (x, y) = (0, ((header.center().y - 13.0 - 22.0) * ppp) as u32);
+            let foot = (((header.center().y + 300.0) * ppp) as u32).min(image.height());
+            let (w, hh) = ((272.0 * ppp) as u32, foot - y);
+            let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+            crop.save(picture_dir(&dir).join(format!("{name}_{scale}x.png"))).unwrap();
+        };
+        h.get_by_label(mg_ui::OUTLINER).get_by_label("Start Location, where players start");
+        crop(&mut h, "shell_outliner_start");
+        {
+            let view = h.state_mut().area_views.get_mut(&area).unwrap();
+            view.selection.clear();
+            view.start_selected = true;
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+        crop(&mut h, "shell_outliner_start_marked");
+    }
 }
 
 #[test]
@@ -13666,6 +14924,9 @@ fn board_main_custom_light() {
     assert!(found, "no place near the pyre whose menu has Add Light Here");
     h.get_by_label_contains("Add Light Here").hover();
     h.run_steps(3);
+    // (The submenu open: each light's dot inside the menu's margin, as the
+    // other menus' icons are.)
+    shoot(&mut h, &board_dir(), "board_main_add_light_menu");
     h.get_by_label("Custom Light…").click();
     h.run_steps(5);
     assert_eq!(h.state().right_dock_shows(), Some(mg_ui::Panel::LightMaker));
@@ -13675,6 +14936,24 @@ fn board_main_custom_light() {
     h.run_steps(5);
     rest_pointer(&mut h);
     shoot(&mut h, &board_dir(), "board_main_custom_light_flicker");
+}
+
+/// `board_main` with the palette's Lights chosen: each light's row a dot
+/// of its color inside the row's padding, then its name (as the area
+/// menu's Add Light Here draws them), White chosen.
+#[test]
+#[ignore]
+fn board_main_palette_lights() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let mut h = board_window(&root, egui::vec2(1600.0, 900.0));
+    h.run_steps(3);
+    h.get_by_label("Palette types").get_by_label("Lights").click();
+    h.run_steps(3);
+    h.get_by_label("White").click();
+    h.run_steps(3);
+    rest_pointer(&mut h);
+    shoot(&mut h, &board_dir(), "board_main_palette_lights");
 }
 
 /// `board_main` with Problems open (M4's U28): Build Module's findings of
@@ -13765,6 +15044,73 @@ fn problems_copy_menus() {
     h.run_steps(5);
     assert!(h.query_by_label(mg_ui::problems::SAVE_AS).is_some(), "the heading's menu open");
     shoot(&mut h, &board_dir(), "problems_heading_menu");
+}
+
+/// `board_main` with Problems filtered (a builder's ask, BR57): Verify's
+/// and Build's findings, the filter's box holding "missing" and Warnings
+/// toggled off, the bar saying how many are shown of how many; at 1600 by
+/// 900, and in a window 480 wide, where the toggles fold to their icons.
+#[test]
+#[ignore]
+fn problems_filter() {
+    use mg_module::doctor::Severity;
+    use mg_ui::problems::{Go, Problem, Source};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    for (size, name) in [
+        (egui::vec2(1600.0, 900.0), "problems_filter"),
+        (egui::vec2(480.0, 760.0), "problems_filter_narrow"),
+    ] {
+        let mut h = board_window(&root, size);
+        let utp = |n: &str| ResKey::parse(n, ResType::UTP).unwrap();
+        let p = |severity, n: &str, message: &str, check: &str| {
+            let go = Some(Go::Resource(utp(n)));
+            let mut p = Problem::new(severity, format!("{n}.utp"), message.into(), go);
+            p.check = check.into();
+            p
+        };
+        let verify = vec![
+            p(
+                Severity::Error,
+                "chest_01",
+                "Model › chest_01.utp › Appearance: plc_x99 is missing",
+                "set-model",
+            ),
+            p(
+                Severity::Error,
+                "barrel_02",
+                "Script › barrel_02.utp › OnUsed: mg_gone is missing",
+                "script",
+            ),
+            p(
+                Severity::Warning,
+                "door_03",
+                "Portrait › door_03.utd: po_gone is missing",
+                "portrait",
+            ),
+            p(
+                Severity::Warning,
+                "crate_04",
+                "Tag › crate_04.utp: the tag is longer than 32",
+                "tag",
+            ),
+        ];
+        let build = vec![p(Severity::Error, "sign_05", "Unused (source and compiled)", "")];
+        let now = h.state().ws.as_ref().map(|ws| ws.revision());
+        h.state_mut().problems.replace(Source::Verify, verify, now);
+        h.state_mut().problems.replace(Source::Build, build, now);
+        h.state_mut().problems.filter.text = "missing".into();
+        h.state_mut().problems.filter.hide_warnings = true;
+        h.state_mut().settings.hide_log = false;
+        h.state_mut().settings.bottom_dock_height = Some(220);
+        h.run_steps(3);
+        if h.state().bottom_dock_shows() != Some(mg_ui::Panel::Problems) {
+            h.get_by_label("Status Bar").get_by_label("Problems").click();
+        }
+        h.run_steps(5);
+        assert!(h.query_by_label("2 of 5 shown").is_some(), "the count");
+        shoot(&mut h, &board_dir(), name);
+    }
 }
 
 /// The area editor at 1280 by 800, in front of Module Properties, a
@@ -13928,8 +15274,8 @@ fn area_paint_brush() {
     // A Snap combo box open from inside the popover: the popover stays.
     header(&h, "Brush");
     h.run_steps(4);
-    let pop = h.query_all_by_label("Brush").find(|n| n.query_by_label("Snap").is_some());
-    pop.expect("the Brush popover").get_by_label("Snap").click();
+    let pop = h.query_all_by_label("Brush").find(|n| n.query_by_label("Snap grid").is_some());
+    pop.expect("the Brush popover").get_by_label("Snap grid").click();
     h.run_steps(4);
     shoot(&mut h, &dir, "area-paint-brush-snap-open");
     h.key_press(egui::Key::Escape);
@@ -14267,11 +15613,11 @@ fn gizmo_states_on(ground: &str, tileset: &str) {
     let a_turn = 0.75 + 0.9;
     hover(&mut h, "hover_ring", false, ring(a_turn), pivot);
     // The ring dragged 45 degrees in 15 degree steps.
-    h.state_mut().settings.snap_angle = Some(15);
+    h.state_mut().settings.snapping.set_angle(Some(15));
     h.run_steps(2);
     let path: Vec<_> = (0..=6).map(|k| screen(&h, ring(a_turn + 0.785 * k as f32 / 6.0))).collect();
     drag(&mut h, "drag_ring", false, &path, pivot);
-    h.state_mut().settings.snap_angle = None;
+    h.state_mut().settings.snapping.set_angle(None);
     h.run_steps(2);
     shift(&mut h, true);
     shot(&mut h, "shift_dynamic", pivot);
@@ -17049,6 +18395,39 @@ fn board_appearance_gallery() {
     shoot(&mut h, &board_dir(), "board_appearance_gallery");
 }
 
+/// The Appearance panel's Textures (RulesOfOverwatch's request): the
+/// Appearance Gallery on Doors, found by "Wood Jail Door" and its picture
+/// clicked, the panel scrolled to its Textures: each texture dwc_gen_02
+/// draws, with what it is and where it loads from, those found nowhere in
+/// the error color (`appearance_textures`, 1600 by 900).
+#[test]
+#[ignore]
+fn appearance_textures() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let mut h = board_window(&root, egui::vec2(1600.0, 900.0));
+    h.state_mut().actions.push(mg_ui::Action::PlaceableGallery);
+    frames_until(&mut h, "the Appearance Gallery", |h| {
+        h.state().active_editor() == Some(&mg_ui::Tab::PlaceableGallery)
+    });
+    if let Some(g) = h.state_mut().placeable_gallery.as_mut() {
+        g.kind = mg_ui::appearance_gallery::Kind::Door;
+        g.filter = "Wood Jail Door".into();
+    }
+    frames_until(&mut h, "the door's picture", |h| {
+        h.query_all_by_label("Wood Jail Door").any(|n| n.rect().height() > 60.0)
+    });
+    h.get_all_by_label("Wood Jail Door").find(|n| n.rect().height() > 60.0).unwrap().click();
+    pictures_shown(&mut h);
+    frames_until(&mut h, "the Textures", |h| {
+        h.query_all_by(|n| n.value().is_some_and(|v| v.starts_with("Textures ("))).count() > 0
+    });
+    h.get_by(|n| n.value().as_deref() == Some("twc03_planks")).scroll_to_me();
+    settle(&mut h);
+    rest_pointer(&mut h);
+    shoot(&mut h, &board_dir(), "appearance_textures");
+}
+
 /// The Appearance Gallery tab where a builder has it (M4's U26), each
 /// opened on its own (Tools › Appearance Gallery, Placeables, a
 /// picture clicked so its panels show it): split beside an area
@@ -18783,6 +20162,163 @@ fn areas_alone_by_double_click() {
     dock_shot(&mut h, "03-shown-again");
 }
 
+/// The Areas group opened out (the default) beside fitted, with a module
+/// of 300 areas made here (`MG_AREAS`): the tree at its top and its end, the other
+/// groups hidden, filtered, an area far down brought into view, with the
+/// Outliner under the panel (an area open) and folded, the handle's tip
+/// and its menu. The Left Dock cropped in `screens/areas-open/`.
+#[test]
+#[ignore]
+fn areas_opened_out() {
+    use mg_module::ModuleLocation;
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    use mg_ui::AreasHeight;
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("areas-open");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let game = mg_rules::GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = new_module(&game, "Many Areas", &mut rng).unwrap();
+    let mut areas = Vec::new();
+    // (`MG_AREAS=2000`: so many instead.)
+    let count = std::env::var("MG_AREAS").ok().and_then(|n| n.parse().ok()).unwrap_or(300);
+    for i in 0..count {
+        let spec = AreaSpec {
+            name: format!("District {i:03}"),
+            tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+            width: 2,
+            height: 2,
+        };
+        areas.push(add_area(&mut m, &game, &spec, &mut rng).unwrap());
+    }
+    areas.sort();
+    let path = mg_testkit::scratch_dir("areas-open-module").join("many.mod");
+    m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+    let size = egui::vec2(1600.0, 900.0);
+    let mut h = shell_window(&root, size);
+    h.state_mut().open_module(&path);
+    h.run_steps(10);
+    let dock_shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+        let dock = h.state().left_dock_rect().expect("the Left Dock");
+        let image = h.render().expect("render");
+        let ppp = image.width() as f32 / size.x;
+        let (x, y) = ((dock.left() * ppp) as u32, (dock.top() * ppp) as u32);
+        // (As wide again beside the dock: a menu or a tip.)
+        let (w, hh) = ((dock.width() * 2.0 * ppp) as u32, (dock.height() * ppp) as u32);
+        let crop = image::imageops::crop_imm(&image, x, y, w, hh).to_image();
+        crop.save(picture_dir(&dir).join(format!("{name}.png"))).unwrap();
+    };
+    let tab = mg_ui::Tab::Area(areas[0]);
+    for (height, what) in [(AreasHeight::Fit, "fit"), (AreasHeight::Open, "open")] {
+        for outliner in [false, true] {
+            if outliner {
+                h.state_mut().actions.push(mg_ui::Action::OpenTab(tab.clone()));
+            }
+            for (alone, with) in [(false, ""), (true, "_alone")] {
+                h.state_mut().settings.areas_height = height;
+                h.state_mut().settings.areas_alone = alone;
+                let pane = if outliner { "_outliner" } else { "" };
+                let end = if height == AreasHeight::Fit { areas[0] } else { areas[count - 1] };
+                for (to, place) in
+                    [(areas[0], "_top"), (areas[count / 2], "_middle"), (end, "_end")]
+                {
+                    h.state_mut().tree_reveal =
+                        Some((mg_resman::ResKey::new(to, mg_core::ResType::ARE), false));
+                    h.run_steps(20);
+                    h.hover_at(egui::pos2(900.0, 500.0));
+                    h.run_steps(10);
+                    dock_shot(&mut h, &format!("{what}{pane}{with}{place}"));
+                }
+            }
+            h.state_mut().settings.areas_alone = false;
+            let pane = if outliner { "_outliner" } else { "" };
+            for (typed, found) in [("2", "_filter_many"), ("district17", "_filter_few")] {
+                h.get_by_label("Filter Module Tree").click();
+                h.run_steps(3);
+                h.event(egui::Event::Text(typed.into()));
+                h.run_steps(20);
+                dock_shot(&mut h, &format!("{what}{pane}{found}"));
+                h.get_by_label("Clear Filter").click();
+                h.run_steps(20);
+            }
+            if outliner {
+                let fold = h.get_by_label(mg_ui::OUTLINER).get_by_label(mg_ui::FOLD_OUTLINER);
+                fold.click();
+                h.run_steps(10);
+                dock_shot(&mut h, &format!("{what}_outliner_folded"));
+                let fold = h.get_by_label(mg_ui::UNFOLD_OUTLINER);
+                fold.click();
+                h.run_steps(10);
+                h.state_mut().actions.push(mg_ui::Action::CloseTab(tab.clone()));
+                h.run_steps(10);
+            }
+        }
+    }
+    // The handle's tip and its menu, fitted.
+    h.state_mut().settings.areas_height = AreasHeight::Fit;
+    h.run_steps(10);
+    let at = h.get_by_label("Resize the Areas Group").rect().center();
+    h.hover_at(at);
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    dock_shot(&mut h, "handle_tip");
+    h.get_by_label("Resize the Areas Group").click_secondary();
+    h.run_steps(10);
+    dock_shot(&mut h, "handle_menu");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(5);
+    // A drag from opened out: the handle under the last area, taken up a
+    // row, held and let go (nothing is dragged there); what its tip says
+    // then, and its menu.
+    h.state_mut().settings.areas_height = AreasHeight::Open;
+    h.run_steps(10);
+    let last = mg_resman::ResKey::new(areas[count - 1], mg_core::ResType::ARE);
+    h.state_mut().tree_reveal = Some((last, false));
+    h.run_steps(20);
+    let over = h.get_by_label("Module Tree Rows").rect().center();
+    h.hover_at(over);
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.run_steps(20);
+    dock_shot(&mut h, "drag_1_before");
+    let at = h.get_by_label("Resize the Areas Group").rect().center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.hover_at(at);
+    h.run_steps(2);
+    h.event(button(at, true));
+    h.run_steps(2);
+    let to = at - egui::vec2(0.0, 22.0);
+    for y in [8.0, 15.0, 22.0] {
+        h.hover_at(at - egui::vec2(0.0, y));
+        h.run_steps(2);
+    }
+    dock_shot(&mut h, "drag_2_held");
+    h.event(button(to, false));
+    h.run_steps(10);
+    eprintln!("after the drag from Open Out: {:?}", h.state().settings.areas_height);
+    h.hover_at(egui::pos2(900.0, 500.0));
+    h.run_steps(5);
+    dock_shot(&mut h, "drag_3_let_go");
+    let grip = h.get_by_label("Resize the Areas Group").rect().center();
+    h.hover_at(grip);
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    dock_shot(&mut h, "drag_4_tip");
+    h.get_by_label("Resize the Areas Group").click_secondary();
+    h.run_steps(10);
+    dock_shot(&mut h, "drag_5_menu");
+}
+
 /// The owner's report on 5.7.0: the Areas group's grip in the Module
 /// panel over the Outliner (Chapter1's 113 areas) dragged far down, held
 /// and let go; the Outliner folded with that height kept and the tree
@@ -18940,4 +20476,2693 @@ fn palette_lower_half_selection() {
             shot(&mut h, name);
         }
     }
+}
+
+/// The lists of an armor's colors opened, the armor's and a part's own,
+/// with the game's palettes (176 rows) and with a `pal_cloth01` of 256,
+/// of 128, of 40 and of 1 in the user folder's override; at 1 and 2 scales.
+#[test]
+#[ignore]
+fn item_color_lists_by_the_palettes_rows() {
+    let Some(root) = mg_testkit::nwn_root() else { return };
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::scratch_dir("screens-color-lists");
+    for rows in [176u32, 256, 128, 40, 1] {
+        let user = mg_testkit::scratch_dir(&format!("screens-color-lists-{rows}"));
+        std::fs::create_dir_all(user.join("override")).unwrap();
+        if rows != 176 {
+            let mut pal = mg_image::Rgba::new(256, rows);
+            for (i, p) in pal.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % 256, i as u32 / 256);
+                let [r, g, b] =
+                    [y * 7, y * 13 + 80, y * 3 + 160].map(|c| (c % 256) * (x + 64) / 320);
+                p.copy_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
+            std::fs::write(user.join("override/pal_cloth01.tga"), mg_image::write_tga(&pal))
+                .unwrap();
+        }
+        for (shown, what, scale) in
+            [("200", "Cloth 1", 1.0), ("210", "Torso Cloth 1", 1.0), ("200", "Cloth 1", 2.0)]
+        {
+            let mut app = Moonglow::new(
+                Some(GameInstall::new(&root, Some(user.clone()), "en")),
+                Box::new(NoDialogs::default()),
+            );
+            let key = ResKey::parse("nw_aarcl001", ResType::UTI).unwrap();
+            let data = app.game.as_deref().unwrap().resman.get(&key).unwrap();
+            let mut gff = mg_gff::Gff::read(&data).unwrap();
+            gff.root.set("Cloth1Color", mg_gff::Value::Byte(200));
+            gff.root.set("APart_7_Col_2", mg_gff::Value::Byte(210));
+            let mut m = mg_module::Module::new();
+            m.set(key, gff.to_bytes().unwrap());
+            let path = dir.join(format!("colors{rows}{what}{scale}.mod"));
+            m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+            app.open_module(&path);
+            app.blueprint_pages.insert((key, GffPath::root()), "Appearance");
+            app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Blueprint(key)));
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1000.0, 860.0))
+                .with_pixels_per_point(scale)
+                .wgpu()
+                .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+            settle(&mut h);
+            let combo = egui::accesskit::Role::ComboBox;
+            (h.get_all_by_value(shown).find(|n| n.accesskit_node().role() == combo))
+                .unwrap()
+                .click();
+            settle(&mut h);
+            let name = format!("{rows}-{what}-{scale}x");
+            shoot(&mut h, &dir, &name);
+            // The list's end.
+            let of = format!("{what} ");
+            h.query_all_by(|n| n.label().is_some_and(|l| l.starts_with(&of)))
+                .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+                .rfind(|n| n.accesskit_node().label().unwrap()[of.len()..].parse::<u8>().is_ok())
+                .unwrap()
+                .scroll_to_me();
+            settle(&mut h);
+            shoot(&mut h, &dir, &format!("{name}-end"));
+        }
+    }
+}
+
+/// GitHub issue 57: the module tree's Left Dock with an area's tab open,
+/// after it is closed, and after another area's row is clicked: one row
+/// marked, then none, then the one clicked (two were, the report).
+/// Scale 1 and 2, in `screens/tree-mark-57/`.
+#[test]
+#[ignore]
+fn tree_mark_after_the_tab_closes() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("tree-mark-57");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    for scale in [1.0, 2.0] {
+        let size = egui::vec2(1400.0, 860.0);
+        let rs = egui_kittest::wgpu::create_render_state(
+            mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        );
+        let mut app = Moonglow::new(
+            Some(GameInstall::new(&root, None, "en")),
+            Box::new(NoDialogs::default()),
+        );
+        app.set_render_state(rs.clone());
+        app.settings.no_last_area = true;
+        app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(scale)
+            .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        unfold_left_dock(&mut h);
+        h.run_steps(3);
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            h.hover_at(egui::pos2(1000.0, 500.0));
+            settle(h);
+            let dock = h.state().left_dock_rect().expect("the Left Dock");
+            let image = h.render().expect("render");
+            let [x, y, w, t] = [dock.left(), dock.top(), dock.width(), dock.height() / 2.0]
+                .map(|v| (v * scale) as u32);
+            let crop = image::imageops::crop_imm(&image, x, y, w, t).to_image();
+            crop.save(picture_dir(&dir).join(format!("{name}@{scale}x.png"))).unwrap();
+        };
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+        h.run_steps(10);
+        shot(&mut h, "1-open");
+        h.state_mut().actions.push(mg_ui::Action::CloseTab(mg_ui::Tab::Area(area)));
+        h.run_steps(6);
+        shot(&mut h, "2-closed");
+        // Another area's row clicked.
+        h.get_by_label("Module Tree Rows").get_by_label("m1q3a").click();
+        h.run_steps(4);
+        shot(&mut h, "3-another-chosen");
+    }
+}
+
+/// El Grillo's three reports on the Areas group's line (5.11.0), as he
+/// did them, with 300 areas, fitted and opened out: the line dragged
+/// down as far as it goes, the groups hidden and something typed in the
+/// Filter, the line then dragged and double-clicked, and the Areas group
+/// closed while they are hidden (and the Filter finding nothing). The
+/// Left Dock cropped in `screens/areas-grillo/`.
+#[test]
+#[ignore]
+fn areas_line_as_reported() {
+    use mg_module::ModuleLocation;
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    use mg_ui::AreasHeight;
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("areas-grillo");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let game = mg_rules::GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = new_module(&game, "Many Areas", &mut rng).unwrap();
+    for i in 0..300 {
+        let spec = AreaSpec {
+            name: format!("House {i:03}"),
+            tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+            width: 2,
+            height: 2,
+        };
+        add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    }
+    let path = mg_testkit::scratch_dir("areas-grillo-module").join("many.mod");
+    m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+    let size = egui::vec2(1600.0, 900.0);
+    for (height, what) in [(AreasHeight::Fit, "fit"), (AreasHeight::Open, "open")] {
+        let mut h = shell_window(&root, size);
+        h.state_mut().settings.areas_height = height;
+        h.state_mut().open_module(&path);
+        h.run_steps(10);
+        let line = |h: &Harness<'_, Moonglow>| {
+            h.query_by_label("Resize the Areas Group").map(|n| n.rect().center())
+        };
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            h.hover_at(egui::pos2(1000.0, 500.0));
+            h.run_steps(10);
+            let dock = h.state().left_dock_rect().expect("the Left Dock");
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / size.x;
+            let [x, y, w, t] =
+                [dock.left(), dock.top(), dock.width(), dock.height()].map(|v| (v * ppp) as u32);
+            let crop = image::imageops::crop_imm(&image, x, y, w, t).to_image();
+            crop.save(picture_dir(&dir).join(format!("{what}_{name}.png"))).unwrap();
+            let s = &h.state().settings;
+            println!(
+                "{what}_{name}: line {:?}, hidden {}, {:?}",
+                line(h),
+                s.areas_alone,
+                s.areas_height
+            );
+        };
+        let drag = |h: &mut Harness<'_, Moonglow>, by: f32| {
+            let Some(at) = line(h) else { return };
+            let to = egui::pos2(at.x, (at.y + by).min(size.y - 30.0));
+            h.hover_at(at);
+            h.run_steps(1);
+            h.drag_at(at);
+            for i in 1..=8 {
+                h.hover_at(at.lerp(to, i as f32 / 8.0));
+                h.run_steps(1);
+            }
+            h.drop_at(to);
+            h.run_steps(10);
+        };
+        let double_click = |h: &mut Harness<'_, Moonglow>| {
+            let Some(at) = line(h) else { return };
+            h.hover_at(at);
+            h.run_steps(1);
+            let now = h.ctx.input(|i| i.time);
+            h.input_mut().time = Some(now + 1.0);
+            h.run_steps(1);
+            h.input_mut().time = None;
+            for pressed in [true, false, true, false] {
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.run_steps(10);
+        };
+        let filter = |h: &mut Harness<'_, Moonglow>, typed: &str| {
+            h.get_by_label("Filter Module Tree").click();
+            h.run_steps(3);
+            h.event(egui::Event::Text(typed.into()));
+            h.run_steps(20);
+        };
+        shot(&mut h, "1a_first");
+        drag(&mut h, 400.0);
+        shot(&mut h, "1b_dragged_down");
+        // (As he had it: put away before.)
+        h.state_mut().settings.areas_alone = true;
+        h.run_steps(10);
+        shot(&mut h, "2a_hidden");
+        filter(&mut h, "house");
+        shot(&mut h, "2b_typed");
+        drag(&mut h, 400.0);
+        shot(&mut h, "2c_typed_dragged");
+        double_click(&mut h);
+        shot(&mut h, "2d_typed_double_click");
+        h.get_by_label("Clear Filter").click();
+        h.run_steps(20);
+        shot(&mut h, "2e_cleared");
+        h.state_mut().settings.areas_alone = true;
+        filter(&mut h, "house01");
+        shot(&mut h, "2f_typed_few");
+        h.get_by_label("Clear Filter").click();
+        h.run_steps(20);
+        filter(&mut h, "zqxw");
+        shot(&mut h, "2g_typed_none");
+        h.get_by_label("Clear Filter").click();
+        h.run_steps(20);
+        let group = h.get_by_label("Module Tree Rows").get_by_label_contains("Areas (");
+        group.click();
+        h.run_steps(30);
+        shot(&mut h, "3a_closed");
+        double_click(&mut h);
+        shot(&mut h, "3b_closed_double_click");
+    }
+    // The line dragged (the owner's ruling of 2026-12-01): at its middle,
+    // at the foot and back up, the pointer down; with a filter; closed; the
+    // groups wheeled to their end. In a tall, a short and the least window
+    // and over a narrow dock.
+    for (what, size) in [
+        ("tall", egui::vec2(1600.0, 1300.0)),
+        ("window", egui::vec2(1600.0, 900.0)),
+        ("short", egui::vec2(1600.0, 560.0)),
+        ("least", egui::vec2(800.0, 500.0)),
+    ] {
+        let mut h = shell_window(&root, size);
+        h.state_mut().settings.areas_height = AreasHeight::Fit;
+        h.state_mut().open_module(&path);
+        h.run_steps(10);
+        if h.state().left_dock_rect().is_none_or(|r| r.width() < 100.0) {
+            unfold_left_dock(&mut h);
+            h.run_steps(10);
+        }
+        let grip = |h: &Harness<'_, Moonglow>| {
+            h.query_by_label("Resize the Areas Group").map(|n| n.rect().center())
+        };
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            h.run_steps(10);
+            let dock = h.state().left_dock_rect().expect("the Left Dock");
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / size.x;
+            let [x, y, w, t] =
+                [dock.left(), dock.top(), dock.width(), dock.height()].map(|v| (v * ppp) as u32);
+            let crop = image::imageops::crop_imm(&image, x, y, w, t).to_image();
+            crop.save(picture_dir(&dir).join(format!("drag_{what}_{name}.png"))).unwrap();
+            let s = &h.state().settings;
+            let at = grip(h).map(|p| p.y);
+            println!("drag_{what}_{name}: line {at:?}, {}, {:?}", s.areas_alone, s.areas_height);
+        };
+        shot(&mut h, "0_start");
+        // (The bar's place, for the foot; then back as it was.)
+        h.state_mut().settings.areas_alone = true;
+        h.run_steps(10);
+        let foot = grip(&h).expect("the bar").y;
+        h.state_mut().settings.areas_alone = false;
+        h.run_steps(10);
+        let Some(at) = grip(&h) else {
+            println!("drag_{what}: no line");
+            continue;
+        };
+        let mid = (at.y + foot) / 2.0;
+        h.hover_at(at);
+        h.run_steps(2);
+        h.drag_at(at);
+        h.run_steps(2);
+        for (name, y) in [
+            ("1_middle", mid),
+            ("2_over_the_snap", foot - mg_uikit::metrics::ROW_HEIGHT),
+            ("3_at_the_foot", foot),
+            ("4_back_up", mid),
+        ] {
+            h.hover_at(egui::pos2(at.x, y - 8.0));
+            h.run_steps(2);
+            h.hover_at(egui::pos2(at.x, y));
+            shot(&mut h, name);
+        }
+        h.drop_at(egui::pos2(at.x, mid));
+        h.hover_at(egui::pos2(size.x - 100.0, size.y / 2.0));
+        shot(&mut h, "5_let_go");
+        for (name, typed) in [("6_filter_much", "house"), ("7_filter_few", "house01")] {
+            h.get_by_label("Filter Module Tree").click();
+            h.run_steps(3);
+            h.event(egui::Event::Text(typed.into()));
+            h.run_steps(20);
+            shot(&mut h, name);
+            h.get_by_label("Clear Filter").click();
+            h.run_steps(20);
+        }
+        let wheel = |h: &mut Harness<'_, Moonglow>, y: f32| {
+            h.hover_at(egui::pos2(at.x, y));
+            for _ in 0..20 {
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run_steps(2);
+            }
+        };
+        if let Some(line) = grip(&h) {
+            wheel(&mut h, line.y + 14.0);
+            h.hover_at(egui::pos2(size.x - 100.0, size.y / 2.0));
+            shot(&mut h, "8_groups_wheeled_to_their_end");
+        }
+        h.get_by_label("Module Tree Rows").get_by_label_contains("Areas (").click();
+        h.run_steps(30);
+        shot(&mut h, "9_closed");
+    }
+    // Opened out, the default since the owner's ruling of 2026-12-01: the
+    // bar at the foot, dragged up (held, let go), the Filter, the areas
+    // closed, a double click; and a module of a few areas and of none,
+    // first and with a script's name typed.
+    let made = |name: &str, n: usize| {
+        let mut rng = fastrand::Rng::with_seed(7);
+        let mut m = new_module(&game, name, &mut rng).unwrap();
+        for i in 0..n {
+            let spec = AreaSpec {
+                name: format!("House {i:03}"),
+                tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+                width: 2,
+                height: 2,
+            };
+            add_area(&mut m, &game, &spec, &mut rng).unwrap();
+        }
+        for script in ["on_enter", "on_leave", "house_door"] {
+            let key = ResKey::parse(script, ResType::NSS).unwrap();
+            m.set(key, b"void main() { }\n".to_vec());
+        }
+        let path = mg_testkit::scratch_dir(&format!("areas-grillo-{n}")).join("m.mod");
+        m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+        path
+    };
+    for (n, what) in [(300, "openout"), (3, "openout_three"), (0, "openout_none")] {
+        let path = made("Opened Out", n);
+        let mut h = shell_window(&root, size);
+        h.state_mut().open_module(&path);
+        h.run_steps(10);
+        if h.state().left_dock_rect().is_none_or(|r| r.width() < 100.0) {
+            unfold_left_dock(&mut h);
+            h.run_steps(10);
+        }
+        let grip = |h: &Harness<'_, Moonglow>| {
+            h.query_by_label("Resize the Areas Group").map(|n| n.rect().center())
+        };
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            h.run_steps(10);
+            let dock = h.state().left_dock_rect().expect("the Left Dock");
+            let image = h.render().expect("render");
+            let ppp = image.width() as f32 / size.x;
+            let [x, y, w, t] =
+                [dock.left(), dock.top(), dock.width(), dock.height()].map(|v| (v * ppp) as u32);
+            let crop = image::imageops::crop_imm(&image, x, y, w, t).to_image();
+            crop.save(picture_dir(&dir).join(format!("{what}_{name}.png"))).unwrap();
+            let s = &h.state().settings;
+            let at = grip(h).map(|p| p.y);
+            println!("{what}_{name}: line {at:?}, {}, {:?}", s.areas_hidden(), s.areas_height);
+        };
+        let filter = |h: &mut Harness<'_, Moonglow>, typed: &str| {
+            h.get_by_label("Filter Module Tree").click();
+            h.run_steps(3);
+            h.event(egui::Event::Text(typed.into()));
+            h.run_steps(20);
+        };
+        let clear = |h: &mut Harness<'_, Moonglow>| {
+            h.get_by_label("Clear Filter").click();
+            h.run_steps(20);
+        };
+        shot(&mut h, "1_first");
+        filter(&mut h, "house_door");
+        shot(&mut h, "2_script_typed");
+        clear(&mut h);
+        if n < 300 {
+            continue;
+        }
+        filter(&mut h, "house01");
+        shot(&mut h, "3_filter_few");
+        clear(&mut h);
+        h.get_by_label("Module Tree Rows").get_by_label_contains("Areas (").click();
+        h.run_steps(30);
+        shot(&mut h, "4_closed");
+        h.get_by_label("Module Tree Rows").get_by_label_contains("Areas (").click();
+        h.run_steps(30);
+        let at = grip(&h).expect("the bar");
+        h.hover_at(at);
+        h.run_steps(2);
+        h.drag_at(at);
+        h.run_steps(2);
+        let up = egui::pos2(at.x, at.y - 300.0);
+        for i in 1..=8 {
+            h.hover_at(at.lerp(up, i as f32 / 8.0));
+            h.run_steps(2);
+        }
+        shot(&mut h, "5_dragged_up_held");
+        h.drop_at(up);
+        h.hover_at(egui::pos2(size.x - 100.0, size.y / 2.0));
+        shot(&mut h, "6_dragged_up_let_go");
+        filter(&mut h, "house");
+        shot(&mut h, "7_dragged_up_filter");
+        clear(&mut h);
+        h.state_mut().settings.set_areas_hidden(true);
+        h.state_mut().settings.areas_height = AreasHeight::Open;
+        h.state_mut().settings.areas_alone = false;
+        h.run_steps(10);
+        let at = grip(&h).expect("the bar");
+        h.hover_at(at);
+        h.run_steps(1);
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 1.0);
+        h.run_steps(1);
+        h.input_mut().time = None;
+        for pressed in [true, false, true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(10);
+        h.hover_at(egui::pos2(size.x - 100.0, size.y / 2.0));
+        shot(&mut h, "8_double_click");
+    }
+}
+
+/// Script fields as Aurora's (5.13.0), at scale 1 and 2: Module
+/// Properties' Events with a field's drop list open (8 rows: the
+/// module's and its hak's scripts), Select Resource on the module's
+/// scripts, then All resources with the Name Filter open and its Module
+/// chosen, an untitled script's Save asking its name (Save Resource),
+/// and the warning before a game's script is edited. In
+/// `screens/script-field/` (`screens-light/` with `MG_LIGHT`).
+#[test]
+#[ignore]
+fn script_field_pictures() {
+    use mg_schema::{ExoString, StructExt, ifo};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let scratch = mg_testkit::output_dir("screens-script-field");
+    let user = scratch.join("user");
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    let mut w = mg_erf::ErfWriter::new(*b"HAK ");
+    for n in ["sf_hak_door", "sf_hak_trap"] {
+        let name = mg_core::ResRef::from_str(n).unwrap();
+        w.add(name, ResType::NSS, b"void main() { }\n".to_vec()).unwrap();
+    }
+    std::fs::write(user.join("hak/sf_hak.hak"), w.to_bytes().unwrap()).unwrap();
+    let mut m = mg_module::Module::new();
+    let mut info = mg_gff::Gff::new(*b"IFO ");
+    info.root.write(&ifo::MOD_TAG, ExoString::from("SCRIPTS"));
+    let mut hak = ifo::MOD_HAK_LIST.new_item();
+    hak.write(&ifo::mod_hak_list::MOD_HAK, ExoString::from("sf_hak"));
+    info.root.items_mut(&ifo::MOD_HAK_LIST).push(hak);
+    m.set_info(&info).unwrap();
+    for n in [
+        "sf_enter",
+        "sf_exit",
+        "sf_heartbeat",
+        "sf_load",
+        "sf_rest",
+        "sf_spawn",
+        "sf_userdef",
+        "sf_death",
+    ] {
+        m.set(ResKey::parse(n, ResType::NSS).unwrap(), b"void main() { }\n".to_vec());
+    }
+    let path = scratch.join("scripts.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    let dir = mg_testkit::output_dir("screens").join("script-field");
+    std::fs::create_dir_all(picture_dir(&dir)).unwrap();
+    let settle = |h: &mut Harness<'_, Moonglow>| {
+        h.run_steps(4);
+        settle(h);
+    };
+    for scale in [1.0, 2.0] {
+        let install = GameInstall::new(&root, Some(user.clone()), "en");
+        let mut app = Moonglow::new(Some(install), Box::new(NoDialogs::default()));
+        app.settings.no_last_area = true;
+        app.open_module(&path);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 680.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::ModuleProperties));
+        settle(&mut h);
+        h.get_by_label(mg_uikit::pages::PAGES).get_by_label("Events").click();
+        settle(&mut h);
+        let shot = |h: &mut Harness<'_, Moonglow>, name: &str| {
+            shoot(h, &dir, &format!("{name}@{scale}x"));
+        };
+        // The row of OnHeartbeat (empty): its arrow, "…" and Edit.
+        let y = h.get_all_by_label("OnHeartbeat").next().unwrap().rect().center().y;
+        let near = |h: &Harness<'_, Moonglow>, name: &str| {
+            let nodes = h.get_all_by_label(name).map(|n| n.rect()).collect::<Vec<_>>();
+            let at = |r: &egui::Rect| (r.center().y - y).abs();
+            nodes.into_iter().min_by(|a, b| at(a).total_cmp(&at(b))).unwrap().center()
+        };
+        let click = |h: &mut Harness<'_, Moonglow>, at: egui::Pos2| {
+            h.hover_at(at);
+            h.step();
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            settle(h);
+        };
+        let arrow = near(&h, mg_ui::script_field::SHOW_LIST);
+        click(&mut h, arrow);
+        shot(&mut h, "1-drop-list");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        let dots = near(&h, "…");
+        click(&mut h, dots);
+        shot(&mut h, "2-select-resource-module");
+        h.get_by_label("All resources").click();
+        settle(&mut h);
+        // The Name filter's list open, then its Module chosen (below the
+        // rows in sight: set as a click on it sets it, the name emptied).
+        h.get_all_by_label("Name filter").last().unwrap().click();
+        settle(&mut h);
+        shot(&mut h, "3-name-filter-list");
+        h.get_all_by_label("Name filter").last().unwrap().click();
+        settle(&mut h);
+        let p = h.state_mut().script_picker.as_mut().unwrap();
+        p.filter = 1 + p.filters.iter().position(|(l, _)| l == "Module").expect("Module");
+        p.name.clear();
+        settle(&mut h);
+        shot(&mut h, "4-select-resource-all-module-filter");
+        h.get_all_by_label("Cancel").last().unwrap().click();
+        settle(&mut h);
+        // Edit with the field empty: an untitled script, typed in, saved.
+        let edit = near(&h, "Edit");
+        click(&mut h, edit);
+        let untitled = ResKey::parse("untitled000", ResType::NSS).unwrap();
+        h.state_mut().scripts_mut_for_test(untitled, "void main()\n{\n    // A new one.\n}\n");
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Script(untitled)));
+        settle(&mut h);
+        h.get_by_label(mg_ui::SCRIPT_HEADER).get_by_label("Save").click();
+        settle(&mut h);
+        h.state_mut().script_picker.as_mut().expect("Save Resource").name = "sf_new_one".into();
+        settle(&mut h);
+        shot(&mut h, "5-save-resource-untitled");
+        h.get_all_by_label("Cancel").last().unwrap().click();
+        settle(&mut h);
+        // The untitled script let go (Don't Save), back on Module
+        // Properties' Events.
+        h.state_mut().actions.push(mg_ui::Action::CloseTabs(vec![mg_ui::Tab::Script(untitled)]));
+        settle(&mut h);
+        h.get_by_label("Don't Save").click();
+        settle(&mut h);
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::ModuleProperties));
+        settle(&mut h);
+        // A game script's name typed into OnHeartbeat, then its Edit:
+        // the warning.
+        let arrow = near(&h, mg_ui::script_field::SHOW_LIST);
+        click(&mut h, arrow - egui::vec2(60.0, 0.0));
+        h.event(egui::Event::Text("nw_c2_default1".into()));
+        h.key_press(egui::Key::Enter);
+        settle(&mut h);
+        let edit = near(&h, "Edit");
+        click(&mut h, edit);
+        shot(&mut h, "6-game-script-warning");
+    }
+}
+
+// The builders' requests of 2 December for the properties forms (the forms
+// plan): today's state, before any change, at a common window (1280 by
+// 800) and a small one (1000 by 600), into `screens/forms-plan/`. Run them
+// by their prefix: `cargo test -p mg-ui --test screens -- --ignored
+// forms_plan_ --test-threads=1 --nocapture` (they print what the pictures
+// cannot show: where the page stood before and after the wheel, and where
+// each Tab went).
+
+/// The forms plan's pictures' folder.
+fn forms_plan_dir() -> std::path::PathBuf {
+    let dir = mg_testkit::output_dir("screens").join("forms-plan");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The forms plan's module: a bandit carrying 40 items, the game's bar
+/// store, a chest holding 40 items, a blueprint of each other kind and an
+/// area; with the keys of the blueprints and the area's name.
+fn forms_plan_module(install: &GameInstall) -> (std::path::PathBuf, Vec<ResKey>, mg_core::ResRef) {
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    let game = mg_rules::GameData::open(install).unwrap();
+    let mut rng = fastrand::Rng::with_seed(12);
+    let mut m = new_module(&game, "Forms", &mut rng).unwrap();
+    let spec = AreaSpec {
+        name: "Camp".into(),
+        tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+        width: 2,
+        height: 2,
+    };
+    let area = add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    let mut items = game.resman.list(ResType::UTI);
+    items.sort();
+    let carried: Vec<mg_gff::Struct> = (items.iter().step_by(items.len() / 40).take(40))
+        .enumerate()
+        .map(|(i, r)| {
+            let mut s = mg_gff::Struct::new(i as u32);
+            s.set("InventoryRes", mg_gff::Value::resref(*r));
+            s.set("Repos_PosX", mg_gff::Value::Word((i % 10) as u16));
+            s.set("Repos_Posy", mg_gff::Value::Word((i / 10) as u16));
+            s
+        })
+        .collect();
+    let read = |name: &str, t: ResType| {
+        mg_gff::Gff::read(&game.resman.get_named(name, t).unwrap()).unwrap()
+    };
+    let mut keys = Vec::new();
+    for (name, t) in [
+        ("nw_bandit001", ResType::UTC),
+        ("nw_storebar01", ResType::UTM),
+        ("plc_chest1", ResType::UTP),
+        ("nw_wswmls010", ResType::UTI),
+        ("nw_door_ttr_01", ResType::UTD),
+        ("x0_trapavg_shuri", ResType::UTT),
+        ("nw_verminbeet", ResType::UTE),
+        ("animalcriesday", ResType::UTS),
+        ("nw_waypoint001", ResType::UTW),
+    ] {
+        let mut g = read(name, t);
+        if t == ResType::UTC || t == ResType::UTP {
+            g.root.set("ItemList", mg_gff::Value::List(carried.clone()));
+        }
+        if t == ResType::UTP {
+            g.root.set("HasInventory", mg_gff::Value::Byte(1));
+        }
+        if t == ResType::UTM {
+            // (Its 40 on its five pages, Miscellaneous holding 13: the
+            // tab a builder saw wrap to a second row.)
+            let mut on = [8_usize, 8, 6, 5, 13].into_iter().zip([0_u32, 4, 2, 3, 1]);
+            let mut pages = Vec::new();
+            let mut from = 0;
+            for (count, id) in on.by_ref() {
+                let mut page = mg_gff::Struct::new(id);
+                let mut held = carried[from..from + count].to_vec();
+                for s in &mut held {
+                    s.set("Infinite", mg_gff::Value::Byte(0));
+                }
+                from += count;
+                page.set("ItemList", mg_gff::Value::List(held));
+                pages.push(page);
+            }
+            g.root.set("StoreList", mg_gff::Value::List(pages));
+        }
+        let key = ResKey::parse(name, t).unwrap();
+        m.set_gff(key, &g).unwrap();
+        keys.push(key);
+    }
+    // (A bandit placed in the area: the Store Wizard's merchant.)
+    let none = |_: mg_core::ResRef| None;
+    let placing = mg_module::instances::Placing { game: &game, item: &none };
+    let at = mg_module::instances::Placement { position: [5.0, 5.0, 0.0], rotation: 0.0 };
+    let bandit = mg_module::instances::instance(
+        &placing,
+        ResType::UTC,
+        &read("nw_bandit001", ResType::UTC).root,
+        at,
+        &[],
+    );
+    let git = ResKey::new(area, ResType::GIT);
+    let mut g = m.gff(&git).unwrap().unwrap();
+    g.root.set("Creature List", mg_gff::Value::List(vec![bandit.unwrap()]));
+    m.set_gff(git, &g).unwrap();
+    let path = mg_testkit::scratch_dir("screens-forms-plan").join("forms.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    (path, keys, area)
+}
+
+/// The app on the forms plan's module, `tab` open on `page` (where it is
+/// a blueprint's), in a window `size` at `scale`: as tabs where `tabs`,
+/// else in a window of its own at the size it opens at.
+fn forms_plan_window(
+    install: &GameInstall,
+    path: &std::path::Path,
+    tab: &mg_ui::Tab,
+    page: Option<&'static str>,
+    (size, scale, tabs): (egui::Vec2, f32, bool),
+) -> Harness<'static, Moonglow> {
+    let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+    app.settings.no_inventory_warning = true;
+    app.settings.no_last_area = true;
+    app.settings.open_editors =
+        if tabs { mg_ui::OpenEditors::Tabs } else { mg_ui::OpenEditors::Floating };
+    app.open_module(path);
+    if let (mg_ui::Tab::Blueprint(key), Some(page)) = (tab, page) {
+        app.blueprint_pages.insert((*key, GffPath::root()), page);
+    }
+    app.actions.push(mg_ui::Action::OpenTab(tab.clone()));
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(scale)
+        .with_step_dt(1.0 / 60.0)
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    settle(&mut h);
+    h.run_steps(4);
+    h
+}
+
+/// The top of the first widget with placeholder `hint` (the palette's
+/// Find), to tell whether the page under it moved.
+fn forms_plan_find_top(h: &Harness<'_, Moonglow>) -> Option<f32> {
+    let by_hint = |n: &egui_kittest::kittest::AccessKitNode<'_>| n.placeholder() == Some("Find");
+    h.query_all(egui_kittest::kittest::by().predicate(by_hint)).next().map(|n| n.rect().top())
+}
+
+/// The name and place of the widget with the keyboard.
+fn forms_plan_focused(h: &Harness<'_, Moonglow>) -> String {
+    let Some(id) = h.ctx.memory(|m| m.focused()) else { return "(nothing)".into() };
+    let rect = h.ctx.read_response(id).map(|r| r.rect);
+    let name = h
+        .query_all(egui_kittest::kittest::by().predicate(|n| n.is_focused()))
+        .next()
+        .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    format!("{name:?} at {rect:?}")
+}
+
+/// A: the Inventory pages with a palette and contents (a creature's, a
+/// store's and a chest's blueprint) as tabs at 1280 by 800 and 1000 by 600
+/// and in the window they open in at 1280 by 800, and 640 wide
+/// (`inventory-{creature,store,chest}-{1280,1000,window,window-640}.png`),
+/// each also with a palette category opened and closed (`-category`);
+/// at 1280, widened to 2400 and back (`-widened-2400`, `-back`). B: the wheel over the
+/// contents to their end and past it (`-wheel-end`, `-wheel-past`), the
+/// palette's Find printed before and after, which moves where the page
+/// scrolled with it. C: Tab from the palette's Find, each stop printed.
+#[test]
+#[ignore]
+fn forms_plan_inventory() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let install = GameInstall::new(&root, None, "en");
+    let dir = forms_plan_dir();
+    let (path, keys, area) = forms_plan_module(&install);
+    let wheel = |h: &mut Harness<'_, Moonglow>, at: egui::Pos2, dy: f32| {
+        h.hover_at(at);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(10);
+    };
+    for (name, key, page) in [
+        ("creature", keys[0], "Inventory"),
+        ("store", keys[1], "Inventory"),
+        ("chest", keys[2], "Inventory"),
+    ] {
+        let tab = mg_ui::Tab::Blueprint(key);
+        for (size_name, size, tabs) in [
+            ("1280", egui::vec2(1280.0, 800.0), true),
+            ("1000", egui::vec2(1000.0, 600.0), true),
+            ("window", egui::vec2(1280.0, 800.0), false),
+            ("window-640", egui::vec2(1280.0, 800.0), false),
+            ("window-640-2x", egui::vec2(1280.0, 800.0), false),
+        ] {
+            let scale = if size_name.ends_with("2x") { 2.0 } else { 1.0 };
+            let mut h = forms_plan_window(&install, &path, &tab, Some(page), (size, scale, tabs));
+            if size_name.starts_with("window-640") {
+                // (A window 640 wide: the contents' column as narrow as
+                // side by side would leave it, the store's tabs wrapping.)
+                place(&mut h, &tab, (20.0, 40.0), (640.0, 720.0));
+                h.run_steps(6);
+            }
+            let shot = format!("inventory-{name}-{size_name}");
+            shoot(&mut h, &dir, &shot);
+            if size_name == "1280" {
+                // (Does it ever stand side by side? Widened to 2400, then
+                // back to 1280.)
+                h.set_size(egui::vec2(2400.0, 1000.0));
+                h.run_steps(8);
+                shoot(&mut h, &dir, &format!("{shot}-widened-2400"));
+                h.set_size(size);
+                h.run_steps(8);
+                shoot(&mut h, &dir, &format!("{shot}-back"));
+            }
+            // A palette category opened: the contents pushed down.
+            let branch = h
+                .query_all_by_label("Weapons")
+                .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Image)
+                .map(|n| n.rect().center());
+            match branch {
+                Some(at) => {
+                    h.hover_at(at);
+                    for pressed in [true, false] {
+                        h.event(egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    h.run_steps(6);
+                    shoot(&mut h, &dir, &format!("{shot}-category"));
+                    // (Closed again, as it was.)
+                    h.hover_at(at);
+                    for pressed in [true, false] {
+                        h.event(egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    h.run_steps(6);
+                }
+                None => println!("{shot}: no Weapons category to open"),
+            }
+            if size_name != "1280" {
+                continue;
+            }
+            // C: Tab from the palette's Find.
+            let by_hint =
+                |n: &egui_kittest::kittest::AccessKitNode<'_>| n.placeholder() == Some("Find");
+            let found =
+                h.query_all(egui_kittest::kittest::by().predicate(by_hint)).next().map(|find| {
+                    find.focus();
+                });
+            if found.is_some() {
+                h.run_steps(2);
+                println!("{shot}: Tab from Find:");
+                for k in 1..=16 {
+                    h.key_press(egui::Key::Tab);
+                    h.run_steps(2);
+                    println!("  {k:2}: {}", forms_plan_focused(&h));
+                }
+            }
+            h.ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+            h.run_steps(2);
+            // B: the wheel over the contents: left of the last Remove in
+            // sight (a row of the list, not its button).
+            // (Above the Bottom Dock, whose tabs start at its top.)
+            let foot = (h.query_all_by_label("Problems").map(|n| n.rect().top()))
+                .fold(size.y - 40.0, f32::min);
+            let row = (h.get_all_by_role(egui::accesskit::Role::Button))
+                .filter(|n| n.accesskit_node().label().is_some_and(|l| l == "Remove"))
+                .map(|n| n.rect())
+                .filter(|r| r.bottom() < foot - 4.0)
+                .max_by(|a, b| a.top().total_cmp(&b.top()));
+            let Some(row) = row else {
+                println!("{shot}: no content row to wheel over");
+                continue;
+            };
+            let at = row.center() - egui::vec2(200.0, 0.0);
+            let before = forms_plan_find_top(&h);
+            let mut moved_at = None;
+            let names = |h: &Harness<'_, Moonglow>| -> Vec<String> {
+                // (The contents' rows in sight, by name: which moved.)
+                let mut rows: Vec<(f32, String)> = (h
+                    .get_all_by_role(egui::accesskit::Role::Button))
+                .filter(|n| n.rect().width() > 150.0 && n.rect().left() > at.x - 260.0)
+                .map(|n| {
+                    (n.rect().top(), n.accesskit_node().label().unwrap_or_default().to_string())
+                })
+                .collect();
+                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rows.into_iter().map(|(_, n)| n).take(3).collect()
+            };
+            for k in 0..60 {
+                let was = forms_plan_find_top(&h);
+                if k < 16 {
+                    println!("  notch {k:2}: Find {was:?}, rows {:?}", names(&h));
+                }
+                wheel(&mut h, at, -120.0);
+                if moved_at.is_none() && forms_plan_find_top(&h) != was {
+                    moved_at = Some(k);
+                    shoot(&mut h, &dir, &format!("{shot}-wheel-end"));
+                }
+            }
+            println!(
+                "{shot}: wheel over {at:?}: Find at {before:?} before, {:?} after 60 notches; \
+                 the page first moved at notch {moved_at:?}",
+                forms_plan_find_top(&h)
+            );
+            shoot(&mut h, &dir, &format!("{shot}-wheel-past"));
+        }
+    }
+    // The siblings: an encounter's Creature List (its creature palette
+    // beside its list, as an inventory's), and a placed creature's
+    // Inventory in the Right Dock's Properties panel (stacked there).
+    for (size_name, size) in
+        [("1280", egui::vec2(1280.0, 800.0)), ("1000", egui::vec2(1000.0, 600.0))]
+    {
+        let tab = mg_ui::Tab::Blueprint(keys[6]);
+        let mut h =
+            forms_plan_window(&install, &path, &tab, Some("Creature List"), (size, 1.0, true));
+        shoot(&mut h, &dir, &format!("inventory-encounter-{size_name}"));
+        let tab = mg_ui::Tab::Area(area);
+        let mut h = forms_plan_window(&install, &path, &tab, None, (size, 1.0, true));
+        h.state_mut().area_views.get_mut(&area).unwrap().selection =
+            vec![(mg_area::ObjectKind::Creature, 0)];
+        h.run_steps(6);
+        let dock = |h: &Harness<'_, Moonglow>, name: &str| {
+            let dock = h.state().right_dock_rect().expect("the Right Dock shown");
+            (h.query_all_by_label(name))
+                .find(|n| {
+                    n.accesskit_node().role() != egui::accesskit::Role::Image
+                        && n.rect().center().x > dock.left()
+                })
+                .map(|n| n.rect().center())
+        };
+        for name in ["Properties", "Inventory"] {
+            if let Some(at) = dock(&h, name) {
+                h.hover_at(at);
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                h.run_steps(6);
+            } else {
+                println!("placed creature at {size_name}: no {name} in the Right Dock");
+            }
+        }
+        shoot(&mut h, &dir, &format!("inventory-placed-{size_name}"));
+    }
+}
+
+/// C: the Area Wizard as a new module opens it, at 1280 by 800 and 1000
+/// by 600, Tab pressed from its Name twelve times, each stop printed, the
+/// window shot after one (`area-wizard-tab-{1280,1000}.png`) and where
+/// Tab has gone round the wizard to where it began
+/// (`area-wizard-tab-{1280,1000}-round.png`); the Creature Wizard's
+/// Monster Type and Class and Level, the Item Wizard's list, the Store
+/// Wizard's stores and the Script Wizard's skills (at both sizes), with
+/// Tab and Shift+Tab, printed (`creature-wizard-*.png`,
+/// `item-wizard-*.png`, `store-wizard-*.png`, `script-wizard-*.png`).
+#[test]
+#[ignore]
+fn forms_plan_wizard_tab() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = forms_plan_dir();
+    let install = GameInstall::new(&root, None, "en");
+    let (path, _, area) = forms_plan_module(&install);
+    let keys = |h: &mut Harness<'_, Moonglow>, what: &str, shot: &str, back: bool| {
+        let from = forms_plan_focused(h);
+        println!("{what}: from {from}");
+        let m = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        let mut round = false;
+        for k in 1..=12 {
+            h.key_press_modifiers(m, egui::Key::Tab);
+            h.run_steps(2);
+            let at = forms_plan_focused(h);
+            println!("  {k:2}: {at}");
+            if k == 1 {
+                shoot(h, &dir, shot);
+            }
+            // (Back where it began: Tab went round the wizard.)
+            if k > 1 && !round && at == from {
+                round = true;
+                println!("  round the wizard after {k}");
+                shoot(h, &dir, &format!("{shot}-round"));
+            }
+        }
+    };
+    for (size_name, size) in
+        [("1280", egui::vec2(1280.0, 800.0)), ("1000", egui::vec2(1000.0, 600.0))]
+    {
+        let mut app = Moonglow::new(
+            Some(GameInstall::new(&root, None, "en")),
+            Box::new(NoDialogs::default()),
+        );
+        app.actions.push(mg_ui::Action::NewModule("tabs".into()));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        settle(&mut h);
+        h.run_steps(4);
+        let what = format!("Area Wizard at {size_name}, Tab");
+        keys(&mut h, &what, &format!("area-wizard-tab-{size_name}"), false);
+        h.state_mut().wizard = None;
+        h.run_steps(3);
+        // The Script Wizard's Skills page (a condition's), from its first
+        // list: All Skills clicked.
+        let game = h.state().game.clone().expect("the game");
+        let lists = std::sync::Arc::new(Lists::load(&game));
+        for back in [false, true] {
+            let mut w = ScriptWizard::new(
+                ResKey::parse("cstops", ResType::DLG).unwrap(),
+                GffPath::root(),
+                "Appears When",
+                true,
+                lists.clone(),
+                "cstops".into(),
+            );
+            w.pages[6] = true;
+            w.step = Step::Page(6);
+            h.state_mut().script_wizard = Some(w);
+            settle(&mut h);
+            h.run_steps(3);
+            if let Some(n) = h.query_all_by_label("Appraise").next() {
+                n.click();
+            }
+            h.run_steps(3);
+            let (what, shot) = match back {
+                false => (format!("Script Wizard, skills at {size_name}, Tab"), "tab"),
+                true => (format!("Script Wizard, skills at {size_name}, Shift+Tab"), "shift-tab"),
+            };
+            keys(&mut h, &what, &format!("script-wizard-{shot}-{size_name}"), back);
+            h.state_mut().script_wizard = None;
+            h.run_steps(3);
+        }
+        if size_name != "1280" {
+            continue;
+        }
+        creature_wizard_at(&mut h, 1);
+        h.run_steps(3);
+        keys(&mut h, "Creature Wizard, Monster Type, Tab", "creature-wizard-tab", false);
+        h.state_mut().creature_wizard = None;
+        h.run_steps(3);
+        creature_wizard_at(&mut h, 1);
+        h.run_steps(3);
+        let what = "Creature Wizard, Monster Type, Shift+Tab";
+        keys(&mut h, what, "creature-wizard-shift-tab", true);
+        h.state_mut().creature_wizard = None;
+        h.run_steps(3);
+        // Its Class and Level step: the classes list, from its first row.
+        for back in [false, true] {
+            creature_wizard_at(&mut h, 2);
+            h.run_steps(3);
+            // (A row of the classes list clicked, not the class chosen at
+            // the right: the list has the keyboard.)
+            if let Some(n) = h.query_all_by_label("Barbarian").next() {
+                n.click();
+            }
+            h.run_steps(3);
+            let (what, shot) = match back {
+                false => ("Creature Wizard, Class and Level, Tab", "creature-wizard-classes-tab"),
+                true => (
+                    "Creature Wizard, Class and Level, Shift+Tab",
+                    "creature-wizard-classes-shift-tab",
+                ),
+            };
+            keys(&mut h, what, shot, back);
+            h.state_mut().creature_wizard = None;
+            h.run_steps(3);
+        }
+        for back in [false, true] {
+            h.state_mut().blueprint_wizard = Some(mg_ui::blueprint_wizard::BlueprintWizard::new(
+                mg_module::palette::BlueprintKind::Item,
+            ));
+            h.run_steps(4);
+            // (A row clicked: the list has the keyboard.)
+            h.get_by_label("Longsword").scroll_to_me();
+            // (Settled: clicked while the list still scrolled, the row
+            // was missed.)
+            settle(&mut h);
+            h.get_by_label("Longsword").click();
+            h.run_steps(3);
+            let next_on = |h: &Harness<'_, Moonglow>| {
+                h.query_by_label("Next >").is_some_and(|n| !n.accesskit_node().is_disabled())
+            };
+            println!(
+                "Item Wizard after the Longsword click: {}, Next > on: {}",
+                forms_plan_focused(&h),
+                next_on(&h)
+            );
+            let (what, shot) = match back {
+                false => ("Item Wizard, Tab", "item-wizard-tab"),
+                true => ("Item Wizard, Shift+Tab", "item-wizard-shift-tab"),
+            };
+            keys(&mut h, what, shot, back);
+            println!("  Next > on after the keys: {}", next_on(&h));
+            h.state_mut().blueprint_wizard = None;
+            h.run_steps(3);
+        }
+    }
+    // The Store Wizard (Setup Store on the placed bandit), on its store
+    // list: Tab and Shift+Tab from a row clicked.
+    for back in [false, true] {
+        let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+        app.open_module(&path);
+        mg_ui::store_wizard::open(&mut app, area, "Creature List", 0);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        settle(&mut h);
+        h.get_by_label("Next >").click();
+        h.run_steps(4);
+        if let Some(n) = h.query_all_by_label("Tavern").next() {
+            n.click();
+        }
+        h.run_steps(3);
+        let (what, shot) = match back {
+            false => ("Store Wizard, stores, Tab", "store-wizard-tab"),
+            true => ("Store Wizard, stores, Shift+Tab", "store-wizard-shift-tab"),
+        };
+        keys(&mut h, what, shot, back);
+    }
+}
+
+/// D: each properties form's section list, today's list of words at 1280
+/// by 800 and 1000 by 600 (`sections-{kind}-{1280,1000}.png`), and its
+/// rail of icons, the list a window too narrow for it shows, in a window
+/// of its own 560 wide, at scales 1 and 2 (`sections-{kind}-rail-{1,2}.png`):
+/// the creature, store, placeable, item, door, trigger, encounter, sound
+/// and waypoint blueprints, Module Properties and Area Properties. Each
+/// rail's pages are printed by name; Tab from a creature's Cancel is
+/// printed; the creature in windows 980 and 1098 wide
+/// (`sections-creature-window-{980,1098}.png`).
+#[test]
+#[ignore]
+fn forms_plan_section_list() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let install = GameInstall::new(&root, None, "en");
+    let dir = forms_plan_dir();
+    let (path, keys, area) = forms_plan_module(&install);
+    let kinds = [
+        "creature",
+        "store",
+        "placeable",
+        "item",
+        "door",
+        "trigger",
+        "encounter",
+        "sound",
+        "waypoint",
+    ];
+    let mut tabs: Vec<(String, mg_ui::Tab)> = (kinds.iter().zip(&keys))
+        .map(|(k, key)| (k.to_string(), mg_ui::Tab::Blueprint(*key)))
+        .collect();
+    tabs.push(("module".into(), mg_ui::Tab::ModuleProperties));
+    tabs.push(("area".into(), mg_ui::Tab::AreaProperties(area)));
+    for (name, tab) in &tabs {
+        for (size_name, size) in
+            [("1280", egui::vec2(1280.0, 800.0)), ("1000", egui::vec2(1000.0, 600.0))]
+        {
+            let mut h = forms_plan_window(&install, &path, tab, None, (size, 1.0, true));
+            shoot(&mut h, &dir, &format!("sections-{name}-{size_name}"));
+            if name == "creature" {
+                // The rail's tip: the page's name over its icon.
+                let classes = (h.get_all_by_label("Classes"))
+                    .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+                    .map(|n| n.rect());
+                if let Some(r) = classes {
+                    h.hover_at(r.center());
+                    for _ in 0..40 {
+                        h.run_steps(1);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    shoot(&mut h, &dir, &format!("sections-{name}-{size_name}-tip"));
+                }
+            }
+            if name == "creature" && size_name == "1280" {
+                // C on the section list: Tab from the header's Cancel.
+                let cancel = (h.get_all_by_label("Cancel"))
+                    .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+                    .map(|n| n.focus());
+                if cancel.is_some() {
+                    h.run_steps(2);
+                    println!("creature at 1280: Tab from Cancel:");
+                    for k in 1..=16 {
+                        h.key_press(egui::Key::Tab);
+                        h.run_steps(2);
+                        println!("  {k:2}: {}", forms_plan_focused(&h));
+                    }
+                }
+            }
+        }
+        if name == "creature" {
+            // The window it opens in (980), and one 118 wider (1098): the
+            // room beside the list that the rail of 32 would give the
+            // 980 window, to see whether Basic's sections go to two
+            // columns there.
+            for width in [980.0, 1098.0] {
+                let size = egui::vec2(1280.0, 800.0);
+                let mut h = forms_plan_window(&install, &path, tab, None, (size, 1.0, false));
+                place(&mut h, tab, (20.0, 40.0), (width, 720.0));
+                h.run_steps(6);
+                shoot(&mut h, &dir, &format!("sections-{name}-window-{width}"));
+            }
+        }
+        for scale in [1.0, 2.0] {
+            let size = egui::vec2(1000.0, 700.0);
+            let mut h = forms_plan_window(&install, &path, tab, None, (size, scale, false));
+            // (Module Properties stays docked as editors float: taken out.)
+            let found = h.state().dock.find_tab(tab).unwrap();
+            if h.state_mut().dock.get_window_state_mut(found.surface).is_none() {
+                let rect =
+                    egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(560.0, 640.0));
+                h.state_mut().dock.detach_tab(found, rect);
+                h.run_steps(3);
+            }
+            place(&mut h, tab, (20.0, 40.0), (560.0, 640.0));
+            h.run_steps(6);
+            shoot(&mut h, &dir, &format!("sections-{name}-rail-{scale}"));
+            if scale == 1.0 {
+                let rail: Vec<String> = h
+                    .get_all_by_role(egui::accesskit::Role::Button)
+                    .filter(|n| n.rect().width() <= 25.0 && n.rect().left() < 80.0)
+                    .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+                    .collect();
+                println!("{name}: rail pages {rail:?}");
+            }
+        }
+    }
+}
+
+/// The Creature's Classes icon redrawn (the owner's ruling, "classes
+/// icon: new glyph"): Appearance and Classes as the rail draws them, at
+/// rest, under the pointer and shown, at scale 1 and 2.
+#[test]
+#[ignore]
+fn forms_classes_glyph() {
+    mg_testkit::gpu::hold();
+    let dir = forms_plan_dir();
+    for scale in [1.0, 2.0] {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(260.0, 80.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui(|ui| {
+                mg_uikit::apply(ui.ctx(), theme());
+                let at = ui.max_rect().min;
+                ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+                // (The two as the rail draws them: Appearance shown, then
+                // Classes shown.)
+                for shown in [0, 1] {
+                    let x = at.x + 8.0 + 40.0 * shown as f32;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(x, at.y + 8.0),
+                        egui::vec2(32.0, 60.0),
+                    );
+                    let mut page = shown;
+                    let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let _ = mg_uikit::pages::PageRail::new(("glyph", shown))
+                        .page(mg_uikit::Icon::Appearance, "Appearance")
+                        .page(mg_uikit::Icon::Class, "Classes")
+                        .show(&mut rail_ui, &mut page);
+                }
+                // (Large, beside their names.)
+                for (row, (icon, name)) in
+                    [(mg_uikit::Icon::Appearance, "Appearance"), (mg_uikit::Icon::Class, "Classes")]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let y = at.y + 8.0 + 32.0 * row as f32;
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(at.x + 100.0, y),
+                        egui::vec2(28.0, 28.0),
+                    );
+                    icon.paint(ui.painter(), r, ui.visuals().text_color());
+                    ui.painter().text(
+                        egui::pos2(r.right() + 8.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().text_color(),
+                    );
+                }
+            });
+        h.run_steps(3);
+        let image = h.render().expect("render");
+        image.save(picture_dir(&dir).join(format!("classes-glyph-{scale}.png"))).unwrap();
+    }
+}
+
+/// A plugin's Status Bar line (`ctx.ui:status`, API 0.13) beside another,
+/// long, cut to its first 60 characters (whole in its tip), in a window
+/// 1000 wide (`target/test-output/screens/plugin-status-line.png`).
+#[test]
+#[ignore]
+fn plugin_status_line() {
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::output_dir("screens");
+    let scratch = mg_testkit::scratch_dir("screens-plugin-status");
+    let plugins = scratch.join("plugins");
+    for (id, name, line) in [
+        ("short", "Sync Watch", "Synced 3 areas"),
+        (
+            "long",
+            "Claims",
+            "kz_square, kz_gate, kz_inn, kz_bridge and 14 other areas of world 2 are not merged",
+        ),
+    ] {
+        let p = plugins.join(id);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("plugin.cfg"),
+            format!(
+                "[plugin]\nid = \"test.{id}\"\nname = \"{name}\"\nversion = \"1\"\napi = \
+                 \"0.13\"\nlicense = \"MIT\"\n[command]\nid = \"say\"\ntitle = \"Say\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("main.luau"),
+            format!(
+                "local mg = require(\"@moonglow\")\nmg.command(\"say\", function(ctx) \
+                 ctx.ui:status({line:?}) end)\n"
+            ),
+        )
+        .unwrap();
+    }
+    let mut m = mg_module::Module::new();
+    m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+    let path = scratch.join("status.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+    app.open_module(&path);
+    app.plugin_dir = Some(plugins);
+    app.load_plugins();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .wgpu()
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    for id in ["test.short", "test.long"] {
+        h.state_mut().enable_plugin(id, true);
+        h.state_mut().actions.push(mg_ui::Action::RunPluginCommand {
+            plugin: id.into(),
+            command: "say".into(),
+            selected: Vec::new(),
+            values: Default::default(),
+            open: None,
+        });
+        settle(&mut h);
+    }
+    shoot(&mut h, &dir, "plugin-status-line");
+}
+
+/// A project's own names for a door's fields (`[fields.door]` in its
+/// `moonglow.toml`): Fortitude and Reflex renamed, with a tip, Hardness and
+/// Will hidden, and Open lock DC renamed on the Lock page; in a wide window
+/// and in a narrow one (a long name wrapping there) (`project-fields-door-basic.png`,
+/// `project-fields-door-lock.png`, `project-fields-door-narrow.png`).
+#[test]
+#[ignore]
+fn project_fields_door() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let project = mg_testkit::scratch_dir("screens-project-fields").join("project");
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    let game = app.game.as_deref().unwrap();
+    let key = ResKey::parse("nw_door_ttr_01", ResType::UTD).unwrap();
+    let data = game.resman.get(&key).unwrap().into_owned();
+    let mut m = mg_module::Module::new();
+    m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+    m.set(key, data);
+    m.save_as(&mg_module::ModuleLocation::Folder(project.clone())).unwrap();
+    std::fs::write(
+        project.join("moonglow.toml"),
+        "[fields.door]\n\
+         Fort = { label = \"Armor class\", tooltip = \"The door's armor class against attacks.\" }\n\
+         Ref = { label = \"Damage class against piercing and slashing\" }\n\
+         Hardness = { hidden = true }\n\
+         Will = { hidden = true }\n\
+         OpenLockDC = { label = \"Lock difficulty\" }\n",
+    )
+    .unwrap();
+    app.settings.no_last_area = true;
+    app.open_module(&project);
+    app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Blueprint(key)));
+    for (width, pages, suffix) in
+        [(1000.0, &["Basic", "Lock"][..], ""), (480.0, &["Basic"][..], "-narrow")]
+    {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(width, 760.0))
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        if !suffix.is_empty() {
+            h.run();
+            place(&mut h, &mg_ui::Tab::Blueprint(key), (10.0, 40.0), (width - 20.0, 680.0));
+        }
+        for page in pages {
+            h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+            let name = match suffix {
+                "" => format!("project-fields-door-{}", page.to_lowercase()),
+                _ => format!("project-fields-door{suffix}"),
+            };
+            shoot(&mut h, &dir, &name);
+        }
+        app = h.into_state();
+    }
+}
+
+/// Issue 63, part 3: a placeable's Project Variables page, its fields as
+/// the project's `variables.toml` describes them: a check box (set), a
+/// list of values (set), a number in its range (set), a tag picker and a
+/// resource (not set, the default in gray). Before the page (no
+/// `form = true`): the Variables page with the same variables
+/// (`project-variables-before.png`, `project-variables.png`,
+/// `project-variables-narrow.png`).
+#[test]
+#[ignore]
+fn project_variables_placeable() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let project = mg_testkit::scratch_dir("screens-project-variables").join("project");
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    let game = app.game.as_deref().unwrap();
+    let key = ResKey::parse("plc_chest1", ResType::UTP).unwrap();
+    let mut chest = mg_gff::Gff::read(&game.resman.get(&key).unwrap()).unwrap();
+    let var = |name: &str, kind: u32, value: mg_gff::Value| {
+        let mut s = mg_gff::Struct::new(0);
+        s.set("Name", mg_gff::Value::String(name.as_bytes().to_vec()));
+        s.set("Type", mg_gff::Value::Dword(kind));
+        s.set("Value", value);
+        s
+    };
+    chest.root.set(
+        "VarTable",
+        mg_gff::Value::List(vec![
+            var("breakable", 1, mg_gff::Value::Int(1)),
+            var("material", 3, mg_gff::Value::String(b"stone".to_vec())),
+            var("respawn_minutes", 1, mg_gff::Value::Int(30)),
+        ]),
+    );
+    let mut m = mg_module::Module::new();
+    m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+    m.set(key, chest.to_bytes().unwrap());
+    let mut git = mg_gff::Gff::new(*b"GIT ");
+    let mut wp = mg_gff::Struct::new(5);
+    wp.set("Tag", mg_gff::Value::String(b"WP_HOME".to_vec()));
+    git.root.set("WaypointList", mg_gff::Value::List(vec![wp]));
+    m.set(ResKey::parse("start", ResType::GIT).unwrap(), git.to_bytes().unwrap());
+    m.set(
+        ResKey::parse("start", ResType::ARE).unwrap(),
+        mg_gff::Gff::new(*b"ARE ").to_bytes().unwrap(),
+    );
+    m.save_as(&mg_module::ModuleLocation::Folder(project.clone())).unwrap();
+    let described = "[breakable]\ntype = \"bool\"\non = [\"placeable\"]\nlabel = \"Breakable\"\n\
+         help = \"Whether a blow breaks it\"\ndefault = 1\n\
+         [material]\ntype = \"string\"\non = [\"placeable\"]\n\
+         values = { wood = \"Wooden\", stone = \"Stone\", iron = \"Iron\" }\ndefault = \"wood\"\n\
+         [respawn_minutes]\ntype = \"int\"\non = [\"placeable\"]\nmin = 1\nmax = 60\ndefault = 15\n\
+         [return_point]\ntype = \"string\"\non = [\"placeable\"]\ntag = \"waypoint\"\n\
+         [open_dialog]\ntype = \"string\"\non = [\"placeable\"]\nresref = \"dlg\"\n";
+    let formed = described.replace("on = [\"placeable\"]\n", "on = [\"placeable\"]\nform = true\n");
+    app.settings.no_last_area = true;
+    for (text, page, name) in [
+        (described.to_string(), "Variables", "project-variables-before"),
+        (formed.clone(), "Project Variables", "project-variables"),
+    ] {
+        std::fs::write(project.join("variables.toml"), text).unwrap();
+        app.open_module(&project);
+        app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Blueprint(key)));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 760.0))
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+        shoot(&mut h, &dir, name);
+        if page != "Variables" {
+            h.run();
+            place(&mut h, &mg_ui::Tab::Blueprint(key), (10.0, 40.0), (460.0, 680.0));
+            h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+            shoot(&mut h, &dir, "project-variables-narrow");
+        }
+        app = h.into_state();
+    }
+}
+
+/// Go to Destination (the owner's request, FT-1): the area view's
+/// right-click menu on a door whose destination tag two waypoints of
+/// another area have, with its submenu open (the game's first, a count
+/// above), and the door's Area Transition page with its Go To button,
+/// into `screens/follow/`. Before the feature, the same menu and page
+/// without them.
+#[test]
+#[ignore]
+fn follow_transition() {
+    use mg_module::ModuleLocation;
+    use mg_module::instances::{Placement, Placing, instance};
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens").join("follow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let install = GameInstall::new(&root, None, "en");
+    let game = mg_rules::GameData::open(&install).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = new_module(&game, "Follow", &mut rng).unwrap();
+    let mut areas = Vec::new();
+    for name in ["Gatehouse", "Courtyard"] {
+        let spec = AreaSpec {
+            name: name.into(),
+            tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+            width: 4,
+            height: 4,
+        };
+        areas.push(add_area(&mut m, &game, &spec, &mut rng).unwrap());
+    }
+    let blueprint = |name: &str, restype| {
+        let bytes = game.resman.get(&ResKey::parse(name, restype).unwrap()).unwrap();
+        mg_gff::Gff::read(&bytes).unwrap().root
+    };
+    let none = |_: mg_core::ResRef| None;
+    let placing = Placing { game: &game, item: &none };
+    let put = |m: &mut mg_module::Module, area, list: &str, mut objects: Vec<mg_gff::Struct>| {
+        let key = ResKey::new(area, ResType::GIT);
+        let mut git = m.gff(&key).unwrap().unwrap();
+        let mut all = git.root.list(list).unwrap_or(&[]).to_vec();
+        all.append(&mut objects);
+        git.root.set(list, mg_gff::Value::List(all));
+        m.set_gff(key, &git).unwrap();
+    };
+    let tag = |s: &mut mg_gff::Struct, l: &str, t: &str| {
+        s.set(l, mg_gff::Value::String(t.as_bytes().to_vec()));
+    };
+    let door_bp = blueprint("nw_door_ttr_01", ResType::UTD);
+    let at = Placement { position: [20.0, 20.0, 0.0], rotation: 0.0 };
+    let mut door = instance(&placing, ResType::UTD, &door_bp, at, &[]).unwrap();
+    tag(&mut door, "Tag", "DOOR_GATE");
+    tag(&mut door, "LinkedTo", "WP_ARRIVAL");
+    door.set("LinkedToFlags", mg_gff::Value::Byte(2));
+    put(&mut m, areas[0], "Door List", vec![door]);
+    let wp_bp = blueprint("nw_waypoint001", ResType::UTW);
+    let waypoints = [18.0, 26.0]
+        .map(|x| {
+            let at = Placement { position: [x, 20.0, 0.0], rotation: 0.0 };
+            let mut w = instance(&placing, ResType::UTW, &wp_bp, at, &[]).unwrap();
+            tag(&mut w, "Tag", "WP_ARRIVAL");
+            w
+        })
+        .to_vec();
+    put(&mut m, areas[1], "WaypointList", waypoints);
+    let path = mg_testkit::scratch_dir("screens-follow").join("follow.mod");
+    m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app = Moonglow::new(Some(install), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.settings.game_shaders = Some(false);
+    app.open_module(&path);
+    app.palette_dock = false;
+    app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(areas[0])));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 820.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    themed(&mut h);
+    let gatehouse = areas[0];
+    frames_until(&mut h, "the area's view", |h| {
+        h.state().area_views.get(&gatehouse).is_some_and(|v| {
+            v.screen_pos(glam::Vec3::new(20.0, 20.0, 0.0)).is_some()
+                && h.state().under_way().is_none()
+        })
+    });
+    h.run_steps(8);
+    let at = h.state().area_views[&gatehouse].screen_pos(glam::Vec3::new(20.0, 20.0, 1.0)).unwrap();
+    right_click(&mut h, at);
+    h.run_steps(4);
+    shoot(&mut h, &dir, "menu-door");
+    if h.query_by_label("Go to Destination").is_some() {
+        let item = popup_item(&h, "Go to Destination").rect().center();
+        h.hover_at(item);
+        h.run_steps(4);
+        shoot(&mut h, &dir, "menu-door-two-matches");
+    }
+    for _ in 0..2 {
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+    }
+    let door_path = GffPath::root().item("Door List", 0);
+    let page = (ResKey::new(gatehouse, ResType::GIT), door_path.clone());
+    h.state_mut().blueprint_pages.insert(page, "Area Transition");
+    h.state_mut()
+        .actions
+        .push(mg_ui::Action::OpenTab(mg_ui::Tab::Instance { area: gatehouse, path: door_path }));
+    frames_until(&mut h, "the Area Transition page", |h| {
+        h.query_by_label("Setup Area Transition…").is_some()
+    });
+    h.run_steps(4);
+    shoot(&mut h, &dir, "area-transition-page");
+    if h.query_by_label("Go To").is_some() {
+        h.get_by_label("Go To").click();
+        h.run_steps(4);
+        shoot(&mut h, &dir, "area-transition-page-list");
+    }
+}
+
+/// A project's names for nested fields, lists, and rows (`[fields.<type>]`
+/// with paths and row names), before (no project file) and after: a
+/// creature's Classes section renamed with its columns, Special Abilities
+/// hidden (off the page list, said under the first page), and a
+/// placeable's mouse cursor (in MiscVisuals) renamed on its Visuals page
+/// (`project-fields-nested-{before,after}-{creature-basic,creature-classes,placeable-visuals}.png`).
+#[test]
+#[ignore]
+fn project_fields_nested() {
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    for (when, fields) in [
+        ("before", ""),
+        (
+            "after",
+            "[fields.creature]\n\
+             ClassList = { label = \"Paths\", tooltip = \"The paths the creature walks.\" }\n\
+             \"ClassList/Class\" = { label = \"Path\" }\n\
+             \"ClassList/ClassLevel\" = { label = \"Steps\" }\n\
+             SpecAbilityList = { hidden = true }\n\
+             [fields.placeable]\n\
+             \"MiscVisuals/MouseCursor\" = { label = \"Pointer\", tooltip = \"The cursor over it.\" }\n",
+        ),
+    ] {
+        let project = mg_testkit::scratch_dir(&format!("screens-project-nested-{when}")).join("p");
+        let mut app = Moonglow::new(
+            Some(GameInstall::new(&root, None, "en")),
+            Box::new(NoDialogs::default()),
+        );
+        let game = app.game.as_deref().unwrap();
+        let creature = ResKey::parse("nw_bandit001", ResType::UTC).unwrap();
+        let placeable = ResKey::parse("plc_chest1", ResType::UTP).unwrap();
+        let mut m = mg_module::Module::new();
+        m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+        for key in [creature, placeable] {
+            m.set(key, game.resman.get(&key).unwrap().into_owned());
+        }
+        m.save_as(&mg_module::ModuleLocation::Folder(project.clone())).unwrap();
+        std::fs::write(project.join("moonglow.toml"), fields).unwrap();
+        app.settings.no_last_area = true;
+        app.open_module(&project);
+        for (key, pages) in [
+            (creature, &[("Basic", "creature-basic"), ("Classes", "creature-classes")][..]),
+            (placeable, &[("Visuals", "placeable-visuals")][..]),
+        ] {
+            app.actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Blueprint(key)));
+            // (Tall: the note under Basic, and the Visuals page's last
+            // rows, in sight.)
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1000.0, 1400.0))
+                .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+            h.run();
+            place(&mut h, &mg_ui::Tab::Blueprint(key), (10.0, 40.0), (980.0, 1340.0));
+            for (page, name) in pages {
+                h.state_mut().blueprint_pages.insert((key, mg_edit::GffPath::root()), page);
+                shoot(&mut h, &dir, &format!("project-fields-nested-{when}-{name}"));
+            }
+            app = h.into_state();
+        }
+    }
+}
+
+/// Issue 63, part 2: a plugin's panel as a page of Properties (the example
+/// `lock-notes`, `place = "properties"`): a door blueprint's window before
+/// the plugin is enabled (`plugin-page-before.png`), with its Lock Notes
+/// page after Variables (`plugin-page.png`), the window narrow
+/// (`plugin-page-narrow.png`) and wide, its pages in columns
+/// (`plugin-page-wide.png`); a failing page's error in its place
+/// (`plugin-page-error.png`); and a placed door's Properties in the Right
+/// Dock, the page alone (`plugin-page-dock.png`) and on the wide layout's
+/// one scroll (`plugin-page-dock-wide.png`).
+#[test]
+#[ignore]
+fn plugin_page_door() {
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let install = GameInstall::new(&root, None, "en");
+    let scratch = mg_testkit::scratch_dir("screens-plugin-page");
+    // The module: a locked door blueprint of its own, and one placed.
+    let game = mg_rules::GameData::open(&install).unwrap();
+    let mut rng = fastrand::Rng::with_seed(63);
+    let mut m = new_module(&game, "Cellar", &mut rng).unwrap();
+    let spec = AreaSpec {
+        name: "Cellar".into(),
+        tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+        width: 2,
+        height: 2,
+    };
+    let area = add_area(&mut m, &game, &spec, &mut rng).unwrap();
+    let mut door =
+        mg_gff::Gff::read(&game.resman.get_named("nw_door_ttr_01", ResType::UTD).unwrap()).unwrap();
+    door.root.set("Locked", mg_gff::Value::Byte(1));
+    door.root.set("KeyRequired", mg_gff::Value::Byte(1));
+    door.root.set("KeyName", mg_gff::Value::String(b"cellar_key".to_vec()));
+    door.root.set("OpenLockDC", mg_gff::Value::Byte(25));
+    door.root.set("CloseLockDC", mg_gff::Value::Byte(15));
+    let mut note = mg_gff::Struct::new(0);
+    note.set("Name", mg_gff::Value::String(b"lock_note".to_vec()));
+    note.set("Type", mg_gff::Value::Dword(3));
+    note.set("Value", mg_gff::Value::String(b"Only the innkeeper has the key".to_vec()));
+    door.root.set("VarTable", mg_gff::Value::List(vec![note]));
+    let key = ResKey::parse("nw_door_ttr_01", ResType::UTD).unwrap();
+    m.set_gff(key, &door).unwrap();
+    let none = |_: mg_core::ResRef| None;
+    let placing = mg_module::instances::Placing { game: &game, item: &none };
+    let at = mg_module::instances::Placement { position: [10.0, 10.0, 0.0], rotation: 0.0 };
+    let placed =
+        mg_module::instances::instance(&placing, ResType::UTD, &door.root, at, &[]).unwrap();
+    let git = ResKey::new(area, ResType::GIT);
+    let mut g = m.gff(&git).unwrap().unwrap();
+    g.root.set("Door List", mg_gff::Value::List(vec![placed]));
+    m.set_gff(git, &g).unwrap();
+    let path = scratch.join("cellar.mod");
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    // The plugins: a copy of the example, and a page whose code fails.
+    let plugins = scratch.join("plugins");
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/plugins/examples/lock-notes");
+    std::fs::create_dir_all(plugins.join("lock-notes")).unwrap();
+    for file in ["plugin.cfg", "main.luau"] {
+        std::fs::copy(example.join(file), plugins.join("lock-notes").join(file)).unwrap();
+    }
+    std::fs::create_dir_all(plugins.join("broken")).unwrap();
+    std::fs::write(
+        plugins.join("broken/plugin.cfg"),
+        "[plugin]\nid = \"test.broken\"\nname = \"Broken lock\"\nversion = \"1\"\napi = \"0.15\"\n\
+         license = \"MIT\"\ndescription = \"A page whose code fails\"\n\n[panel]\nid = \"broken\"\n\
+         title = \"Broken\"\nplace = \"properties\"\nfor = \"door\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugins.join("broken/main.luau"),
+        "local mg = require(\"@moonglow\")\nmg.panel(\"broken\", function(ctx)\n    \
+         local lock = nil\n    return { lock.dc }\nend)\n",
+    )
+    .unwrap();
+    let app_on = |tab: mg_ui::Tab, page: Option<&'static str>, enabled: &[&str], size| {
+        let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+        app.settings.no_last_area = true;
+        app.settings.open_editors = mg_ui::OpenEditors::Floating;
+        app.open_module(&path);
+        app.plugin_dir = Some(plugins.clone());
+        app.load_plugins();
+        for id in ["example.lock-notes", "test.broken"] {
+            app.enable_plugin(id, enabled.contains(&id));
+        }
+        if let Some(page) = page {
+            app.blueprint_pages.insert((key, GffPath::root()), page);
+        }
+        app.actions.push(mg_ui::Action::OpenTab(tab));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .with_step_dt(1.0 / 60.0)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        settle(&mut h);
+        h.run_steps(4);
+        settle(&mut h);
+        h
+    };
+    let tab = mg_ui::Tab::Blueprint(key);
+    let size = egui::vec2(1000.0, 760.0);
+    let mut h = app_on(tab.clone(), Some("Variables"), &[], size);
+    shoot(&mut h, &dir, "plugin-page-before");
+    let mut h = app_on(tab.clone(), Some("Lock Notes"), &["example.lock-notes"], size);
+    shoot(&mut h, &dir, "plugin-page");
+    place(&mut h, &tab, (10.0, 40.0), (460.0, 680.0));
+    h.state_mut().blueprint_pages.insert((key, GffPath::root()), "Lock Notes");
+    settle(&mut h);
+    shoot(&mut h, &dir, "plugin-page-narrow");
+    let wide = egui::vec2(2400.0, 900.0);
+    let mut h = app_on(tab.clone(), Some("Lock Notes"), &["example.lock-notes"], wide);
+    place(&mut h, &tab, (10.0, 40.0), (2380.0, 840.0));
+    h.state_mut().blueprint_pages.insert((key, GffPath::root()), "Lock Notes");
+    settle(&mut h);
+    shoot(&mut h, &dir, "plugin-page-wide");
+    let both = ["example.lock-notes", "test.broken"];
+    let mut h = app_on(tab.clone(), Some("Broken"), &both, size);
+    shoot(&mut h, &dir, "plugin-page-error");
+    // The Right Dock's Properties of the placed door.
+    for (size, name) in [
+        (egui::vec2(1600.0, 900.0), "plugin-page-dock"),
+        (egui::vec2(3440.0, 1440.0), "plugin-page-dock-wide"),
+    ] {
+        let mut h = app_on(mg_ui::Tab::Area(area), None, &["example.lock-notes"], size);
+        h.state_mut().area_views.get_mut(&area).unwrap().selection =
+            vec![(mg_area::ObjectKind::Door, 0)];
+        settle(&mut h);
+        h.run_steps(4);
+        if let Some(button) = h.query_by_label("Pages").and_then(|p| p.query_by_label("Lock Notes"))
+        {
+            button.click();
+        } else {
+            println!("{name}: no Lock Notes on the Right Dock's rail");
+        }
+        settle(&mut h);
+        h.run_steps(4);
+        settle(&mut h);
+        shoot(&mut h, &dir, name);
+    }
+}
+
+/// Open in Moonglow Viewer on the right-click menus (the owner's ruling
+/// T6): the Resources panel's model, the palette's placeable, and a
+/// placeable placed in an area of Chapter 1 (the game's own). The Viewer
+/// "found" is this test's own program, never started: no item is
+/// clicked.
+#[test]
+#[ignore]
+fn open_in_viewer_menus() {
+    use mg_module::palette::BlueprintKind;
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens");
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app =
+        Moonglow::new(Some(GameInstall::new(&root, None, "en")), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.settings.no_last_area = true;
+    app.open_module(&root.join("data/nwm/Chapter1.nwm"));
+    app.settings.moonglow_viewer = Some(std::env::current_exe().unwrap());
+    app.find_viewer();
+    assert!(app.viewer_found());
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    themed(&mut h);
+    h.run_steps(3);
+    let right_click = |h: &mut Harness<'_, Moonglow>, at: egui::Pos2| {
+        h.hover_at(at);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+    };
+    let has_item = |h: &Harness<'_, Moonglow>| {
+        assert!(h.query_by_label(mg_ui::open_in_viewer::LABEL).is_some(), "the item in the menu");
+    };
+
+    // An area's view, a placeable placed in it, and the palette.
+    let area = mg_core::ResRef::from_str("map_m1q1a").unwrap();
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(5);
+    settle(&mut h);
+    // (The first placeable the pointer picks over its middle, not a
+    // trigger it stands in.)
+    let candidates: Vec<(usize, glam::Vec3, String)> = {
+        let model = h.state().area_views[&area].model.as_ref().unwrap();
+        (model.objects.iter().enumerate())
+            .filter(|(_, o)| o.kind == mg_area::ObjectKind::Placeable)
+            .filter_map(|(i, o)| {
+                let m = o.preview.as_ref()?.base.model.to_ascii_lowercase();
+                Some((i, o.position, m))
+            })
+            .collect()
+    };
+    let mut chosen = None;
+    for (i, p, m) in candidates {
+        if let Some(orbit) = &mut h.state_mut().area_views.get_mut(&area).unwrap().orbit {
+            orbit.target = p;
+            orbit.distance = 9.0;
+            orbit.pitch = 35f32.to_radians();
+        }
+        h.run_steps(4);
+        let view = &h.state().area_views[&area];
+        let at = view.screen_pos(p + glam::Vec3::Z * 0.4);
+        if let Some(at) = at.filter(|at| view.pick(*at) == Some(i)) {
+            chosen = Some((at, m));
+            break;
+        }
+    }
+    let (at, model) = chosen.expect("a placeable the pointer picks");
+    h.run_steps(6);
+    right_click(&mut h, at);
+    shoot(&mut h, &dir, "open-in-viewer-area");
+    has_item(&h);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+
+    // Resources: a model.
+    h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Resources));
+    h.state_mut().browser.filter = model.clone();
+    settle(&mut h);
+    let at = h.get_by_label(&format!("{model}.mdl")).rect().center();
+    right_click(&mut h, at);
+    shoot(&mut h, &dir, "open-in-viewer-resources");
+    has_item(&h);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+
+    {
+        let app = h.state_mut();
+        app.actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Palette));
+        app.palette.kind = BlueprintKind::Placeable;
+        app.palette.tiles = false;
+        app.palette.custom = false;
+        app.palette.filter = "plc_chest1".into();
+    }
+    settle(&mut h);
+    let game = h.state().game.clone().unwrap();
+    let utp = game.resman.get(&ResKey::parse("plc_chest1", ResType::UTP).unwrap()).unwrap();
+    let utp = mg_gff::Gff::read(&utp).unwrap();
+    let name = game.locstring(utp.root.locstring("LocName").unwrap()).unwrap();
+    let dock = h.state().right_dock_rect().expect("the Right Dock shown");
+    let row = (h.query_all_by_label(&name).map(|n| n.rect()))
+        .find(|r| dock.contains(r.center()))
+        .expect("the palette's chest");
+    right_click(&mut h, row.center());
+    shoot(&mut h, &dir, "open-in-viewer-palette");
+    has_item(&h);
+}
+
+/// The two sample user themes of the manual (`docs/themes`): Deep Sea on
+/// the dark theme, Parchment on the light. In each, the main window with
+/// a module's script and conversation open; Options › Appearance with the
+/// Theme list open; and a theme file chosen whose weak text is under
+/// 4.5:1, its warning under the list (a scratch file, not a sample).
+#[test]
+#[ignore]
+fn user_themes() {
+    mg_testkit::gpu::hold();
+    let dir = mg_testkit::scratch_dir("screens-user-themes");
+    let themes = dir.join("themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/themes");
+    for file in ["deep-sea.toml", "parchment.toml"] {
+        std::fs::copy(samples.join(file), themes.join(file)).unwrap();
+    }
+    std::fs::write(
+        themes.join("faint.toml"),
+        "name = \"Faint\"\nbase = \"dark\"\n[colors]\ntext-3 = \"#40464c\"\ntext-2 = \"#5a6068\"\n",
+    )
+    .unwrap();
+    let path = dir.join("sample.mod");
+    let mut m = mg_module::Module::new();
+    m.set_info(&mg_gff::Gff::new(*b"IFO ")).unwrap();
+    let script = ResKey::parse("greet_on_enter", ResType::NSS).unwrap();
+    m.set(
+        script,
+        b"// Greet the first player who enters.\nvoid main()\n{\n    object oPC = GetEnteringObject();\n    if (!GetIsPC(oPC) || GetLocalInt(OBJECT_SELF, \"greeted\"))\n        return;\n    SetLocalInt(OBJECT_SELF, \"greeted\", 1);\n    SpeakString(\"Well met, traveler.\");\n    int nGold = 25;\n    GiveGoldToCreature(oPC, nGold);\n}\n"
+            .to_vec(),
+    );
+    let talk = ResKey::parse("innkeeper", ResType::DLG).unwrap();
+    {
+        use mg_module::dialog::{Kind, Parent, add_node, new_dialog};
+        let mut g = new_dialog();
+        let hello =
+            add_node(&mut g, Parent::Root, "Welcome to the Moonstone Mask. A room, or a drink?");
+        add_node(&mut g, Parent::Node(Kind::Entry, hello), "A room for the night.");
+        add_node(&mut g, Parent::Node(Kind::Entry, hello), "Only a drink, thank you.");
+        m.set_gff(talk, &g).unwrap();
+    }
+    m.save_as(&mg_module::ModuleLocation::Archive(path.clone())).unwrap();
+    for (file, name) in [("deep-sea.toml", "deep-sea"), ("parchment.toml", "parchment")] {
+        let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+        // (Editors as tabs, as a new installation's.)
+        app.settings = mg_ui::Settings::new_installation();
+        app.themes_dir = Some(themes.clone());
+        app.settings.no_last_area = true;
+        app.settings.dialog_no_backup = true;
+        app.settings.theme_file = Some(file.into());
+        app.open_module(&path);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_step_dt(1.0 / 60.0)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        h.run_steps(3);
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Dialog(talk)));
+        h.run_steps(5);
+        h.state_mut().actions.push(mg_ui::Action::OpenResource(script));
+        h.run_steps(5);
+        settle(&mut h);
+        shoot_main(&mut h, &dir, &format!("{name}-main"));
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Dialog(talk)));
+        settle(&mut h);
+        shoot_main(&mut h, &dir, &format!("{name}-conversation"));
+        if name == "deep-sea" {
+            // The file changed on disk, on the same base: loud bar, accent
+            // and hovered row, taken within a second, with a row hovered.
+            let file = themes.join(file);
+            let loud = std::fs::read_to_string(&file)
+                .unwrap()
+                .replace("bar = \"#15262d\"", "bar = \"#ff00ff\"")
+                .replace("hover-row = \"#183039\"", "hover-row = \"#ffaa00\"")
+                .replace("accent = \"#4fd1c5\"", "accent = \"#00ff00\"");
+            std::fs::write(&file, &loud).unwrap();
+            let now = h.ctx.input(|i| i.time);
+            for _ in 0..2 {
+                h.input_mut().time = Some(now + 1.5);
+                h.run_steps(1);
+            }
+            h.input_mut().time = None;
+            settle(&mut h);
+            h.hover_at(egui::pos2(200.0, 158.0));
+            settle(&mut h);
+            shoot_main(&mut h, &dir, "deep-sea-reloaded");
+            std::fs::copy(samples.join("deep-sea.toml"), &file).unwrap();
+            let now = h.ctx.input(|i| i.time);
+            for _ in 0..2 {
+                h.input_mut().time = Some(now + 1.5);
+                h.run_steps(1);
+            }
+            h.input_mut().time = None;
+            settle(&mut h);
+        }
+        // Options › Appearance: the Theme list open.
+        h.state_mut().actions.push(mg_ui::Action::OptionsDialog);
+        settle(&mut h);
+        h.get_by_label("General").click();
+        settle(&mut h);
+        let combo = egui::accesskit::Role::ComboBox;
+        let is_list = |n: &egui_kittest::Node<'_>| n.accesskit_node().role() == combo;
+        h.query_all_by_label("Theme").find(is_list).unwrap().scroll_to_me();
+        settle(&mut h);
+        h.query_all_by_label("Theme").find(is_list).unwrap().click();
+        settle(&mut h);
+        shoot_main(&mut h, &dir, &format!("{name}-options-theme-list"));
+        // A file whose weak text is under 4.5:1: the warning.
+        h.query_all_by_label("Faint").last().unwrap().click();
+        settle(&mut h);
+        // (The pointer off the words.)
+        h.hover_at(egui::pos2(400.0, 600.0));
+        settle(&mut h);
+        shoot_main(&mut h, &dir, &format!("{name}-options-contrast-warning"));
+    }
+    eprintln!("{}", dir.display());
+}
+
+/// [`shoot`] without setting the theme: the window's own theme file.
+fn shoot_main(h: &mut Harness<'_, Moonglow>, dir: &std::path::Path, name: &str) {
+    h.run_steps(3);
+    let image = h.render().expect("render");
+    image.save(dir.join(format!("{name}.png"))).unwrap();
+}
+
+// A gallery of the right-click menus, each cropped to its menu: the
+// pictures of the menus before a rework and after it, made by the same
+// test, which neither names a menu's rows nor counts them.
+
+/// Whether `n` is in a menu (a popup's or a submenu's: egui 0.37 hangs a
+/// menu under the widget it opened from, so not by its depth).
+fn gallery_in_menu(n: &egui_kittest::Node<'_>) -> bool {
+    std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
+        .any(|p| p.role() == egui::accesskit::Role::Menu)
+}
+
+thread_local! {
+    /// The nodes in menus before the right click (the Top Bar's menus
+    /// among them): what the popup adds is the open menu.
+    static GALLERY_BASE: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// The nodes in menus now.
+fn gallery_menu_ids(h: &Harness<'_, Moonglow>) -> std::collections::HashSet<String> {
+    (h.query_all(egui_kittest::kittest::by()))
+        .filter(gallery_in_menu)
+        .map(|n| format!("{:?}", n.accesskit_node().id()))
+        .collect()
+}
+
+/// The union of the on-screen rectangles of everything the open menu and
+/// its open submenu hold (the nodes in menus that were not there before the
+/// right click), in points.
+fn gallery_menu_rect(h: &Harness<'_, Moonglow>) -> Option<egui::Rect> {
+    let screen = h.ctx.content_rect();
+    let mut union: Option<egui::Rect> = None;
+    for n in h.query_all(egui_kittest::kittest::by()) {
+        if !gallery_in_menu(&n)
+            || n.accesskit_node().bounding_box().is_none()
+            || GALLERY_BASE.with(|b| b.borrow().contains(&format!("{:?}", n.accesskit_node().id())))
+        {
+            continue;
+        }
+        let r = n.rect();
+        if r.width() < 1.0 || r.height() < 1.0 || !screen.intersects(r) {
+            continue;
+        }
+        union = Some(union.map_or(r, |u| u.union(r)));
+    }
+    union
+}
+
+/// The window drawn, cropped to the open menu (and its submenu) grown by
+/// 12 pixels, as `name`.png in `dir`.
+fn gallery_shot(h: &mut Harness<'_, Moonglow>, dir: &std::path::Path, name: &str) {
+    h.run_steps(3);
+    let menu = gallery_menu_rect(h).unwrap_or_else(|| panic!("no menu open for {name}"));
+    let image = h.render().expect("render");
+    let scale = image.width() as f32 / h.ctx.content_rect().width();
+    let (w, hh) = (image.width() as f32, image.height() as f32);
+    let x0 = (menu.left() * scale - 12.0).max(0.0).floor();
+    let y0 = (menu.top() * scale - 12.0).max(0.0).floor();
+    let x1 = (menu.right() * scale + 12.0).min(w).ceil();
+    let y1 = (menu.bottom() * scale + 12.0).min(hh).ceil();
+    let crop =
+        image::imageops::crop_imm(&image, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+            .to_image();
+    assert!(crop.width() > 40 && crop.height() > 40, "{name}: {:?}", crop.dimensions());
+    let file = picture_dir(dir).join(format!("{name}.png"));
+    crop.save(&file).unwrap();
+    assert!(file.exists(), "{name} written");
+}
+
+/// Escape until no menu is open.
+fn gallery_close(h: &mut Harness<'_, Moonglow>) {
+    for _ in 0..3 {
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+    }
+}
+
+/// A right click on `at` with a few frames after it.
+fn gallery_right_click(h: &mut Harness<'_, Moonglow>, at: egui::Pos2) {
+    h.hover_at(at);
+    h.run_steps(2);
+    let before = gallery_menu_ids(h);
+    GALLERY_BASE.with(|b| *b.borrow_mut() = before);
+    right_click(h, at);
+    h.run_steps(4);
+}
+
+/// The words of a panic.
+fn gallery_panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = e.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = e.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else {
+        "a panic".into()
+    }
+}
+
+/// Where the pointer picks the object `index` of `kind` in the area's view.
+fn gallery_object_at(
+    h: &Harness<'_, Moonglow>,
+    area: mg_core::ResRef,
+    kind: mg_area::ObjectKind,
+    index: usize,
+) -> egui::Pos2 {
+    let view = &h.state().area_views[&area];
+    let model = view.model.as_ref().expect("the area's model");
+    let (i, o) = (model.objects.iter().enumerate())
+        .find(|(_, o)| o.kind == kind && o.index == index)
+        .expect("the object in the model");
+    for dz in [0.3, 0.6, 1.0, 1.5, 2.0, 3.0] {
+        if let Some(at) = view.screen_pos(o.position + glam::Vec3::Z * dz)
+            && view.pick(at) == Some(i)
+        {
+            return at;
+        }
+    }
+    panic!("no place where the pointer picks {kind:?} {index}");
+}
+
+/// A place on bare ground in the area's view, near `near` (a point of the
+/// area): where nothing is picked.
+fn gallery_ground_at(
+    h: &Harness<'_, Moonglow>,
+    area: mg_core::ResRef,
+    near: (f32, f32),
+) -> egui::Pos2 {
+    let view = &h.state().area_views[&area];
+    for (dx, dy) in [(0.0, 0.0), (3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0), (6.0, 6.0)] {
+        let p = glam::Vec3::new(near.0 + dx, near.1 + dy, 0.0);
+        if let Some(at) = view.screen_pos(p)
+            && view.pick(at).is_none()
+        {
+            return at;
+        }
+    }
+    panic!("no bare ground near {near:?}");
+}
+
+/// The right-click menus of the application, each one a picture of its
+/// own in `screens-menu-gallery/`, cropped to the menu: the area view's
+/// (on a placeable, a door, a creature, several objects, the ground, the
+/// ground with a selection, a tile), the module tree's, a document tab's,
+/// the palette's, the Resources panel's, the hak editor's, the
+/// conversation editor's, an inventory's and a table's. A set-up that
+/// fails is named at the end, the others kept.
+#[test]
+#[ignore]
+fn context_menu_gallery() {
+    use mg_area::ObjectKind;
+    use mg_core::ResRef;
+    use mg_module::ModuleLocation;
+    use mg_module::instances::{Placement, Placing, instance};
+    use mg_module::new::{AreaSpec, add_area, new_module};
+    mg_testkit::gpu::hold();
+    let root = mg_testkit::corpus!();
+    let dir = mg_testkit::output_dir("screens-menu-gallery");
+    let scratch = mg_testkit::scratch_dir("screens-menu-gallery-work");
+    let install = GameInstall::new(&root, None, "en");
+    let game = mg_rules::GameData::open(&install).unwrap();
+    let named = |text: &str| {
+        mg_core::LocString::from_text(mg_core::Language::ENGLISH, mg_core::Gender::Male, text)
+    };
+    let blueprint = |resref: &str, t: ResType| {
+        let data = game.resman.get(&ResKey::parse(resref, t).unwrap()).unwrap();
+        mg_gff::Gff::read(&data).unwrap()
+    };
+
+    // The module: two areas, the first with a placeable, a door, a
+    // creature and two waypoints; and a blueprint of the module's own of a
+    // placeable and of a creature.
+    let mut rng = fastrand::Rng::with_seed(7);
+    let mut m = new_module(&game, "Gallery", &mut rng).unwrap();
+    let spec = |n: &str, side| AreaSpec {
+        name: n.into(),
+        tileset: mg_core::ResRef::from_str("ttr01").unwrap(),
+        width: side,
+        height: side,
+    };
+    let area = add_area(&mut m, &game, &spec("Field", 4), &mut rng).unwrap();
+    let second = add_area(&mut m, &game, &spec("Meadow", 2), &mut rng).unwrap();
+    let none = |_: mg_core::ResRef| None;
+    let placing = Placing { game: &game, item: &none };
+    let place = |t: ResType, resref: &str, at: [f32; 2]| {
+        let bp = blueprint(resref, t);
+        let at = Placement { position: [at[0], at[1], 0.0], rotation: 0.3 };
+        instance(&placing, t, &bp.root, at, &[]).unwrap()
+    };
+    let git_key = ResKey::new(area, ResType::GIT);
+    let mut git = m.gff(&git_key).unwrap().unwrap();
+    let mut placeable = place(ResType::UTP, "plc_chest1", [8.0, 8.0]);
+    placeable.set("Static", mg_gff::Value::Byte(0));
+    git.root.set("Placeable List", mg_gff::Value::List(vec![placeable]));
+    let door = place(ResType::UTD, "nw_door_normal", [20.0, 8.0]);
+    git.root.set("Door List", mg_gff::Value::List(vec![door]));
+    let creature = place(ResType::UTC, "nw_bandit001", [32.0, 8.0]);
+    git.root.set("Creature List", mg_gff::Value::List(vec![creature]));
+    let waypoints = vec![
+        place(ResType::UTW, "nw_waypoint001", [10.0, 22.0]),
+        place(ResType::UTW, "nw_waypoint001", [30.0, 22.0]),
+    ];
+    git.root.set("WaypointList", mg_gff::Value::List(waypoints));
+    m.set_gff(git_key, &git).unwrap();
+    let mut chest = blueprint("plc_chest1", ResType::UTP);
+    chest.root.set("TemplateResRef", mg_gff::Value::resref(ResRef::from_str("gal_chest").unwrap()));
+    chest.root.set("LocName", mg_gff::Value::LocString(named("Gallery Chest")));
+    chest.root.set("PaletteID", mg_gff::Value::Byte(0));
+
+    let mut guard = blueprint("nw_bandit001", ResType::UTC);
+    let guard_ref = ResRef::from_str("gal_guard").unwrap();
+    guard.root.set("TemplateResRef", mg_gff::Value::resref(guard_ref));
+    guard.root.set("FirstName", mg_gff::Value::LocString(named("Gallery Guard")));
+    let path = scratch.join("gallery.mod");
+    m.save_as(&ModuleLocation::Archive(path.clone())).unwrap();
+
+    let rs = egui_kittest::wgpu::create_render_state(
+        mg_ui::graphics_setup(egui_kittest::wgpu::default_wgpu_setup()),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+    app.set_render_state(rs.clone());
+    app.settings.game_shaders = Some(false);
+    app.settings.no_last_area = true;
+    app.lighting_dir = Some(scratch.join("lighting"));
+    app.open_module(&path);
+    // (The blueprints as a builder makes them: put in the module's palette
+    // by the edit.)
+    let blueprints = [("gal_chest", ResType::UTP, &chest), ("gal_guard", ResType::UTC, &guard)];
+    let edits = blueprints
+        .iter()
+        .map(|(resref, t, gff)| mg_edit::Edit::SetResource {
+            key: ResKey::parse(resref, *t).unwrap(),
+            data: Some(gff.to_bytes().unwrap()),
+        })
+        .collect();
+    app.ws.as_mut().unwrap().apply(mg_edit::Command::new("setup", edits)).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+    themed(&mut h);
+    h.run_steps(3);
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Area(area)));
+    h.run_steps(5);
+    for _ in 0..100 {
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if h.state().area_views.get(&area).is_some_and(|v| v.model.is_some()) {
+            break;
+        }
+    }
+    h.run_steps(10);
+
+    let mut made: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    // One menu: the body opens it and takes the picture. A body that
+    // fails is named at the end; the others go on. With `$h`, the menus
+    // are closed after.
+    macro_rules! menu {
+        ($name:expr, $body:block) => {{
+            let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
+            match tried {
+                Ok(()) => made.push($name),
+                Err(e) => failed.push(format!("{}: {}", $name, gallery_panic_text(&*e))),
+            }
+        }};
+        ($h:ident, $name:expr, $body:block) => {{
+            menu!($name, $body);
+            gallery_close(&mut $h);
+        }};
+    }
+    let select = |h: &mut Harness<'_, Moonglow>, objects: Vec<(ObjectKind, usize)>| {
+        h.state_mut().area_views.get_mut(&area).unwrap().selection = objects;
+        h.run_steps(2);
+    };
+
+    // The area view.
+    menu!(h, "area-placeable", {
+        select(&mut h, vec![(ObjectKind::Placeable, 0)]);
+        let at = gallery_object_at(&h, area, ObjectKind::Placeable, 0);
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-placeable");
+    });
+    menu!(h, "area-door", {
+        select(&mut h, vec![(ObjectKind::Door, 0)]);
+        let at = gallery_object_at(&h, area, ObjectKind::Door, 0);
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-door");
+    });
+    menu!(h, "area-creature", {
+        select(&mut h, vec![(ObjectKind::Creature, 0)]);
+        let at = gallery_object_at(&h, area, ObjectKind::Creature, 0);
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-creature");
+    });
+    menu!(h, "area-several", {
+        let kinds = [ObjectKind::Placeable, ObjectKind::Door, ObjectKind::Creature];
+        select(&mut h, kinds.iter().map(|k| (*k, 0)).collect());
+        let at = gallery_object_at(&h, area, ObjectKind::Creature, 0);
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-several");
+    });
+    menu!(h, "area-ground", {
+        select(&mut h, Vec::new());
+        let at = gallery_ground_at(&h, area, (20.0, 33.0));
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-ground");
+    });
+    menu!(h, "area-ground-with-selection", {
+        select(&mut h, vec![(ObjectKind::Placeable, 0)]);
+        let at = gallery_ground_at(&h, area, (20.0, 33.0));
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-ground-with-selection");
+    });
+    menu!(h, "area-tile-menu", {
+        select(&mut h, Vec::new());
+        let at = gallery_ground_at(&h, area, (20.0, 33.0));
+        h.hover_at(at);
+        h.run_steps(2);
+        h.key_press(egui::Key::F10);
+        h.run_steps(3);
+        assert!(h.state().area_views[&area].tile_mode, "Select Tiles on");
+        gallery_right_click(&mut h, at);
+        gallery_shot(&mut h, &dir, "area-tile-menu");
+    });
+    h.state_mut().area_views.get_mut(&area).unwrap().tile_mode = false;
+    select(&mut h, Vec::new());
+
+    // A document tab: the area's.
+    menu!(h, "tab", {
+        let tab = h
+            .query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::Tab))
+            .find(|n| {
+                let label = n.accesskit_node().label().unwrap_or_default();
+                label.contains(&area.to_string()) || label.contains("Field")
+            })
+            .expect("the area's tab")
+            .rect();
+        gallery_right_click(&mut h, tab.center());
+        gallery_shot(&mut h, &dir, "tab");
+    });
+
+    // The module tree.
+    unfold_left_dock(&mut h);
+    h.state_mut().settings.module_panel_height = Some(10_000);
+    h.run_steps(10);
+    let tree_row = |h: &Harness<'_, Moonglow>, resref: ResRef| {
+        h.get_all_by_label(&resref.to_string())
+            .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .expect("the area's row in the module tree")
+            .rect()
+    };
+    menu!(h, "tree-area", {
+        let row = tree_row(&h, area);
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "tree-area");
+    });
+    menu!(h, "tree-several-areas", {
+        let (area_name, second_name) = (area.to_string(), second.to_string());
+        let first = h
+            .get_all_by_label(&area_name)
+            .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .expect("the first area's row");
+        first.click();
+        h.run_steps(4);
+        let next = h
+            .get_all_by_label(&second_name)
+            .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .expect("the second area's row");
+        next.click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(4);
+        let row = tree_row(&h, second);
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "tree-several-areas");
+    });
+    menu!(h, "tree-areas-group", {
+        let header = (h.query_all_by_label_contains("Areas (").find(|n| !in_toolbar(n)))
+            .expect("the Areas group")
+            .rect();
+        gallery_right_click(&mut h, header.center());
+        gallery_shot(&mut h, &dir, "tree-areas-group");
+    });
+    menu!(h, "tree-creature-blueprint", {
+        let group = h.query_all_by_label_contains("Creatures (").find(|n| !in_toolbar(n));
+        group.expect("the tree's Creatures group").click();
+        h.run_steps(20);
+        let row = h.get_by_label("gal_guard.utc").rect();
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "tree-creature-blueprint");
+    });
+    menu!(h, "tree-placed-object", {
+        let of = |n: &egui_kittest::Node<'_>| {
+            n.accesskit_node().label().is_some_and(|l| l.contains(&area.to_string()))
+        };
+        let placed = h.query_all_by_label_contains("Placed Objects in ").find(of);
+        placed.expect("the area's Placed Objects").click();
+        h.run_steps(30);
+        let kind = h.query_all_by_label_contains("Waypoints (").find(|n| !in_toolbar(n));
+        kind.expect("the tree's Waypoints").click();
+        h.run_steps(30);
+        let row = h.query_all_by_label("NW_WAYPOINT001").next().expect("a placed row").rect();
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "tree-placed-object");
+    });
+
+    // The palette.
+    {
+        let app = h.state_mut();
+        app.actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Palette));
+        app.palette.kind = mg_module::palette::BlueprintKind::Placeable;
+        app.palette.tiles = false;
+        app.palette.custom = true;
+        app.palette.filter = String::new();
+    }
+    settle(&mut h);
+    for _ in 0..20 {
+        h.run_steps(3);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let in_dock = |h: &Harness<'_, Moonglow>, label: &str| -> egui::Rect {
+        let dock = h.state().right_dock_rect().expect("the Right Dock shown");
+        (h.query_all_by_label_contains(label))
+            .filter(|n| n.accesskit_node().bounding_box().is_some())
+            .map(|n| n.rect())
+            .find(|r| dock.contains(r.center()))
+            .unwrap_or_else(|| {
+                let seen: Vec<String> = (h.query_all(egui_kittest::kittest::by()))
+                    .filter(|n| n.accesskit_node().bounding_box().is_some())
+                    .filter(|n| dock.contains(n.rect().center()))
+                    .filter_map(|n| n.accesskit_node().label())
+                    .collect();
+                panic!("no {label} in the palette, only {seen:?}")
+            })
+    };
+    menu!(h, "palette-category", {
+        h.state_mut().palette.filter.clear();
+        settle(&mut h);
+        h.run_steps(10);
+        let dock = h.state().right_dock_rect().expect("the Right Dock shown");
+        let triangle = egui_kittest::kittest::by().role(egui::accesskit::Role::DisclosureTriangle);
+        let header = h
+            .query_all(triangle)
+            .map(|n| n.rect())
+            .filter(|r| dock.contains(r.center()))
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("a category's header");
+        gallery_right_click(&mut h, header.center());
+        gallery_shot(&mut h, &dir, "palette-category");
+    });
+    menu!(h, "palette-custom-blueprint", {
+        // (The categories opened: the custom palette lists a blueprint
+        // under its category.)
+        let dock = h.state().right_dock_rect().expect("the Right Dock shown");
+        let expand = h.query_all_by_label("Expand All").find(|n| {
+            n.accesskit_node().bounding_box().is_some() && dock.contains(n.rect().center())
+        });
+        expand.expect("Expand All").click();
+        settle(&mut h);
+        h.run_steps(10);
+        let _ = in_dock(&h, "Gallery Chest");
+        let node = h.query_all_by_label_contains("Gallery Chest").next().expect("the row");
+        node.scroll_to_me();
+        h.run_steps(6);
+        let row = in_dock(&h, "Gallery Chest");
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "palette-custom-blueprint");
+    });
+    menu!(h, "palette-game-blueprint", {
+        let utp = blueprint("plc_chest1", ResType::UTP);
+        let chest = game.locstring(utp.root.locstring("LocName").unwrap()).unwrap();
+        h.state_mut().palette.custom = false;
+        h.state_mut().palette.filter = "plc_chest1".into();
+        settle(&mut h);
+        let row = in_dock(&h, &chest);
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "palette-game-blueprint");
+    });
+
+    // The Resources panel: a creature blueprint of the game's.
+    menu!(h, "resources-row", {
+        h.state_mut().actions.push(mg_ui::Action::ShowPanel(mg_ui::Panel::Resources));
+        h.state_mut().browser.filter = "nw_bandit001".into();
+        settle(&mut h);
+        let row = h.get_by_label("nw_bandit001.utc").rect();
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "resources-row");
+    });
+    drop(h);
+
+    // The hak editor: a hak of a picture and a table, a row of it.
+    menu!("hak-row", {
+        use mg_module::hak_edit::{Hak, Source};
+        let file = scratch.join("gallery.hak");
+        let mut img = mg_image::Rgba::new(2, 1);
+        img.data.copy_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
+        let tga = Source::Bytes(mg_image::write_tga(&img).into());
+        let table = Source::Bytes(b"2DA V2.0\n\n   LABEL\n0  one\n1  two\n".to_vec().into());
+        let items = vec![
+            (ResKey::parse("zz_tex", ResType::TGA).unwrap(), tga),
+            (ResKey::parse("zz_table", ResType::TWODA).unwrap(), table),
+        ];
+        let mut hak = Hak::new();
+        hak.add_sources(items).unwrap();
+        hak.save(Some(&file)).unwrap();
+        let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+        app.settings.no_last_area = true;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        h.run_steps(3);
+        mg_ui::hak_view::open_at(h.state_mut(), &file).expect("opened");
+        settle(&mut h);
+        let row = h
+            .get_all_by_label(mg_ui::hak_view::HAK_TABLE)
+            .filter_map(|t| t.query_by_label("zz_tex.tga").map(|n| n.rect()))
+            .next_back()
+            .expect("a hak row");
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "hak-row");
+    });
+
+    // The conversation editor: a line of a conversation.
+    menu!("conversation-line", {
+        use mg_module::dialog::{Parent, add_node, new_dialog};
+        let mut g = new_dialog();
+        add_node(&mut g, Parent::Root, "You look strong. Lift this.");
+        let mut m = mg_module::Module::new();
+        let mut info = mg_gff::Gff::new(*b"IFO ");
+        info.root.set("Mod_Name", mg_gff::Value::String(b"x".to_vec()));
+        m.set_info(&info).unwrap();
+        let key = ResKey::parse("strong", ResType::DLG).unwrap();
+        m.set_gff(key, &g).unwrap();
+        let file = scratch.join("dialog.mod");
+        m.save_as(&ModuleLocation::Archive(file.clone())).unwrap();
+        let mut app = Moonglow::new(None, Box::new(NoDialogs::default()));
+        app.open_module(&file);
+        app.param_set_dir = Some(scratch.join("parameter-sets"));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        h.run_steps(3);
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(mg_ui::Tab::Dialog(key)));
+        h.run_steps(4);
+        let line = h.get_by_label_contains("You look strong.").rect();
+        gallery_right_click(&mut h, line.center());
+        gallery_shot(&mut h, &dir, "conversation-line");
+    });
+
+    // A creature's Inventory page: an item's row.
+    menu!("inventory-item", {
+        let mut h = pictured_blueprint(
+            &root,
+            &scratch,
+            ("nw_bandit001", ResType::UTC),
+            "Inventory",
+            egui::vec2(1400.0, 900.0),
+        );
+        themed(&mut h);
+        h.run_steps(6);
+        settle(&mut h);
+        // (The creature's Equipped Items, a slot of them holding the
+        // Longsword: the page's rows are the buttons with an item's name.)
+        let row = (h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::Button)))
+            .find(|n| n.accesskit_node().label().as_deref() == Some("Longsword"))
+            .expect("the item's row")
+            .rect();
+        gallery_right_click(&mut h, row.center());
+        gallery_shot(&mut h, &dir, "inventory-item");
+    });
+
+    // A 2DA table: a column's header.
+    menu!("table-column", {
+        let file = scratch.join("gallery.2da");
+        std::fs::write(&file, b"2DA V2.0\n\n   Label   Cost\n0  Brie    10\n1  Cheddar 20\n")
+            .unwrap();
+        let mut app = Moonglow::new(Some(install.clone()), Box::new(NoDialogs::default()));
+        app.settings.hide_log = true;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .wgpu()
+            .build_ui_state(|ui, app: &mut Moonglow| app.ui(ui), app);
+        themed(&mut h);
+        h.run_steps(3);
+        mg_ui::table_view::open_path(h.state_mut(), &file).expect("opened");
+        h.run_steps(6);
+        let head = (h.query_all_by_label("Cost").filter(|n| !in_toolbar(n)))
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .expect("a column's header")
+            .rect();
+        gallery_right_click(&mut h, head.center());
+        gallery_shot(&mut h, &dir, "table-column");
+    });
+
+    eprintln!("{}", dir.display());
+    assert!(failed.is_empty(), "made {made:?}; not made:\n{}", failed.join("\n"));
 }
