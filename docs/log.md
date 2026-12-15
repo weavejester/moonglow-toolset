@@ -1,5 +1,9 @@
 # Update log
 
+## 2026-12-15
+
+* **Added** a Filter to the [Outliner](manual/02-main-window.md#the-outliner) beside an area. It lists only the objects whose name or tag has every word you type, as the Module panel's Filter does. Kinds with a match open, and each count shows how many match ("3 of 46"). Every kind keeps its row and its eye, and the area view still shows everything. The Filter stays on when another area comes to the front. Clearing it scrolls back to the selected object. Ctrl+F goes to it while the Outliner has the keys.
+
 ## 2026-12-14
 
 * **Added** [File › Save As Folder…](manual/03-modules.md#opening-and-saving) to save a new or open module as loose files in a folder you choose.
