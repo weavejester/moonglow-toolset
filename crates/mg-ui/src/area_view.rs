@@ -21,7 +21,6 @@
 //! closing the outline. Ctrl + click adds to the selection and Delete
 //! deletes it.
 
-use mg_uikit::Controls as _;
 use std::f32::consts::FRAC_PI_2;
 
 use egui::{Color32, Pos2, Rect, Stroke};
@@ -41,12 +40,15 @@ use crate::menu::{self, MenuGroup};
 use crate::{Action, Moonglow};
 
 mod bar;
+pub mod controls;
 pub mod guides;
 mod handles;
 mod header;
+pub(crate) mod header_menu;
 pub mod ruler;
 pub(crate) use header::START_TIP;
 pub(crate) mod tools;
+pub(crate) mod tour;
 pub(crate) use bar::status;
 
 /// How far from a door hook a click places a door on it, metres.
@@ -203,6 +205,8 @@ pub struct ObjectClip {
     /// Each object as it was: its GIT struct, where it stood, and how high
     /// above the ground.
     pub objects: Vec<(mg_area::AreaObject, mg_gff::Struct, f32)>,
+    /// The matching GIC rows at copy time, including any editor metadata.
+    pub comments: Vec<Option<mg_gff::Struct>>,
     /// Where the first stood: the others keep their places around it.
     pub anchor: Vec3,
 }
@@ -274,7 +278,7 @@ impl Held {
 enum Drag {
     /// Moves the selection by the travel of the ground point under the
     /// pointer since `from` (where it was pressed).
-    Move { from: Vec3, offset: Vec2 },
+    Move { from: Vec3, offset: Vec2, outside: bool },
     /// Turns each selected object about itself.
     Turn { angle: f32 },
     /// Turns them as the ring is led around `pivot`: by the
@@ -559,6 +563,12 @@ pub struct AreaView {
     /// the object it was for (not a map: a drag of 5,000 hashed each one
     /// each frame).
     lifts: std::cell::RefCell<Vec<Option<Lift>>>,
+    /// The placeables and doors that what a drag moves with Stick to
+    /// Ground and Onto Objects on may stand on (not the selection), each
+    /// with its box's extent seen from above: found once for the drag, as
+    /// the lifts are (with 5,000 selected and as many not, a ray at each
+    /// box for each was 0.6 s a frame), by the squares they reach into.
+    drag_surfaces: std::cell::RefCell<Option<Footprints>>,
     /// The outlines of tile-sized squares laid along the ground
     /// ([`AreaView::tile_outline`]), by the square's place: asked of the
     /// walkmesh once for the ground as it is, not every frame (every tile
@@ -680,6 +690,10 @@ pub struct AreaView {
     pub tile_mode: bool,
     /// The Ruler is the tool in hand ([`tools::AreaTool::Ruler`]).
     pub ruler_on: bool,
+    /// The header's toggles asked by their commands since its last frame
+    /// (a key the builder gave one, Quick Open: TB-6), done by the header
+    /// as a click on them would be.
+    pub asked: Vec<controls::Toggle>,
     /// The Ruler's measure: its first point, and its second once clicked.
     pub ruler: Option<ruler::Ruler>,
     /// The selected tiles (column, row).
@@ -874,8 +888,16 @@ pub struct AreaView {
     /// (Options: the header's Together).
     turn_together: bool,
     /// What is placed goes onto the placeable or door under the pointer
-    /// (the settings', copied each frame: the header's Onto Objects).
+    /// (the settings', copied each frame: the header's Onto Objects); with
+    /// Stick to Ground, what is dragged too.
     onto_objects: bool,
+    /// A drag sets placeables, doors, items and stores on the floor under
+    /// them (the settings', the header's Stick to Ground, flipped while
+    /// Space is held during the drag: set each frame).
+    pub(crate) stick_to_ground: bool,
+    /// Space, held during a drag that moves the selection, flips Stick to
+    /// Ground for the drag ([`STICK_FLIP`]).
+    stick_flipped: bool,
     /// The ground point under the pointer, shown in the corner.
     pub pointer: Option<Vec3>,
     /// The tileset brush's cursor as the last frame drew it: its shapes'
@@ -952,6 +974,10 @@ pub struct AreaView {
     /// How many textures read apart the picture was drawn with
     /// ([`mg_render::Renderer::textures_read`]).
     textures_drawn: u64,
+    /// Whether the picture was drawn while some of the game's programs it
+    /// draws with were being made (Moonglow's own shader drawing those
+    /// meshes meanwhile): drawn again as soon as they are made.
+    programs_waited: bool,
     /// Seconds since it opened, as its animations count them: kept to the
     /// microsecond for days, and given to the scene within the hour
     /// ([`AreaView::clock`]).
@@ -1293,9 +1319,10 @@ impl Watching {
 }
 
 impl AreaView {
-    /// Whether an overlay ticked `on` (the grid, the minimap, a walkmesh,
-    /// the sound ranges) is drawn: not while the header's Overlays switch
-    /// is off.
+    /// Whether an overlay ticked `on` (the grid, the minimap, the guides,
+    /// the traps, the sound ranges) is drawn: not while the header's
+    /// Overlays switch is off. The walkmeshes have a button of their own,
+    /// outside it (BR91).
     pub fn overlay(&self, on: bool) -> bool {
         on && !self.hide_overlays
     }
@@ -1532,6 +1559,7 @@ impl AreaView {
             scene: None,
             places: Default::default(),
             lifts: Default::default(),
+            drag_surfaces: Default::default(),
             outlines: Default::default(),
             outlines_laid: Default::default(),
             tile_lines_kept: Default::default(),
@@ -1539,6 +1567,7 @@ impl AreaView {
             posed: None,
             reading: None,
             textures_drawn: 0,
+            programs_waited: false,
             revision: None,
             cycled_from: None,
             read_from: None,
@@ -1571,6 +1600,7 @@ impl AreaView {
             sound_rings: Vec::new(),
             tile_mode: false,
             ruler_on: false,
+            asked: Vec::new(),
             ruler: None,
             tile_selection: Vec::new(),
             tile_box: None,
@@ -1645,6 +1675,8 @@ impl AreaView {
             snap_dragging: false,
             turn_together: false,
             onto_objects: false,
+            stick_to_ground: false,
+            stick_flipped: false,
             pointer: None,
             brush_cursor: std::sync::Arc::from([]),
             terrain_drag: None,
@@ -2072,6 +2104,17 @@ impl AreaView {
         Vec3::new(p.x.clamp(0.0, east), p.y.clamp(0.0, north), p.z)
     }
 
+    /// Allow the pointer over the whole tile border, even if hidden. Farther
+    /// out, a ray near the horizon can meet the plane kilometers away. Keep
+    /// the last good offset there instead of jumping to the far edge.
+    fn in_drag_reach(&self, p: Vec3) -> bool {
+        const BORDER: f32 = mg_area::border::DEPTH as f32 * TILE_SIZE;
+        self.model.as_ref().is_some_and(|m| {
+            let (east, north) = m.size();
+            (-BORDER..=east + BORDER).contains(&p.x) && (-BORDER..=north + BORDER).contains(&p.y)
+        })
+    }
+
     /// The point Alt + middle click puts the camera's focus on: where the ray
     /// under `pos` meets the walkmesh, else the floor of the tile it meets
     /// (at the tile's height), nearest the eye. `None` on the sky and off
@@ -2215,9 +2258,22 @@ impl AreaView {
     /// Outlines keep their height.
     /// (`i`: its place in the model's objects.)
     fn moved(&self, i: usize, o: &mg_area::AreaObject, offset: Vec2) -> Vec3 {
+        self.moved_by(i, o, offset, false).0
+    }
+
+    /// [`AreaView::moved`], with Stick to Ground's rule when `stick`
+    /// ([`drag_lift`]): and the height of the floor it stands over, where
+    /// there is one.
+    fn moved_by(
+        &self,
+        i: usize,
+        o: &mg_area::AreaObject,
+        offset: Vec2,
+        stick: bool,
+    ) -> (Vec3, Option<f32>) {
         let to = o.position.truncate() + offset;
         let ground = self.ground.as_ref().filter(|_| !o.kind.has_outline());
-        let Some(g) = ground else { return to.extend(o.position.z) };
+        let Some(g) = ground else { return (to.extend(o.position.z), None) };
         let lift = {
             let mut lifts = self.lifts.borrow_mut();
             if lifts.len() <= i {
@@ -2233,16 +2289,75 @@ impl AreaView {
             }
         };
         let afloat = o.kind == ObjectKind::Placeable;
+        // Beyond the tiles there is no floor. Each object keeps its own
+        // original Z there, even with Stick to Ground or Onto Objects on.
         let Some(lift) = lift else {
             let floor = match afloat {
                 true => g.floor_under_afloat(to, o.position.z, SUNK),
                 false => g.floor_under(to, o.position.z, SUNK),
             };
-            return to.extend(floor.unwrap_or(o.position.z));
+            return (to.extend(floor.unwrap_or(o.position.z)), floor);
         };
+        // (The floor is found by the height it stood at: its own lift.)
         let near = o.position.z - lift;
         let ground = g.height(to, near).map(|z| if afloat { g.afloat(to, z) } else { z });
-        ground.map_or(to.extend(o.position.z), |z| to.extend(z + lift))
+        let lift = drag_lift(o.kind, lift, stick);
+        (ground.map_or(to.extend(o.position.z), |z| to.extend(z + lift)), ground)
+    }
+
+    /// Where a placeable, door, item or store dragged by `offset` with
+    /// Stick to Ground on stands ([`drag_lift`]): on the floor under it,
+    /// or as deep in it as it was sunk. With Onto Objects on too, on the
+    /// top of the placeable or door under its center up to [`ONTO_REACH`]
+    /// above that floor (their models; not the selection's), as Drop onto
+    /// Object sets it.
+    fn stuck(&self, i: usize, o: &mg_area::AreaObject, offset: Vec2) -> Vec3 {
+        let (at, floor) = self.moved_by(i, o, offset, true);
+        let (Some(floor), true, Some(model), Some(scene)) =
+            (floor, self.onto_objects, self.model.as_ref(), self.scene.as_ref())
+        else {
+            return at;
+        };
+        // (Only an object's top: from above the floor, down to it.)
+        let ray = Ray { origin: at.truncate().extend(floor + ONTO_REACH), dir: Vec3::NEG_Z };
+        let mut surfaces = self.drag_surfaces.borrow_mut();
+        let surfaces = surfaces.get_or_insert_with(|| self.surfaces_from_above(model, scene));
+        let hit = (surfaces.under(at.truncate()))
+            .filter_map(|j| scene.ray_hit(model, j, &ray).flatten())
+            .filter(|t| *t >= 0.0 && *t < ONTO_REACH)
+            .min_by(f32::total_cmp);
+        hit.map_or(at, |t| ray.origin - Vec3::Z * t)
+    }
+
+    /// The placeables and doors shown that are not selected, each with
+    /// its model's box's extent seen from above, a hair wider (min x, min
+    /// y, max x, max y; everywhere for one without a box): what
+    /// [`AreaView::stuck`] may set an object on.
+    fn surfaces_from_above(&self, model: &AreaModel, scene: &AreaScene) -> Footprints {
+        const PAD: f32 = 1e-3;
+        let mut chosen = vec![false; model.objects.len()];
+        self.selected_indices().for_each(|i| chosen[i] = true);
+        let boxes = (0..model.objects.len())
+            .filter(|&j| !chosen[j] && self.surface_kind(model, j))
+            .map(|j| {
+                let Some((min, max)) = scene.model_bounds(model, j) else {
+                    return (j, [f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+                };
+                let to = model.objects[j].model_transform();
+                let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for k in 0..8 {
+                    let corner = Vec3::new(
+                        if k & 1 == 0 { min.x } else { max.x },
+                        if k & 2 == 0 { min.y } else { max.y },
+                        if k & 4 == 0 { min.z } else { max.z },
+                    );
+                    let p = to.transform_point3(corner);
+                    b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+                }
+                (j, [b[0] - PAD, b[1] - PAD, b[2] + PAD, b[3] + PAD])
+            })
+            .collect();
+        Footprints::new(boxes)
     }
 
     /// Where an object put down with the pointer at `pos` stands (before
@@ -3236,6 +3351,9 @@ impl AreaView {
             if !self.lifts.borrow().is_empty() {
                 self.lifts.borrow_mut().clear();
             }
+            if self.drag_surfaces.borrow().is_some() {
+                self.drag_surfaces.borrow_mut().take();
+            }
             return self.key_turned();
         };
         if let Drag::Spin { angle, .. } = drag {
@@ -3248,7 +3366,7 @@ impl AreaView {
                 Drag::Lift { by }
             } else {
                 locked = Some(axis);
-                Drag::Move { from: pivot, offset: Vec3::AXES[axis].truncate() * by }
+                Drag::Move { from: pivot, offset: Vec3::AXES[axis].truncate() * by, outside: false }
             };
         }
         // Snapping moves and turns the first selected object to the grid or
@@ -3308,6 +3426,9 @@ impl AreaView {
                     // placeable back on the walkmesh.)
                     Drag::Move { offset, .. } if locked.is_some() => {
                         (i, (o.position.truncate() + offset).extend(o.position.z), o.rotation)
+                    }
+                    Drag::Move { offset, .. } if self.stick_to_ground && sticks(o.kind) => {
+                        (i, self.stuck(i, o, offset), o.rotation)
                     }
                     Drag::Move { offset, .. } => (i, self.moved(i, o, offset), o.rotation),
                     Drag::Turn { angle } | Drag::Spin { angle, .. } => (
@@ -3378,6 +3499,80 @@ fn spawn_arrow_tip(point: Vec3, facing: f32) -> Vec3 {
 /// stand on the ground, nor outlines.
 fn lifts(kind: ObjectKind) -> bool {
     kind != ObjectKind::Creature && !kind.has_outline()
+}
+
+/// Whether Stick to Ground sets objects of `kind` on the floor in a drag:
+/// placeables, doors, items and stores. Not waypoints and sounds, which
+/// keep their height (a sound's is its own), nor creatures (on the floor
+/// already) and outlines.
+fn sticks(kind: ObjectKind) -> bool {
+    use ObjectKind as K;
+    matches!(kind, K::Placeable | K::Door | K::Item | K::Store)
+}
+
+/// The height above the floor under it that an object of `kind`, `lift`
+/// above it ([`lift_over`]), is moved at by a drag: its own, or with
+/// Stick to Ground on (`stick`, a builder's request of 12 December
+/// 2026), for a kind it [`sticks`], none: on the floor. One sunk into it
+/// stays as deep (the owner's ruling).
+fn drag_lift(kind: ObjectKind, lift: f32, stick: bool) -> f32 {
+    if stick && sticks(kind) { lift.min(0.0) } else { lift }
+}
+
+/// The surfaces a drag with Stick to Ground and Onto Objects may set what
+/// it moves on ([`AreaView::surfaces_from_above`]), by where they are seen
+/// from above: each one's place in the model and its box's extent (min x,
+/// min y, max x, max y), listed in each square of a grid that it reaches
+/// into. An object looks only at those of its own square (each of 2,500
+/// dragged over 2,500 at all of them was 2.6 ms a frame, release).
+#[derive(Debug, Default)]
+struct Footprints {
+    boxes: Vec<(usize, [f32; 4])>,
+    /// The boxes (by place in `boxes`) that reach into each square.
+    squares: std::collections::HashMap<(i32, i32), Vec<u32>>,
+    /// Those over more squares than [`Footprints::MOST`] a side, or with no
+    /// box: looked at everywhere.
+    everywhere: Vec<u32>,
+}
+
+impl Footprints {
+    /// A square's side, meters: about a placeable's.
+    const SQUARE: f32 = 2.0;
+    /// The most squares a side a box is listed in.
+    const MOST: f32 = 32.0;
+
+    fn square(p: f32) -> i32 {
+        (p / Self::SQUARE).floor() as i32
+    }
+
+    fn new(boxes: Vec<(usize, [f32; 4])>) -> Footprints {
+        let mut out = Footprints::default();
+        for (k, (_, b)) in boxes.iter().enumerate() {
+            let k = k as u32;
+            let wide = (b[2] - b[0]).max(b[3] - b[1]) / Self::SQUARE;
+            if !wide.is_finite() || wide > Self::MOST {
+                out.everywhere.push(k);
+                continue;
+            }
+            for x in Self::square(b[0])..=Self::square(b[2]) {
+                for y in Self::square(b[1])..=Self::square(b[3]) {
+                    out.squares.entry((x, y)).or_default().push(k);
+                }
+            }
+        }
+        out.boxes = boxes;
+        out
+    }
+
+    /// The places in the model of those whose boxes `xy` is over.
+    fn under(&self, xy: Vec2) -> impl Iterator<Item = usize> + '_ {
+        let square = (Self::square(xy.x), Self::square(xy.y));
+        let listed = self.squares.get(&square).into_iter().flatten();
+        (listed.chain(&self.everywhere))
+            .map(|&k| self.boxes[k as usize])
+            .filter(move |(_, b)| xy.x >= b[0] && xy.y >= b[1] && xy.x <= b[2] && xy.y <= b[3])
+            .map(|(j, _)| j)
+    }
 }
 
 /// How far `pos` is from the piece from `a` to `b`.
@@ -3763,6 +3958,7 @@ fn show(
     view.drawn = None;
     view.places = model.objects.iter().enumerate().map(|(at, o)| ((o.kind, o.index), at)).collect();
     view.lifts.borrow_mut().clear();
+    view.drag_surfaces.borrow_mut().take();
     view.outlines.borrow_mut().clear();
     view.posed = None;
     view.model_gen += 1;
@@ -3906,6 +4102,59 @@ fn focus_selection(app: &mut Moonglow, view: &mut AreaView) -> bool {
     };
     focus_bounds(orbit, min, max);
     true
+}
+
+/// Whether the context menu's key was pressed for `view`: its tab the
+/// active editor, the keys the area's (no list's), nothing typed in and
+/// nothing over it.
+fn menu_key(app: &Moonglow, ui: &egui::Ui, view: &AreaView) -> bool {
+    let ctx = ui.ctx();
+    crate::table_view::active_tab(app) == Some(crate::Tab::Area(view.area))
+        && !crate::palette_view::has_arrows(ctx)
+        && !ctx.egui_wants_keyboard_input()
+        && !crate::shell::keys_blocked(ctx)
+        && !mg_uikit::popover::Popover::any_open(ctx)
+        && ui.input_mut(mg_uikit::take_menu_key)
+}
+
+/// Where the context menu's key opens a tile's menu ([`menu_key`]): at
+/// the first tile selected (its middle on the ground), or the view's
+/// middle; the menu's tile the one there.
+fn tile_menu_key(
+    app: &Moonglow,
+    ui: &egui::Ui,
+    view: &mut AreaView,
+    response: &egui::Response,
+) -> Option<Pos2> {
+    if !menu_key(app, ui, view) {
+        return None;
+    }
+    let half = mg_area::TILE_SIZE / 2.0;
+    let middle = |&(x, y): &(u32, u32)| {
+        let at = Vec3::new(
+            x as f32 * mg_area::TILE_SIZE + half,
+            y as f32 * mg_area::TILE_SIZE + half,
+            0.0,
+        );
+        view.screen_pos(at)
+    };
+    let at = view.tile_selection.first().and_then(middle).filter(|p| response.rect.contains(*p));
+    let at = at.unwrap_or(response.rect.center());
+    view.tile_menu_at = Some(at);
+    Some(at)
+}
+
+/// Where the selection shows on screen: the middle of its first object
+/// (or the start location `start`, selected).
+fn selection_on_screen(view: &AreaView, start: Option<Vec3>) -> Option<Pos2> {
+    if view.start_is_selected() {
+        return view.screen_pos(start?);
+    }
+    let model = view.model.as_ref()?;
+    let &(kind, index) = view.selection.first()?;
+    let i = model.objects.iter().position(|o| o.kind == kind && o.index == index)?;
+    let (min, max) = object_bounds_for_focus(view.scene.as_ref(), model, i);
+    view.screen_pos((min + max) / 2.0)
 }
 
 /// Opens the area the module starts in, its view at the start location
@@ -4152,7 +4401,12 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
             },
         );
     }
-    app.palette.area = Some(area);
+    // Desktop and in-app areas can be visible at once. The shared
+    // commands and listener follow the same area as the Outliner.
+    let targeted = app.desktop.area_target.is_none_or(|a| a == area);
+    if targeted {
+        app.palette.area = Some(area);
+    }
     snapping(app, ui.ctx(), &mut view);
     view.turn_together = app.settings.turn_together;
     view.onto_objects = app.settings.place_onto_objects;
@@ -4258,22 +4512,34 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         }
     });
     ui.advance_cursor_after_rect(body);
-    // F10, as in Aurora (the shelf's Select Tiles): select tiles or
-    // objects, the other tools put down (`tools::toggle`), with the
-    // pointer anywhere over the editor (its header, its shelf, its view),
-    // not the menu bar's then (`commands::menu_keys`).
+    // The shelf's tools' keys, with the pointer anywhere over the editor
+    // (its header, its shelf, its view; the toolbar rework's section 6:
+    // B and M as F10, so that the key a tooltip names works where it is
+    // read): F10, as in Aurora, selects tiles or objects, B is Paint, M
+    // the Ruler (in a read-only area too: it changes nothing), the other
+    // tools put down (`tools::toggle`); not the menu bar's then
+    // (`commands::menu_keys`). Select Objects and Terrain have no key at
+    // first.
     let editor = Rect::from_min_max(egui::pos2(body.left(), top), body.max);
     let over = ui.rect_contains_pointer(editor);
     app.area_hovered |= over;
-    if over
-        && !keyboard_taken(ui.ctx())
-        && ui.input(|i| app.keymap.pressed(i, crate::keys::Cmd::SelectTiles))
-    {
-        tools::toggle(app, &mut view, tools::AreaTool::Tiles);
+    if over && !keyboard_taken(ui.ctx()) {
+        use crate::keys::Cmd;
+        let keys = [
+            (Cmd::SelectTiles, tools::AreaTool::Tiles),
+            (Cmd::PaintPlaceables, tools::AreaTool::Paint),
+            (Cmd::Ruler, tools::AreaTool::Ruler),
+            (Cmd::SelectObjects, tools::AreaTool::Select),
+            (Cmd::Terrain, tools::AreaTool::Terrain),
+        ];
+        if let Some((_, tool)) = keys.iter().find(|(c, _)| ui.input(|i| app.keymap.pressed(i, *c)))
+        {
+            tools::toggle(app, &mut view, *tool);
+        }
     }
     set_window(app, ui, &mut view);
     // Its sounds are heard from where the view looks (Options › Sounds).
-    if let Some(o) = &view.orbit {
+    if targeted && let Some(o) = &view.orbit {
         app.heard = Some((area, o.target, view.night));
     }
     // (Read while the view is out of the map, being drawn: whether the
@@ -4851,12 +5117,18 @@ fn viewport(
     let read_all = vp.renderer.drawn.textures_pending > 0
         && vp.renderer.textures_still_read() == 0
         && vp.renderer.textures_read() != view.textures_drawn;
+    // (Likewise every program of the game's it waited for made: kept to
+    // the next step, the picture drawn with Moonglow's own shader in their
+    // place was the one shown, and looked at, once nothing was under way:
+    // an area read again, its programs made anew, was drawn brighter.)
+    let made_all = view.programs_waited && vp.renderer.programs_still_made() == 0;
     // (While a command holds the haks closed, the picture drawn with them,
     // at the size it has: `Moonglow::areas_held`.)
     let held = app.areas_held && view.targets.is_some() && view.drawn.is_some();
     let kept = held
         || !follows
             && !read_all
+            && !made_all
             && view.targets.as_ref().is_some_and(|(t, _)| t.size == (w, h))
             && view.drawn.as_ref().is_some_and(|(was, _)| *was == from)
             && since.is_some_and(|s| (0.0..view.animation_step()).contains(&s));
@@ -4975,6 +5247,7 @@ fn viewport(
         vp.renderer.textures_apart = false;
         vp.renderer.volumes_apart = false;
         view.textures_drawn = vp.renderer.textures_read();
+        view.programs_waited = vp.renderer.drawn.game_pending > 0;
         view.drawn = Some((from, view.time));
         view.pictures += 1;
     }
@@ -5106,6 +5379,7 @@ fn viewport(
     }
     crate::tile_select::overlay(ui, view, app.tile_clip.as_ref());
     crate::tile_select::refused_overlay(ui, view);
+    crate::tile_heights::overlay(app, ui, view);
     // Tiles animate: keep drawing while the view is on screen, when their
     // next step is due; while the window has the focus (behind another
     // program's, the picture is kept as it is, until a frame comes or the
@@ -5124,7 +5398,51 @@ fn viewport(
     // the rest, and the pointer's there.
     tools::corner(app, ui, view);
     minimap_overlay(app, ui, view);
+    // (The first-run card over it all, TB-8.)
+    tour::card(app, ui, view);
     input(app, ui, view, &response);
+}
+
+/// The area tools and camera commands Quick Open lists while an area is
+/// in front (the toolbar rework's TB-6; their keys are Options ›
+/// Keyboard's Area group): each with whether it can run now.
+pub(crate) fn palette_commands(app: &Moonglow) -> Vec<(crate::keys::Cmd, bool)> {
+    use crate::keys::Cmd;
+    let Some(view) = crate::commands::shown_area(app).and_then(|a| app.area_views.get(&a)) else {
+        return Vec::new();
+    };
+    let editable = view.read_only.is_none();
+    let selected = !view.selection.is_empty() || view.start_is_selected();
+    vec![
+        (Cmd::SelectObjects, true),
+        (Cmd::SelectTiles, editable),
+        (Cmd::PaintPlaceables, editable),
+        (Cmd::Ruler, true),
+        (Cmd::Terrain, editable),
+        (Cmd::FocusSelection, selected),
+        (Cmd::Overview, view.model.is_some()),
+    ]
+}
+
+/// Runs a command of [`palette_commands`] on the area in front.
+pub(crate) fn run_palette_command(app: &mut Moonglow, cmd: crate::keys::Cmd) {
+    use crate::keys::Cmd;
+    use tools::AreaTool;
+    let Some(area) = crate::commands::shown_area(app) else { return };
+    let Some(mut view) = app.area_views.remove(&area) else { return };
+    match cmd {
+        Cmd::SelectObjects => tools::choose(app, &mut view, AreaTool::Select),
+        Cmd::SelectTiles => tools::toggle(app, &mut view, AreaTool::Tiles),
+        Cmd::PaintPlaceables => tools::toggle(app, &mut view, AreaTool::Paint),
+        Cmd::Ruler => tools::toggle(app, &mut view, AreaTool::Ruler),
+        Cmd::Terrain => tools::choose(app, &mut view, AreaTool::Terrain),
+        Cmd::FocusSelection => {
+            focus_selection(app, &mut view);
+        }
+        Cmd::Overview => tools::view_whole_area(&mut view),
+        _ => {}
+    }
+    app.area_views.insert(area, view);
 }
 
 /// Whether a 3D view's animations step now: while the window has the
@@ -5359,7 +5677,8 @@ struct ObjectOverlayKey {
 /// and a face wholly in front of the eye is put on screen without being
 /// cut, as [`AreaView::screen_polygon`] would leave it.)
 fn walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
-    if !view.overlay(view.walkmesh) {
+    // (Whatever the Overlays switch: Walkmesh is a button of its own, BR91.)
+    if !view.walkmesh {
         return;
     }
     view.read_walkable(app);
@@ -5651,7 +5970,7 @@ fn sound_circle(centre: Vec3, radius: f32, points: usize) -> Vec<Vec3> {
 /// (Made again only when what it shows or the camera changes, as the
 /// ground's is: [`ObjectOverlayKey`].)
 fn object_walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
-    if !view.overlay(view.object_walkmesh) {
+    if !view.object_walkmesh {
         return;
     }
     let (Some(game), Some(model)) = (app.game.as_deref(), view.model.as_ref()) else { return };
@@ -5737,68 +6056,12 @@ fn object_walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
     view.object_walk_mesh = Some((key, fill, edges));
 }
 
-/// The area header's controls to show, ticked (its right-click menu, one
-/// to a line, and Options › Area › Header, `wrapped` in rows): `hidden`,
-/// those left out, by name (the names the retired area toolbar kept, so that
-/// a stored list keeps its meaning: "Walkmesh…" the two walkmeshes).
-pub(crate) fn toolbar_menu(ui: &mut egui::Ui, hidden: &mut Vec<String>, wrapped: bool) {
-    use crate::icons::{AREA_TOOLS, area_tool_kind};
-    let mut ticks: Vec<(String, String)> = (ObjectKind::ALL.iter())
-        .map(|k| (area_tool_kind(k.label()), format!("Show {}", k.label())))
-        .collect();
-    // (The play-sounds button by what it does: "Sounds" is a filter's.)
-    ticks.extend(AREA_TOOLS.iter().map(|n| {
-        let label = if *n == "Sounds" { "Play Sounds" } else { n };
-        (n.to_string(), label.to_string())
-    }));
-    let mut tick = |ui: &mut egui::Ui, (id, label): &(String, String)| {
-        let mut shown = !hidden.contains(id);
-        // (In the menu, rows of it; on the Options page, check boxes.)
-        let r = match wrapped {
-            true => ui.check_box(&mut shown, label),
-            false => mg_uikit::menu_check(ui, &mut shown, label),
-        };
-        if r.changed() {
-            hidden.retain(|h| h != id);
-            if !shown {
-                hidden.push(id.clone());
-            }
-        }
-    };
-    if wrapped {
-        // (Columns as many as the width in sight holds: a page that
-        // scrolls sideways has room without end.)
-        let room = ui.available_width().min(ui.clip_rect().width());
-        let columns = ((room / 180.0) as usize).max(1);
-        egui::Grid::new("area-toolbar-ticks").num_columns(columns).show(ui, |ui| {
-            for (i, t) in ticks.iter().enumerate() {
-                tick(ui, t);
-                if (i + 1) % columns == 0 {
-                    ui.end_row();
-                }
-            }
-        });
-    } else {
-        mg_uikit::menu_heading(ui, "Show in the Header");
-        for (i, t) in ticks.iter().enumerate() {
-            if i == ObjectKind::ALL.len() {
-                mg_uikit::menu_separator(ui);
-            }
-            tick(ui, t);
-        }
-        mg_uikit::menu_separator(ui);
-    }
-    if ui.button("Show All").on_hover_text("Every button on the area's header").clicked() {
-        hidden.clear();
-    }
-}
-
 /// A header button with a menu behind it (Walkmesh, Shadows, unfolded
 /// into the wide header): a click
 /// is the button's own (`true` the first of the two returned), and
 /// holding it a moment (0.35 s) or a right-click opens the menu, whose
 /// release is no click; the menu, to show its choices in.
-fn held_menu<'r>(ui: &egui::Ui, r: &'r egui::Response) -> (bool, egui::Popup<'r>) {
+pub(crate) fn held_menu<'r>(ui: &egui::Ui, r: &'r egui::Response) -> (bool, egui::Popup<'r>) {
     // Held a moment: the choice opens, and the release is no click.
     let held_id = r.id.with("held-open");
     let was_held = ui.data(|d| d.get_temp::<bool>(held_id)).unwrap_or(false);
@@ -5826,6 +6089,8 @@ fn held_menu<'r>(ui: &egui::Ui, r: &'r egui::Response) -> (bool, egui::Popup<'r>
     };
     // (Laid out as `Popup::menu` lays out a menu, its rows justified: each
     // as wide as the menu, their fills from edge to edge.)
+    // (Its caller shows it with `show_menu` or `keyed_menu`, so that it scrolls where it
+    // is taller than the window.)
     let menu = egui::Popup::from_response(r)
         .layout(egui::Layout::top_down_justified(egui::Align::Min))
         .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
@@ -6716,20 +6981,9 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             step_ghost(app, view, at, up);
         }
     }
-    // B, the shelf's Paint: the placeable brush on or off.
+    // (B and M, the shelf's Paint and Ruler: with F10, over the whole
+    // editor, `area_view`.)
     let typing = keyboard_taken(ui.ctx());
-    if !typing
-        && !read_only
-        && response.hovered()
-        && ui.input(|i| app.keymap.pressed(i, crate::keys::Cmd::PaintPlaceables))
-    {
-        tools::toggle(app, view, tools::AreaTool::Paint);
-    }
-    // M, the shelf's Ruler (in a read-only area too: it changes nothing).
-    if !typing && response.hovered() && ui.input(|i| app.keymap.pressed(i, crate::keys::Cmd::Ruler))
-    {
-        tools::toggle(app, view, tools::AreaTool::Ruler);
-    }
     // The tile tools' keys: on the tiles selected, or the tool chosen.
     // (Not while a tree goes to its lines by letters, as the camera's.)
     if !typing
@@ -6782,8 +7036,9 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             if response.secondary_clicked() {
                 view.tile_menu_at = response.interact_pointer_pos();
             }
+            let keyed = tile_menu_key(app, ui, view, response);
             let at = view.tile_menu_at;
-            mg_uikit::context_menu(response, |ui| {
+            mg_uikit::context_menu_keyed_at(response, keyed, |ui| {
                 crate::tile_select::context_menu(app, view, ui, at)
             });
         }
@@ -6799,9 +7054,12 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         if response.secondary_clicked() {
             view.tile_menu_at = response.interact_pointer_pos();
         }
-        if !shift {
+        // (Not for Shift + right click, which steps the tile; Shift held
+        // otherwise, Shift+F10's among them, leaves the menu as it is.)
+        let keyed = tile_menu_key(app, ui, view, response);
+        if !(shift && response.secondary_clicked()) {
             let at = view.tile_menu_at;
-            mg_uikit::context_menu(response, |ui| {
+            mg_uikit::context_menu_keyed_at(response, keyed, |ui| {
                 crate::tile_select::context_menu(app, view, ui, at)
             });
         }
@@ -7212,7 +7470,25 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             .and_then(|p| crate::tile_select::tile_at(view, p))
             .filter(|_| view.terrain.is_some());
     }
-    mg_uikit::context_menu(response, |ui| context_menu(app, view, ui));
+    // The context menu's key, the view with the keys: the menu of what
+    // is selected, at it (Paste there too), or at the view's middle, as a
+    // right click there would.
+    let keyed = menu_key(app, ui, view).then(|| {
+        let start = start_on_ground(app, view).map(|(p, _)| p);
+        let at = selection_on_screen(view, start).filter(|p| response.rect.contains(*p));
+        let at = at.unwrap_or(response.rect.center());
+        // (The rows a right click there gives: the tile's too, on the
+        // ground. With nothing selected the menu is the ground's, whatever
+        // stands at the middle.)
+        let on_ground = view.selection.is_empty() || view.pick(at).is_none();
+        view.menu_pos = Some(at);
+        view.menu_at = view.area_point(at);
+        view.menu_tile = (on_ground && view.terrain.is_some())
+            .then(|| crate::tile_select::tile_at(view, at))
+            .flatten();
+        at
+    });
+    mg_uikit::context_menu_keyed_at(response, keyed, |ui| context_menu(app, view, ui));
 
     // Moving, turning, raising; selecting by a box. A drag starts once the
     // pointer has moved: pick where it was pressed. It goes on until its
@@ -7293,8 +7569,15 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                 view.start_selected = false;
             }
             // (Read-only: picked, and not moved.)
-            let from = view.ground_at(pos, o.position.z).filter(|_| !read_only);
-            from.map(|from| Drag::Move { from, offset: Vec2::ZERO })
+            let from = view.ground_at(pos, o.position.z).filter(|p| !read_only && p.is_finite());
+            from.map(|from| Drag::Move {
+                // The press can project to the horizon too. Anchor at the
+                // picked object then, so even a distant one can come back.
+                from: if view.in_drag_reach(from) { from } else { o.position },
+                offset: Vec2::ZERO,
+                outside: app.settings.drag_outside_area
+                    && view.selection.iter().all(|&(kind, _)| kind == ObjectKind::Placeable),
+            })
         } else {
             Some(Drag::Box { from: pos, to: pos, adds: shift })
         };
@@ -7314,11 +7597,13 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         _ => egui::PointerButton::Primary,
     };
     match view.drag {
-        Some(Drag::Move { from, .. }) if held.by(button) => {
-            if let Some(now) = pointer.and_then(|p| view.ground_at(p, from.z)) {
-                // (Past the area's edge: led no further than the edge.)
-                let now = view.kept_in_area(now);
-                view.drag = Some(Drag::Move { from, offset: (now - from).truncate() });
+        Some(Drag::Move { from, outside, .. }) if held.by(button) => {
+            if let Some(now) = pointer.and_then(|p| view.ground_at(p, from.z))
+                && now.is_finite()
+                && (!outside || view.in_drag_reach(now))
+            {
+                let now = if outside { now } else { view.kept_in_area(now) };
+                view.drag = Some(Drag::Move { from, offset: (now - from).truncate(), outside });
             }
         }
         Some(Drag::Lift { by }) if held.by(button) => {
@@ -7513,6 +7798,13 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                 }
                 match label {
                     "Raise" => commit_hand_moves(app, view, &moved, label),
+                    // (Stick to Ground's: those set on the floor are put
+                    // there as Drop to Ground puts them, the rest moved.)
+                    "Move" if view.stick_to_ground && matches!(drag, Drag::Move { .. }) => {
+                        if let Some(command) = moves_command(app, view, &moved, label, &sticks) {
+                            app.actions.push(Action::Apply(command));
+                        }
+                    }
                     _ => commit_moves(app, view, &moved, label),
                 }
             }
@@ -8023,7 +8315,20 @@ fn snapping(app: &Moonglow, ctx: &egui::Context, view: &mut AreaView) {
         (s.angle_on != flip).then(|| f32::from(s.angle)),
     );
     view.turn_step = f32::from(s.angle);
+    // (And Stick to Ground, flipped while Space is held during a move.)
+    view.stick_flipped = matches!(view.drag, Some(Drag::Move { .. }))
+        && !typing
+        && ctx.input(|i| i.key_down(STICK_FLIP) && !i.modifiers.command);
+    view.stick_to_ground = app.settings.stick_to_ground != view.stick_flipped;
 }
+
+/// The key that flips Stick to Ground while it is held during a drag
+/// that moves the selection (not along an arrow), as V flips the
+/// snapping: the owner's ruling of 12 December 2026, "E key: Space"
+/// (free in every tool of the area view, under the thumb of a hand on W,
+/// A, S and D, and Space on every keyboard layout). As V's, refused
+/// while a widget has the keyboard (Space would press it too).
+pub(crate) const STICK_FLIP: egui::Key = egui::Key::Space;
 
 /// The key that flips the snapping while it is held during a drag, Shift
 /// held or not: the owner's choice for 5.15.2 (5.15.0 had Ctrl, which
@@ -8085,12 +8390,9 @@ const GAME_CAMERA: f32 = mg_area::GAME_CAMERA;
 /// as a player enters without a view yet.
 ///
 /// `View::camera` wants the distance as the game keeps it (a script's
-/// `SetCameraFacing` distance); the orbit's is an eye's, which the game's
-/// fitted cameras put a little nearer (19 m for its 20, 11 for 12, 5.0
-/// for 5.5, fitted with a field of view of 48; at the client's 45 a
-/// script's camera stands at its distance as given: `docs/findings.md`,
-/// "The skybox's height and a script's camera"). The orbit's is taken as
-/// it is.
+/// `SetCameraFacing` distance); the orbit's is an eye's, which the client
+/// puts at the distance as given (`docs/findings.md`, "The client's
+/// camera, read"). The orbit's is taken as it is.
 /// The ground the skybox stands on in the view ([`View::ground`]): the
 /// height of the orbit's target, which stands on the ground where the
 /// view looks, as the client stands the sky on its player's ground; 0
@@ -8267,7 +8569,7 @@ fn raise(o: &mut Orbit, by: f32) {
 /// One command that puts each object (by its position in the model) where
 /// the drag left it.
 fn commit_moves(app: &mut Moonglow, view: &AreaView, moved: &[(usize, Vec3, f32)], label: &str) {
-    if let Some(command) = moves_command(app, view, moved, label, false) {
+    if let Some(command) = moves_command(app, view, moved, label, &|_| false) {
         app.actions.push(Action::Apply(command));
     }
 }
@@ -8281,7 +8583,7 @@ fn commit_hand_moves(
     moved: &[(usize, Vec3, f32)],
     label: &str,
 ) {
-    if let Some(command) = moves_command(app, view, moved, label, true) {
+    if let Some(command) = moves_command(app, view, moved, label, &|_| true) {
         app.actions.push(Action::Apply(command));
     }
 }
@@ -8315,13 +8617,15 @@ fn hand_lifted(ground: Option<&Ground>, kind: ObjectKind, to: Vec3) -> bool {
 }
 
 /// The command that stands each object (by its place in the model) where
-/// `moved` says, turned as it says; none where nothing changes.
+/// `moved` says, turned as it says; none where nothing changes. Those of
+/// a kind `hand` names have their height set by hand
+/// ([`commit_hand_moves`]).
 fn moves_command(
     app: &mut Moonglow,
     view: &AreaView,
     moved: &[(usize, Vec3, f32)],
     label: &str,
-    hand: bool,
+    hand: &dyn Fn(ObjectKind) -> bool,
 ) -> Option<Command> {
     let (Some(model), Some(ws)) = (&view.model, app.ws.as_mut()) else { return None };
     let git = view.git();
@@ -8333,7 +8637,7 @@ fn moves_command(
         let o = &model.objects[i];
         let Some(s) = doc.root.list(o.kind.list()).and_then(|l| l.get(o.index)) else { continue };
         edits.extend(mg_area::edit::move_edits_on(git, o, s, position, rotation, Some(&on)));
-        if hand {
+        if hand(o.kind) {
             edits.extend(hand_lift_edit(view.ground.as_ref(), git, o, position));
         }
     }
@@ -8652,7 +8956,28 @@ fn copy_selection(app: &mut Moonglow, view: &AreaView) -> Option<ObjectClip> {
         objects.push((o.clone(), s.clone(), view.lift_of(o)));
     }
     let anchor = objects.first()?.0.position;
-    Some(ObjectClip { objects, anchor })
+    match ObjectClip::capture(app.ws.as_mut()?, view.git().resref, objects, anchor) {
+        Ok(clip) => Some(clip),
+        Err(e) => {
+            app.log.error(e.to_string());
+            None
+        }
+    }
+}
+
+impl ObjectClip {
+    pub(crate) fn capture(
+        ws: &mut mg_edit::Workspace,
+        area: mg_core::ResRef,
+        objects: Vec<(mg_area::AreaObject, mg_gff::Struct, f32)>,
+        anchor: Vec3,
+    ) -> Result<Self, mg_edit::EditError> {
+        let comments = objects
+            .iter()
+            .map(|(o, _, _)| mg_edit::comments::row(ws, area, o.kind, o.index).map(|r| r.cloned()))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { objects, anchor, comments })
+    }
 }
 
 /// Whether the position line shows the height a placeable would be
@@ -8741,6 +9066,18 @@ fn paste_at(app: &mut Moonglow, view: &mut AreaView, at: Vec3) {
         .map(|k| (k, doc.root.list(k.list()).map_or(0, <[_]>::len)))
         .collect();
     let mut edits = Vec::new();
+    let copied = clip
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, (o, _, _))| (o.kind, clip.comments.get(i).cloned().flatten()));
+    let companion = match mg_edit::comments::paste(ws, git.resref, copied) {
+        Ok(v) => v,
+        Err(e) => {
+            app.log.error(e.to_string());
+            return;
+        }
+    };
     let mut selection = Vec::new();
     // (A trigger goes on this area's ground, the floor nearest the
     // pointer's; where the view has read no ground yet, its points keep
@@ -8766,6 +9103,7 @@ fn paste_at(app: &mut Moonglow, view: &mut AreaView, at: Vec3) {
             .map(|&(kind, index)| mg_plugin::Selected::Object { area: git.resref, kind, index })
             .collect();
         let pasted = crate::plugin_events::Made::objects("paste", pasted, true);
+        edits.extend(companion);
         app.actions.push(Action::ApplyMade(Command::new("Paste", edits), pasted));
         // (The tags it puts on a second object are said as it is applied:
         // `tag_clash::made_by`.)
@@ -9011,7 +9349,7 @@ fn commit_key_turn(app: &mut Moonglow, view: &mut AreaView, now: bool) {
     let selected = std::mem::replace(&mut view.selection, k.selection);
     let moved = view.turned(k.by);
     view.selection = selected;
-    if let Some(command) = moves_command(app, view, &moved, "Rotate", false) {
+    if let Some(command) = moves_command(app, view, &moved, "Rotate", &|_| false) {
         if !now {
             app.actions.push(Action::Apply(command));
         } else if let Err(e) = app.apply(command) {
@@ -9029,6 +9367,7 @@ fn commit_key_turn(app: &mut Moonglow, view: &mut AreaView, now: bool) {
     }
     view.posed = None;
     view.lifts.borrow_mut().clear();
+    view.drag_surfaces.borrow_mut().take();
 }
 
 /// Q and E's turning, each frame: made a command when the keys rest, the
@@ -9950,7 +10289,7 @@ fn copy_to_clipboard(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Contex
         let what = if n == 1 { "1 object".to_string() } else { format!("{n} objects") };
         crate::widgets::mark_clipboard(ctx, &what);
     }
-    if cut && view.read_only.is_none() {
+    if cut && app.object_clip.is_some() && view.read_only.is_none() {
         delete(app, view);
     }
 }
@@ -11159,6 +11498,47 @@ mod tests {
         assert!(readout_afloat(None, None, true), "Paint");
         assert!(!readout_afloat(Some(K::Creature), None, false), "a creature: the walkmesh");
         assert!(!readout_afloat(None, Some(K::Waypoint), false), "a waypoint first");
+    }
+
+    /// Stick to Ground's rule: a placeable, door, item or store raised
+    /// above the floor is dragged on it, one sunk into it as deep; a
+    /// waypoint and a sound keep their height; off, every one keeps it.
+    #[test]
+    fn stick_to_ground_sets_on_the_floor_what_it_sticks() {
+        use super::{ObjectKind as K, drag_lift};
+        for kind in [K::Placeable, K::Door, K::Item, K::Store] {
+            assert_eq!(drag_lift(kind, 1.5, true), 0.0, "{kind:?} raised: on the floor");
+            assert_eq!(drag_lift(kind, 0.1, true), 0.0, "{kind:?} lifted by hand: on it");
+            assert_eq!(drag_lift(kind, -0.4, true), -0.4, "{kind:?} sunk: as deep");
+            assert_eq!(drag_lift(kind, 1.5, false), 1.5, "{kind:?} off: kept");
+        }
+        for kind in [K::Waypoint, K::Sound, K::Creature, K::Trigger, K::Encounter] {
+            assert_eq!(drag_lift(kind, 1.5, true), 1.5, "{kind:?}: kept");
+        }
+    }
+
+    /// The surfaces under a point are those whose boxes it is over, in
+    /// its square or across squares, and one with no box everywhere.
+    #[test]
+    fn footprints_find_the_boxes_under_a_point() {
+        use super::Footprints;
+        let boxes = vec![
+            (10, [0.5, 0.5, 1.5, 1.5]),
+            (11, [1.9, 1.9, 2.1, 2.1]),
+            (12, [f32::MIN, f32::MIN, f32::MAX, f32::MAX]),
+            (13, [-100.0, -100.0, 100.0, 100.0]),
+        ];
+        let f = Footprints::new(boxes);
+        let under = |x: f32, y: f32| {
+            let mut v: Vec<usize> = f.under(Vec2::new(x, y)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(under(1.0, 1.0), [10, 12, 13]);
+        assert_eq!(under(2.05, 2.05), [11, 12, 13], "across the squares' corner");
+        assert_eq!(under(1.95, 1.95), [11, 12, 13]);
+        assert_eq!(under(50.0, -50.0), [12, 13]);
+        assert_eq!(under(500.0, 0.0), [12]);
     }
 
     use super::*;

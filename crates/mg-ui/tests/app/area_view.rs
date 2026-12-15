@@ -587,7 +587,10 @@ fn area_viewer_paints_placeables() {
     }
     h.run_steps(2);
     h.get_by_label_contains("Painting 2 placeables");
-    h.get_by_label("Density");
+    // Reach Density in Brush when the pane cannot hold the inline field.
+    area_tool(&mut h, "Density");
+    close_area_popover(&mut h);
+    assert!(h.state().paint, "closing Brush keeps Paint active");
 
     // A stroke: pressed at 12, 15 and dragged 8 m east, then let go.
     let from = screen(&h, area, Vec3::new(12.0, 15.0, 0.0));
@@ -1184,8 +1187,8 @@ fn placed_objects_open_their_properties() {
     h.run_steps(3);
     assert_eq!(tag_of(&mut h, 1), "WP_PLACED");
     assert_eq!(tag_of(&mut h, 0), tag, "the other is untouched");
-    // Blueprint-only fields are not offered.
-    assert!(h.query_by_label("Comments").is_none());
+    // The placed waypoint has an area note.
+    assert!(h.get_all_by_label("Pages").any(|rail| rail.query_by_label("Comments").is_some()));
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run_steps(2);
     assert_eq!(tag_of(&mut h, 1), tag);
@@ -1370,6 +1373,29 @@ fn copy_cut_and_paste_objects() {
             .map(|w| (w.float("XPosition").unwrap(), w.float("YPosition").unwrap()))
             .collect()
     };
+    let notes = |h: &mut Harness<'_, Moonglow>| {
+        let ws = h.state_mut().ws.as_mut().unwrap();
+        ws.doc(&ResKey::new(area, ResType::GIC))
+            .unwrap()
+            .root
+            .list("WaypointList")
+            .unwrap()
+            .iter()
+            .map(|s| s.string("Comment").unwrap()[0] as char)
+            .collect::<String>()
+    };
+    let edits = b"AB"
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, c)| mg_edit::Edit::SetField {
+            key: ResKey::new(area, ResType::GIC),
+            path: mg_edit::GffPath::root().item("WaypointList", i),
+            label: "Comment".into(),
+            value: Some(mg_gff::Value::String(vec![c])),
+        })
+        .collect();
+    h.state_mut().ws.as_mut().unwrap().apply(mg_edit::Command::new("Notes", edits)).unwrap();
     // Both waypoints, copied.
     h.state_mut().area_views.get_mut(&area).unwrap().selection =
         vec![(ObjectKind::Waypoint, 0), (ObjectKind::Waypoint, 1)];
@@ -1390,6 +1416,7 @@ fn copy_cut_and_paste_objects() {
     press(&h, over, false, egui::Modifiers::NONE);
     h.run_steps(3);
     let w = waypoints(&mut h);
+    assert_eq!(notes(&mut h), "ABAB");
     assert_eq!(w.len(), 4);
     let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
     assert!(close(w[2], (15.0, 30.0)) && close(w[3], (25.0, 30.0)), "{w:?}");
@@ -1407,6 +1434,11 @@ fn copy_cut_and_paste_objects() {
     h.run_steps(2);
     assert_eq!(waypoints(&mut h).len(), 2);
     assert_eq!(h.state().object_clip.as_ref().map(|c| c.objects.len()), Some(2));
+    assert_eq!(notes(&mut h), "AB");
+    let clip = h.state().object_clip.as_ref().unwrap();
+    let text = mg_ui::prefabs::to_text(clip).unwrap();
+    let read = mg_ui::prefabs::from_text(h.state().game.as_ref().unwrap(), &text).unwrap();
+    assert_eq!(read.comments, clip.comments);
 }
 
 /// An edit of some of an area's objects reads only those again, not the
@@ -1768,9 +1800,23 @@ fn several_objects_edited_together() {
 #[test]
 fn walkmesh_overlay_and_area_statistics() {
     let Some((mut h, area)) = area_harness("stats") else { return };
-    area_click(&mut h, "Ground walkmesh");
+    area_click(&mut h, "Ground Walkmesh");
     h.run_steps(3);
     assert!(h.state().area_views[&area].walkmesh);
+    // (Drawn whatever the Overlays switch: Walkmesh is a button of its
+    // own, BR91. A view of another size builds it again.)
+    area_click(&mut h, "Show Overlays");
+    settle(&mut h);
+    assert!(h.state().area_views[&area].hide_overlays);
+    let built = h.state().area_views[&area].overlay_builds[0];
+    let size = h.ctx.content_rect().size();
+    h.set_size(size + egui::vec2(40.0, 0.0));
+    settle(&mut h);
+    assert!(h.state().area_views[&area].overlay_builds[0] > built, "the walkmesh drawn");
+    h.set_size(size);
+    settle(&mut h);
+    area_click(&mut h, "Show Overlays");
+    settle(&mut h);
     h.get_by_label("Build").click();
     h.run_steps(2);
     h.get_by_label("Area Statistics").click();
@@ -4126,7 +4172,7 @@ fn rings_and_arrows_are_led_from_straight_above() {
 
     // Lighting, switched off, stays off for views opened later.
     assert!(!h.state().settings.unlit_areas);
-    area_click(&mut h, "Use the area's lighting");
+    area_click(&mut h, "Use Area Lighting");
     h.run_steps(2);
     assert!(h.state().settings.unlit_areas);
 }
@@ -4547,7 +4593,7 @@ fn what_the_area_toolbar_hides_is_hidden_in_every_area() {
     h.run_steps(3);
     assert!(!shown(&h, first, ObjectKind::Trigger));
     // Show All: everywhere, and nothing kept hidden.
-    area_click(&mut h, "All");
+    area_click(&mut h, "Show All");
     h.run_steps(2);
     assert!(shown(&h, first, ObjectKind::Trigger) && shown(&h, second, ObjectKind::Trigger));
     assert!(h.state().settings.hidden_in_areas.is_empty());
@@ -6315,11 +6361,10 @@ fn the_minimap_shows_the_area_and_a_click_on_it_looks_there() {
 }
 
 /// The area header's controls can be hidden (a builder's ask: a toolbar of
-/// what is used): Options › Area › Header, kept in the settings, and the
-/// header's right-click menu, where they are ticked back. A hidden control
-/// is gone from the row, from its popover and from the wide row's
-/// unfolded popovers ("Walkmesh…", the name the toolbar kept, both
-/// walkmeshes).
+/// what is used): Options › Area › Header, kept in the settings, where
+/// every control is listed and ticked back; a right click on the header's
+/// Fog leads there by Customize Header…. A hidden control is gone from the
+/// row and the original popover. More retains settings for hidden faces.
 #[test]
 fn the_area_header_s_controls_can_be_hidden() {
     let Some((mut h, _)) = area_harness("toolbar-hidden") else { return };
@@ -6327,22 +6372,29 @@ fn the_area_header_s_controls_can_be_hidden() {
     let in_header = |h: &Harness<'_, Moonglow>, name: &str| {
         mg_uikit::header::places(&h.ctx, AREA_HEADER).iter().any(|(n, _)| n == name)
     };
-    assert!(in_header(&h, "Night"));
+    assert!(in_header(&h, "Day and Night"));
     area_tool(&mut h, "Show Creatures");
     area_tool(&mut h, "Grid");
-    area_tool(&mut h, "Ground walkmesh");
+    area_tool(&mut h, "Ground Walkmesh");
     close_area_popover(&mut h);
     h.state_mut().settings.hidden_area_tools =
-        vec!["Night".into(), "Show Creatures".into(), "Grid".into(), "Walkmesh…".into()];
+        vec!["Day and Night".into(), "Show Creatures".into(), "Grid".into(), "Walkmesh".into()];
     settle(&mut h);
-    assert!(!in_header(&h, "Night"), "Night hidden");
+    assert!(!in_header(&h, "Day and Night"), "Day and Night hidden");
     // (In their popovers: gone, the rest there.)
     area_tool(&mut h, "Show Doors");
     assert!(area_tool_shown(&h, "Show Creatures").is_none(), "the creatures' filter hidden");
     close_area_popover(&mut h);
     area_tool(&mut h, "Minimap");
-    for gone in ["Grid", "Ground walkmesh", "Object walkmeshes"] {
+    for gone in ["Grid", "Ground Walkmesh", "Object Walkmeshes"] {
         assert!(area_tool_shown(&h, gone).is_none(), "{gone} hidden in the popover");
+    }
+    close_area_popover(&mut h);
+    h.get_by_label(AREA_HEADER).get_by_label("More").click();
+    h.run_steps(4);
+    let more = h.get_by_label("More in Area header");
+    for name in ["Subdivide grid", "Ground Walkmesh", "Object Walkmeshes"] {
+        more.get_by_label(name);
     }
     close_area_popover(&mut h);
     // (And from the wide row, where Overlays unfolds into it.)
@@ -6351,35 +6403,45 @@ fn the_area_header_s_controls_can_be_hidden() {
     let places = mg_uikit::header::places(&h.ctx, AREA_HEADER);
     let overlays = places.iter().find(|(n, _)| n == "Overlays").map(|(_, p)| *p);
     assert_eq!(overlays, Some(mg_uikit::header::Place::Unfolded), "{places:?}");
-    for gone in ["Grid", "Walkmesh", "Night"] {
-        assert!(!places.iter().any(|(n, _)| n == gone), "{gone} unfolded: {places:?}");
+    assert!(!in_header(&h, "Day and Night"));
+    for gone in ["Grid", "Walkmesh"] {
+        assert!(
+            places.iter().any(|(n, place)| n == gone && *place == mg_uikit::header::Place::More),
+            "{gone}: {places:?}"
+        );
+        assert!(h.get_by_label(AREA_HEADER).query_by_label(gone).is_none());
     }
     assert!(places.iter().any(|(n, _)| n == "Minimap"), "the rest stays: {places:?}");
-    // Its right-click menu, anywhere on the row: Night ticked back.
-    // (On the row's empty stretch, left of the lighting's group: its
-    // middle is a control's once the row is full enough.)
-    let row = mg_uikit::header::records(&h.ctx, AREA_HEADER)[0].row;
-    let lighting = h.get_by_label(AREA_HEADER).get_by_label("Use the area's lighting").rect();
-    let at = egui::pos2(lighting.left() - 30.0, row.center().y);
-    h.hover_at(at);
-    h.run_steps(2);
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        });
-    }
+    // Customize Header… (a control's right-click menu): Options, where
+    // every control is listed; Day and Night ticked back.
+    h.get_by_label(AREA_HEADER).get_by_label("Fog").click_secondary();
     h.run_steps(3);
-    h.get_by_label("Show in the Header");
-    h.get_all_by_label("Night").last().unwrap().click();
-    h.run_steps(3);
-    let hidden = &h.state().settings.hidden_area_tools;
-    assert_eq!(hidden, &["Show Creatures", "Grid", "Walkmesh…"]);
-    h.key_press(egui::Key::Escape);
+    h.get_by_label("Customize Header…").click();
     settle(&mut h);
-    assert!(in_header(&h, "Night"), "Night shown again");
+    let kinds: Vec<String> =
+        mg_area::ObjectKind::ALL.iter().map(|k| format!("Show {}", k.label())).collect();
+    for name in AREA_CONTROLS.into_iter().chain(kinds.iter().map(String::as_str)) {
+        // (Options' own, not a row of the header's popovers.)
+        let listed = (h.query_all_by_label(name)).any(|n| {
+            n.accesskit_node().role() == egui::accesskit::Role::CheckBox && !in_toolbar(&n)
+        });
+        assert!(listed, "{name} listed in Options");
+    }
+    let check = (h.query_all_by_label("Day and Night"))
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::CheckBox)
+        .expect("its check box");
+    check.scroll_to_me();
+    settle(&mut h);
+    (h.query_all_by_label("Day and Night"))
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::CheckBox)
+        .expect("its check box")
+        .click();
+    settle(&mut h);
+    // (Options edits a draft: kept by OK.)
+    h.get_by_label("OK").click();
+    settle(&mut h);
+    assert_eq!(h.state().settings.hidden_area_tools, ["Show Creatures", "Grid", "Walkmesh"]);
+    assert!(in_header(&h, "Day and Night"), "Day and Night shown again");
 }
 
 /// A list takes letters (a builder's report: a long one could only be
@@ -7051,6 +7113,10 @@ fn properties_is_the_last_item_of_the_area_and_tree_menus() {
             "Previous Tile Appearance Shift+N",
             "Rotate Tile R",
             "Shift Height…",
+            "Flatten Tiles…",
+            "Fill Selected Tiles",
+            "Fill Selected Tiles with Copied Tiles",
+            "Select All Tiles Ctrl+A",
             "Show Another Tile…",
             "Delete",
             "Tile Properties"
@@ -7229,20 +7295,19 @@ fn the_area_s_shadow_settings_show_at_once_and_the_switch_hides_them() {
     h.run_steps(3);
     let s = shadows(&h).expect("the sun's shadows");
     assert!((s.opacity - 0.4).abs() < 1e-6, "{s:?}");
-    area_click(&mut h, "Sun and moon shadows");
-    area_click(&mut h, "Creature shadows");
+    area_click(&mut h, "Sun and Moon Shadows");
+    area_click(&mut h, "Creature Shadows");
     h.run_steps(2);
     assert_eq!(shadows(&h), None);
     assert!(h.state().settings.no_shadows);
 }
 
-/// The wide header's Shadows toggle (the Lighting popover unfolded into
-/// the row, WideArea): held a moment it opens the kinds to choose (its
-/// release no click), its checkboxes choose them, kept in the settings
-/// for the views opened after; a click turns them all off and on again
-/// as they were.
+/// The Shadows split button's arrow opens the
+/// kinds to choose under a Shadows title, its checkboxes choose them, kept
+/// in the settings for the views opened after; a click on its switch
+/// turns them all off and on again as they were.
 #[test]
-fn the_shadows_toggle_held_opens_the_kinds_to_choose() {
+fn the_shadows_arrow_hangs_the_kinds_to_choose() {
     let Some((mut h, area)) = area_harness("shadow-kinds") else { return };
     let kinds = |h: &Harness<'_, Moonglow>| {
         let v = &h.state().area_views[&area];
@@ -7250,40 +7315,28 @@ fn the_shadows_toggle_held_opens_the_kinds_to_choose() {
     };
     assert_eq!(kinds(&h), [true; 3], "the defaults");
     unfolded_header(&mut h);
-    // Held half a second.
-    let at = area_tool(&mut h, "Shadows").rect().center();
-    let button = |pressed| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    h.input_mut().events.push(egui::Event::PointerMoved(at));
-    h.input_mut().events.push(button(true));
-    for _ in 0..30 {
-        h.input_mut().predicted_dt = 1.0 / 60.0;
-        h.step();
-    }
-    assert!(h.query_by_label("Light shadows").is_some(), "open while held");
-    h.input_mut().events.push(button(false));
-    h.run_steps(2);
-    // (Open still: the release, outside it, closed it until 2.11.0.)
-    assert!(h.query_by_label("Light shadows").is_some(), "open after the release");
-    assert_eq!(kinds(&h), [true; 3], "the release is no click");
-    h.get_by_label("Light shadows").click();
+    h.get_by_label(AREA_HEADER).get_by_label("Shadows").click();
     h.run_steps(3);
-    h.get_by_label("Creature shadows").click();
+    assert!(h.query_by_label("Light Shadows").is_some(), "open");
+    let titled =
+        h.query_all_by_label("Shadows").any(|g| g.query_by_label("Light Shadows").is_some());
+    assert!(titled, "in a popover named Shadows");
+    assert_eq!(kinds(&h), [true; 3], "opening it changes nothing");
+    h.get_by_label("Light Shadows").click();
+    h.run_steps(3);
+    h.get_by_label("Creature Shadows").click();
     h.run_steps(3);
     assert_eq!(kinds(&h), [true, false, false]);
     let s = &h.state().settings;
     assert!(!s.no_shadows && s.no_creature_shadows && s.no_light_shadows);
-    // A click: none; another: as they were.
+    // A click on the switch: none; another: as they were.
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    area_click(&mut h, "Shadows");
+    assert!(h.query_by_label("Light Shadows").is_none(), "Escape closes it");
+    area_click(&mut h, "Show Shadows");
     h.run_steps(2);
     assert_eq!(kinds(&h), [false; 3]);
-    area_click(&mut h, "Shadows");
+    area_click(&mut h, "Show Shadows");
     h.run_steps(2);
     assert_eq!(kinds(&h), [true, false, false]);
 }
@@ -7298,12 +7351,12 @@ fn unfolded_header(h: &mut Harness<'_, Moonglow>) {
     assert_eq!(lighting, Some(mg_uikit::header::Place::Unfolded), "{places:?}");
 }
 
-/// With Creature shadows unticked, the Lighting popover's Light shadows
+/// With Creature shadows unticked, the Shadows menu's Light Shadows
 /// is grayed out, its tooltip saying why, and keeps its tick (in the view
 /// and the settings); ticking Creature shadows again brings it back as it
 /// was (the review's R4, the owner's decision: the game's lights' shadows
 /// are the creatures'). Light shadows alone leave the wide header's
-/// Shadows toggle off.
+/// Shadows switch off.
 #[test]
 fn light_shadows_are_grayed_out_without_creature_shadows() {
     let Some((mut h, area)) = area_harness("light-shadows-gray") else { return };
@@ -7312,19 +7365,19 @@ fn light_shadows_are_grayed_out_without_creature_shadows() {
         [v.shadows, v.creature_shadows, v.light_shadows]
     };
     let disabled =
-        |h: &Harness<'_, Moonglow>| h.get_by_label("Light shadows").accesskit_node().is_disabled();
+        |h: &Harness<'_, Moonglow>| h.get_by_label("Light Shadows").accesskit_node().is_disabled();
     settle(&mut h);
-    area_tool(&mut h, "Light shadows");
+    area_tool(&mut h, "Light Shadows");
     settle(&mut h);
     assert!(!disabled(&h), "with Creature shadows");
-    h.get_by_label("Creature shadows").click();
+    h.get_by_label("Creature Shadows").click();
     settle(&mut h);
     assert_eq!(kinds(&h), [true, false, true], "Light shadows kept");
     assert!(disabled(&h), "grayed out without Creature shadows");
     assert!(!h.state().settings.no_light_shadows, "and kept in the settings");
-    h.get_by_label("Light shadows").hover();
+    h.get_by_label("Light Shadows").hover();
     settle(&mut h);
-    let why = "Check Creature shadows first: creatures cast these";
+    let why = "Check Creature Shadows first: creatures cast these";
     let started = std::time::Instant::now();
     while h.query_by_label(why).is_none() {
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "the tooltip says why");
@@ -7332,35 +7385,35 @@ fn light_shadows_are_grayed_out_without_creature_shadows() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     // (A click on it changes nothing.)
-    h.get_by_label("Light shadows").click();
+    h.get_by_label("Light Shadows").click();
     settle(&mut h);
     assert_eq!(kinds(&h), [true, false, true]);
-    h.get_by_label("Creature shadows").click();
+    h.get_by_label("Creature Shadows").click();
     settle(&mut h);
     assert_eq!(kinds(&h), [true; 3], "back as it was");
     assert!(!disabled(&h));
-    // Light shadows alone draw nothing: the wide header's Shadows toggle
+    // Light shadows alone draw nothing: the wide header's Shadows switch
     // is off, and a click turns every kind on.
-    h.get_by_label("Sun and moon shadows").click();
+    h.get_by_label("Sun and Moon Shadows").click();
     settle(&mut h);
-    h.get_by_label("Creature shadows").click();
+    h.get_by_label("Creature Shadows").click();
     settle(&mut h);
     assert_eq!(kinds(&h), [false, false, true]);
     close_area_popover(&mut h);
     unfolded_header(&mut h);
-    let shadows = area_tool(&mut h, "Shadows").accesskit_node();
+    let shadows = area_tool(&mut h, "Show Shadows").accesskit_node();
     assert_eq!(shadows.toggled(), Some(egui::accesskit::Toggled::False));
-    area_click(&mut h, "Shadows");
+    area_click(&mut h, "Show Shadows");
     settle(&mut h);
     assert_eq!(kinds(&h), [true; 3]);
 }
 
 /// The shadows' quality: Fast (the shadow map) unless chosen; High in the
-/// Lighting popover (as in Options › Area) is kept in the settings, and
+/// Shadows menu (as in Options › Area) is kept in the settings, and
 /// the view is drawn again with the stencil volumes; Fast again, with
 /// the map.
 #[test]
-fn the_shadows_quality_is_chosen_in_the_lighting_popover() {
+fn the_shadows_quality_is_chosen_in_the_shadows_menu() {
     use mg_ui::settings::ShadowQuality;
     let Some((mut h, _area)) = area_harness("shadow-quality") else { return };
     let volumes = |h: &Harness<'_, Moonglow>| {
@@ -8476,16 +8529,17 @@ fn create_set_and_find_instance_keep_no_other_area_s_document() {
 
 /// The review's A11: the pointer over the void around an area is over
 /// the ground's plane, which has no end. A drag let go there moved the
-/// selection off the area (kilometres, with the view pitched low), a
+/// selection off the area (kilometers, with the view pitched low), a
 /// paste clicked there put its objects there, and Set Start Location
-/// Here started the module off its walkmesh. A drag leads no further
-/// than the area's edge; nothing is put down, and the area's menu places
-/// nothing, on the void.
+/// Here started the module off its walkmesh. Even with placeables free
+/// to cross the edge, a waypoint stops there. Nothing is pasted and the
+/// area's menu sets no start location on the void.
 #[test]
-fn nothing_is_put_down_or_dragged_onto_the_void_around_the_area() {
+fn the_placeable_drag_option_still_keeps_waypoints_and_pastes_in_the_area() {
     use glam::Vec3;
     use mg_area::ObjectKind;
     let Some((mut h, area)) = area_harness("off-the-area") else { return };
+    h.state_mut().settings.drag_outside_area = true;
     // (The area is 40 m a side: a point 8 m east of it, in the view.)
     let void = screen(&h, area, Vec3::new(48.0, 20.0, 0.0));
     assert!(h.state().area_views[&area].rect.contains(void), "the void is in the view");

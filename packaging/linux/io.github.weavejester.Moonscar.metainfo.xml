@@ -22,6 +22,7 @@
       of Neverwinter Nights: Enhanced Edition.
     </p>
   </description>
+  <url type="homepage">https://github.com/weavejester/moonglow-toolset</url>
   <launchable type="desktop-id">io.github.weavejester.Moonscar.desktop</launchable>
   <provides>
     <binary>moonscar</binary>
@@ -77,6 +78,69 @@
       <description>
         <p>Moonscar 1.1.0, based on Moonglow 3.1.4. The releases listed
         below this one are Moonglow's.</p>
+      </description>
+    </release>
+    <release version="5.28.0" date="2026-12-14">
+      <description>
+        <p>You can now write comments on individual objects in an area.
+        A comment on a waypoint leaves its blueprint unchanged.</p>
+        <p>Use File › Save As Folder… to save a new module in an empty folder.
+        Moonglow checks for an existing archive beside the folder before it
+        writes a copy. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.27.0" date="2026-12-14">
+      <description>
+        <p>In Area Properties, you can now preview ambient sounds and music.
+        Click Play beside a sound or track to hear it once. Click Stop to end
+        the preview early. In Edit Areas Together, you hear the first area's
+        selection.</p>
+      </description>
+    </release>
+    <release version="5.26.0" date="2026-12-13">
+      <description>
+        <p>You can move an editor or a whole group of tabs to another monitor.
+        With Select Objects active, the area toolbar keeps the grid and angle
+        snap values visible even in narrow panes.</p>
+        <p>When Areas is folded, Moonglow now sets its height where you
+        release the divider. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.25.0" date="2026-12-13">
+      <description>
+        <p>The creature editor shows how equipment affects combat numbers.
+        You can keep objects on the floor as you drag them or move placeables
+        beyond the edge of an area. The script editor can open an untitled
+        script.</p>
+        <p>You can widen the Right Dock in narrow windows and scroll to the
+        last item in a Backpack. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.24.0" date="2026-12-12">
+      <description>
+        <p>Every context menu opens from the keyboard with Shift+F10 or the
+        Menu key. The conversation editor can save a conversation under a new
+        name. Resize Area keeps objects on the south and west edges of the
+        area, and the camera follows the tiles on Undo and Redo. Moonglow
+        starts OpenGL only where nothing else draws, which fixes a crash at
+        startup on some laptops. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.23.0" date="2026-12-10">
+      <description>
+        <p>The area view gets Fill Tiles, Select All Tiles, and Flatten Tiles,
+        and Shift Height can keep tile connections. Walkmesh has its own
+        button again, and Shadows has a menu as Lighting has. The script
+        editor and the NUI source can wrap lines. A 2DA from a hak shows the
+        hak on its tab, and long menus scroll.</p>
+      </description>
+    </release>
+    <release version="5.22.0" date="2026-12-09">
+      <description>
+        <p>The context menus have one order and the same names everywhere.
+        The area view's header is reworked, with a tour for new builders
+        and a table for Aurora builders in the manual. Edit Areas Together
+        opens in a tab, and Build Module remembers its check boxes.</p>
       </description>
     </release>
     <release version="5.21.2" date="2026-12-08">

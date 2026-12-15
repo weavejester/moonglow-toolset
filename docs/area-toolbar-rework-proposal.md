@@ -1,12 +1,18 @@
 ---
 type: Proposal
 title: 'The area view toolbar: one model for new and returning builders'
-description: A proposal, with no code, to rework the area view's toolbar (the tool shelf, the header, the compass, and the list that hides controls) in the spirit of the context menu model - each place holds one kind of thing, each control has one name, a right-click on a control is that control's menu, and properties come last - with what a new builder and a returning Aurora builder meet today, the row at each width, the names and tooltips to change, and eight rulings for the owner (TB-1 to TB-8), each with a recommendation.
+description: A proposal, now built (the owner ruled TB-1 to TB-8 all A on 2026-12-08; section 11 records the details the build chose, and the request BR91 that gave Walkmesh its own button again and Shadows a split button as Lighting's), to rework the area view's toolbar (the tool shelf, the header, the compass, and the list that hides controls) in the spirit of the context menu model - each place holds one kind of thing, each control has one name, a right-click on a control is that control's menu, and properties come last - with what a new builder and a returning Aurora builder meet today, the row at each width, the names and tooltips to change, and eight rulings for the owner (TB-1 to TB-8), each with a recommendation.
 tags: [proposal, ui, area-view, header, toolbar, tool-shelf, compass, discoverability]
-status: draft
-generated: { by: claude-code/claude-fable-5-2, at: 2026-12-08T21:13:53Z }
+status: stable
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-13T13:36:04Z }
 stale_after: 2027-03-01T00:00:00Z
 sources:
+  - id: area-row
+    resource: crates/mg-ui/src/area_view/header.rs
+    title: Area header layout and controls
+  - id: brush
+    resource: crates/mg-ui/src/paint_mode.rs
+    title: Paint mode and Brush controls
   - id: request
     resource: human:august (relayed by the orchestrating session, 2026-12-08)
     title: '"rework the list items for all Moonglow Toolset context menus for consistency and consolidation, and propose a similar reworked design for the area view toolbar, to improve the UI/UX for new and returning users"'
@@ -31,6 +37,17 @@ sources:
 ---
 
 # The area view toolbar: one model for new and returning builders
+
+> **December 13, 2026 · BR106, option A.** The [area header](manual/04-areas.md#the-header)
+> still uses one row. Pane width now determines the view controls for
+> every tool. The snap steps stay visible before Show gains shortcuts.
+> Lighting, Shadows, Overlays and Walkmesh have separate switches and
+> settings arrows wherever they appear on the row. Scene starts with
+> Fade Geometry and holds the drawing options. The previous automatic
+> unfolding rules and width measurements below describe the earlier
+> design. The independent Walkmesh choice and remembered shadow kinds
+> from BR91 still apply.
+
 
 ## 1. The request
 
@@ -420,6 +437,82 @@ Toolbar rework: TB-1 A, TB-2 A, TB-3 A, TB-4 A, TB-5 A, TB-6 A, TB-7 A, TB-8 A
   each tool at the nine window widths, before and after.
 - **The manual**: chapter 4 (The header, Show, Placing, The tool shelf
   and the compass) and chapter 14 (the table).
+
+## 11. As built
+
+The owner ruled every point A on 2026-12-08. The build (branch
+`area-toolbar`) chose these details where the proposal left them open:
+
+- **Show gives way first** of the right group's items when a tool other
+  than Select Objects is in hand: it is then always the popover button,
+  and never goes into More. The tool's name in the left group gives way
+  before anything else (the kit's `Item::gives_way_first`).
+- **The Ruler shows no snapping**, since its points do not snap. Q and
+  E still turn a selection by the Snap to Angle step while the Ruler is
+  in hand; that is left as it was (a question for the owner in the
+  handback).
+- **Paint keeps the snaps in its Brush popover**, under "Placing, as
+  with the Select tool", as before.
+- **The combos are named Snap Grid and Snap Angle** (their buttons are
+  Snap to Grid and Snap to Angle); their right-click menus give the
+  steps.
+- **Walkmesh is one control to hide but two commands**, Ground Walkmesh
+  and Object Walkmeshes, since a key turns one of them. Fade Geometry
+  is no command (it is a choice of three, not a toggle).
+- **The Day and Night command** turns night on and off.
+- **Select Objects and Terrain are key commands** with no key, beside
+  Select Tiles (F10), Paint (B), and Ruler (M).
+- **A popover's button** (Lighting, Overlays, Audio, the folded Show)
+  has a menu of Customize Header… and, where a control is hidden, Show
+  Every Control: its rows are hidden one by one from their own menus.
+- **Show Every Control** is in the View group, before Customize Header…
+  (Properties), as the menu model orders its groups.
+- **Use Area Lighting keeps the word "Lighting"** on the wide row, as
+  the switch in the popover's title row: the popover's name, so that the
+  row's width (and where the popovers unfold) stays as measured. Its
+  accessible name, its tip, its menu, Quick Open, and Options say Use
+  Area Lighting.
+- **Fog's tooltip** says what it does ("Draw the area's fog"), since its
+  words show beside the pointer on the row where it stands.
+- **The first-run card** is shown only by the desktop app
+  (`Moonglow::first_run_cards`), so the tests' windows do not show it,
+  and it is kept as seen when it first shows: a builder who upgrades
+  sees it once.
+- **Focus Selection by the compass is grayed** with nothing selected,
+  and a grayed button has no right-click menu.
+
+### After 5.22.0: Walkmesh and Shadows (BR91)
+
+The owner's request on 5.22.0 (BR91, 2026-12-09) changed two controls
+of the header and supersedes the area toolbar proposal's rulings 3A to
+5A for Walkmesh and its held menu for Shadows:
+
+- **Walkmesh is a button of its own again**, after the Overlays popover
+  and before Audio. It is a popover named Walkmesh with a switch (**Show
+  Walkmesh**: hides the walkmeshes shown, or shows those chosen last)
+  and the rows **Ground Walkmesh** and **Object Walkmeshes**. On the
+  wide row it unfolds into an icon switch and an arrow joined to it, as
+  Lighting and Overlays do. Elsewhere it is a button with its words, or
+  an icon in the compact header. The Overlays popover keeps five
+  overlays, and its switch no longer hides the walkmeshes (the owner's
+  ruling BR91 A). Bake Walkmesh to Transform turns on Object Walkmeshes
+  (kept) and leaves the Overlays switch alone. It is still one control to hide, under the Overlays
+  heading of Options › Area › Header, and the two commands (Ground
+  Walkmesh, Object Walkmeshes) are unchanged.
+- **Shadows on the wide row is a split button as Lighting is**: a switch
+  with its words (**Show Shadows**, "Shadows" on the row) and an arrow
+  named Shadows, joined to it, which hangs a popover titled Shadows: the
+  three kinds and Quality (Fast | High). A click on the switch turns
+  every kind off, or on again as they were. Lighting's arrow no longer
+  hangs the kinds (the kit's `Popover::hung_only`). Where the header
+  does not unfold, the kinds stay in the Lighting popover.
+- Neither has a held menu now: a right click on either opens the
+  header's menu of the control (Hide Walkmesh, Hide Shadows). Grid keeps
+  its held menu.
+- At 1600 points the row is about 95 points longer, so Snap to Grid and
+  Snap to Angle lose their values and Area Properties becomes an icon
+  earlier than before. Pictures before and after: `--test screens
+  area_header_br91`.
 
 [^request]: The owner's request, relayed by the orchestrating session on 2026-12-08.
 [^header]: The area header, the tool shelf, the compass, the Status Bar's hints, and the hide list as built at Moonglow 5.21.2.

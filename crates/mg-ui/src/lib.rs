@@ -27,6 +27,7 @@ pub mod color_button;
 pub mod commands;
 pub mod copy_as;
 pub mod creature_wizard;
+mod desktop;
 pub mod dialog_export;
 pub mod dialog_view;
 pub mod dialogs;
@@ -137,6 +138,8 @@ pub mod terrain_mode;
 mod test_command;
 pub mod test_module;
 mod text;
+pub mod tile_fill;
+pub mod tile_heights;
 pub mod tile_select;
 mod tile_view;
 pub mod tileset_view;
@@ -209,7 +212,7 @@ pub use mg_render::dx12;
 /// Carrying on when one model fails (for the application's panic hook).
 pub use mg_render::guard as model_guard;
 pub use options::{OptionsDraft, OptionsPage, UI_SCALES};
-pub use settings::{AreasHeight, GraphicsBackend, OpenEditors, Settings};
+pub use settings::{AreasHeight, BuildChoices, GraphicsBackend, OpenEditors, Settings};
 pub use tabs::Tab;
 pub use text::set_edit_language;
 pub use transfer::{ExportDraft, ImportDraft};
@@ -223,15 +226,32 @@ pub use wizards::{AreaWizard, Wizard};
 /// for WebGL 2's there, which allow no storage buffer in a vertex shader,
 /// and the renderer's first pipeline was a validation panic (the tests'
 /// device; the window's asks for the adapter's already). What else was
-/// asked for stays (the tests' 8192 pixels a texture at most).
-pub fn graphics_setup(mut setup: egui_wgpu::WgpuSetup) -> egui_wgpu::WgpuSetup {
+/// asked for stays (the tests' 8192 pixels a texture at most). The
+/// instance's backends are Automatic's: [`graphics_setup_for`].
+pub fn graphics_setup(setup: egui_wgpu::WgpuSetup) -> egui_wgpu::WgpuSetup {
+    graphics_setup_for(setup, None)
+}
+
+/// [`graphics_setup`] with the backend chosen in Options (`wanted`;
+/// `None`: Automatic): the instance is made with that backend alone where
+/// it has an adapter, and with OpenGL only where nothing else draws
+/// ([`mg_render::backend::instance_backends`]: making an instance starts
+/// its backends, and an OpenGL driver crashed Moonglow so, GitHub issue
+/// 69).
+pub fn graphics_setup_for(
+    mut setup: egui_wgpu::WgpuSetup,
+    wanted: Option<wgpu::Backend>,
+) -> egui_wgpu::WgpuSetup {
     if let egui_wgpu::WgpuSetup::CreateNew(new) = &mut setup {
         new.instance_descriptor.backend_options = mg_render::dx12::backend_options();
         // (`WGPU_BACKEND` set but empty or naming no backend is as not
         // set: wgpu's own reading leaves no backend then, and no window.)
-        new.instance_descriptor.backends = mg_render::backend::backends_from_env()
-            .0
-            .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+        new.instance_descriptor.backends = mg_render::backend::instance_backends(
+            mg_render::backend::backends_from_env().0,
+            wanted,
+            mg_render::backend::Platform::current(),
+            mg_render::backend::adapters_of,
+        );
         let asked = new.device_descriptor.clone();
         new.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = asked(adapter);
@@ -405,11 +425,17 @@ pub enum Action {
     /// Reports the module's haks' conflicts.
     HakReport,
     OptionsDialog,
+    /// The Options window opened at `page`, scrolled to its section
+    /// headed `section` where it has one (the area header's Customize
+    /// Header…: Area › Header).
+    OptionsDialogAt(options::OptionsPage, &'static str),
     /// Uses these folders for the game and the user directory (reloading the
     /// game data; closes the module).
     ApplyOptions(Box<OptionsDraft>),
     Save,
     SaveAsDialog,
+    /// Choose a module directory, even when its name contains a period.
+    SaveAsFolderDialog,
     /// Saves the module to another place (Save As's), once the plugins'
     /// `resource-saving` handlers have had their say.
     SaveAt(ModuleLocation),
@@ -884,6 +910,7 @@ pub struct Moonglow {
     pub game: Option<Arc<GameData>>,
     pub ws: Option<Workspace>,
     pub dock: DockState<Tab>,
+    desktop: desktop::Desktop,
     pub log: Log,
     /// The game's shader programs the log was told couldn't be drawn
     /// (the renderer's [`mg_render::Renderer::game_shader_failures`]): told
@@ -1018,6 +1045,12 @@ pub struct Moonglow {
     pub(crate) nui_widened: HashMap<ResKey, (egui::Rect, egui::Rect, Option<egui::Pos2>)>,
     /// The Save Script As window: the script and the new name.
     pub(crate) script_save_as: Option<(ResKey, String)>,
+    /// The conversation Save Conversation As is asking a name for, and
+    /// the name typed.
+    pub(crate) dialog_save_as: Option<(ResKey, String)>,
+    /// The conversations saved under another name, for Undo and Redo to
+    /// move their editors.
+    pub(crate) dialog_saves: Vec<dialog_view::SavedAs>,
     /// The New Script window's name.
     pub new_script: Option<String>,
     pub script_wizard: Option<script_wizard::ScriptWizard>,
@@ -1370,10 +1403,16 @@ pub struct Moonglow {
     pub area_stats: Option<mg_core::ResRef>,
     /// The Resize Area window, while it is open.
     pub resize_area: Option<area_reshape::ResizeDraft>,
+    /// The steps of Resize Area that moved an area's tiles (rows and
+    /// columns at the south or west): step, area and how far, which the
+    /// view's camera follows on Undo and Redo.
+    pub(crate) resize_steps: Vec<(u64, mg_core::ResRef, [f32; 2])>,
     /// The Rotate Area window, while it is open.
     pub rotate_area: Option<area_reshape::RotateDraft>,
     /// The Shift Height window, while it is open.
     pub shift_height: Option<area_reshape::ShiftDraft>,
+    /// The Flatten Tiles window, while it is open.
+    pub flatten: Option<tile_heights::FlattenDraft>,
     /// The Change Tileset window, while it is open.
     pub change_tileset: Option<area_reshape::TilesetDraft>,
     /// What to open after the Area Wizard's area is made: the viewer, its
@@ -1381,6 +1420,8 @@ pub struct Moonglow {
     pub after_new_area: (bool, bool),
     /// Tiles copied in an area viewer.
     pub tile_clip: Option<tile_select::TileClip>,
+    /// Fill Tiles' preview, while its menu item is under the pointer.
+    pub fill_preview: tile_fill::FillPreview,
     /// The area views' placeable brush is on (their tool shelf's Paint): the
     /// placeables chosen in the palette are painted, not placed one a click.
     pub paint: bool,
@@ -1791,6 +1832,14 @@ pub struct Moonglow {
     /// Whether the pointer was over an area's view when one was last
     /// drawn: F10 is Select Tiles there, not the menus'.
     pub(crate) area_hovered: bool,
+    /// The area whose view shows the first-run card now (the toolbar
+    /// rework's TB-8: Help › Area View Tour, or the first area opened),
+    /// until its Got It.
+    pub area_tour: Option<mg_core::ResRef>,
+    /// The first-run card shows by itself the first time an area opens
+    /// (`Settings::area_tour_seen`): the desktop app's (off by default,
+    /// so that tests and tools that make a window see none).
+    pub first_run_cards: bool,
     /// Where each open tool window was seen last (see [`Place`]).
     tab_places: HashMap<Tab, Place>,
     /// Each pane's tabs in their order, as this frame began (the dock is
@@ -1987,6 +2036,7 @@ impl Moonglow {
             game,
             ws: None,
             dock: DockState::new(vec![Tab::Welcome]),
+            desktop: Default::default(),
             log,
             shader_failures_told: Vec::new(),
             actions: Vec::new(),
@@ -2041,6 +2091,8 @@ impl Moonglow {
             nui_checks_forward: Vec::new(),
             nui_widened: HashMap::new(),
             script_save_as: None,
+            dialog_save_as: None,
+            dialog_saves: Vec::new(),
             script_picker: None,
             script_names: None,
             untitled: HashMap::new(),
@@ -2206,6 +2258,7 @@ impl Moonglow {
             object_clip: None,
             item_clip: Vec::new(),
             tile_clip: None,
+            fill_preview: Default::default(),
             after_new_area: (false, false),
             tile_props: None,
             tile_mode_areas: Default::default(),
@@ -2224,8 +2277,10 @@ impl Moonglow {
             levelup: None,
             creature_wizard: None,
             resize_area: None,
+            resize_steps: Vec::new(),
             rotate_area: None,
             shift_height: None,
+            flatten: None,
             change_tileset: None,
             palette: Default::default(),
             hak_report: None,
@@ -2310,6 +2365,8 @@ impl Moonglow {
             menu_open: None,
             menu_alt_spoiled: false,
             area_hovered: false,
+            area_tour: None,
+            first_run_cards: false,
             tab_places: HashMap::new(),
             panes_tabs: Vec::new(),
             window_tabs_maximized: HashMap::new(),
@@ -2491,6 +2548,7 @@ impl Moonglow {
         // (A text field's right-click menu: what its row asked, sent to
         // the field as its keys send it, and its keys, before anything
         // reads the events.)
+        self.desktop_input(ui);
         widgets::text_menus_begin(ui.ctx());
         // (Tab is a 2DA grid's with its keys, before any control can take
         // it: M4's U16.)
@@ -2771,6 +2829,7 @@ impl Moonglow {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         self.poll_job(ui.ctx());
+        self.gallery_textures.poll();
         self.make_waiting_game_changes(ui.ctx());
         updates::frame(self, ui.ctx());
         self.next_plugin_event();
@@ -2919,6 +2978,8 @@ impl Moonglow {
                 self.restore_window(path.surface);
             }
             tabs::prepare(self, ui.ctx());
+            self.desktop_frame(ui.ctx());
+            self.update_area_target();
             self.keys_tab = self.front_tab().or_else(|| self.active_editor().cloned());
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
             // A window's frame without a margin: egui_dock makes a collapsed
@@ -3027,18 +3088,13 @@ impl Moonglow {
         blueprint_wizard::ui(self, ui);
         transfer::ui(self, ui);
         dialog_export::ask_window(self, ui.ctx());
-        widgets::ui(self, ui);
-        script_view::windows(self, ui);
-        nui_view::windows(self, ui);
-        dialog_view::windows(self, ui);
-        dialog_view::test_window(self, ui);
+        if !self.desktop.dialogs_drawn {
+            self.editor_dialogs(ui);
+        }
         script_wizard::window(self, ui);
-        area_tools::windows(self, ui);
-        bake_view::save_window(self, ui.ctx());
         shell::draw_late(self, ui);
         // (A Bottom Dock panel drawn before what it shows changed.)
         shell::follow_bottom(self, ui.ctx());
-        area_reshape::windows(self, ui.ctx());
         build_view::window(self, ui.ctx());
         store_wizard::window(self, ui.ctx());
         store_wizard::popup_window(self, ui.ctx());
@@ -3059,12 +3115,14 @@ impl Moonglow {
         palette_categories::new_window(self, ui.ctx());
         bulk::update_window(self, ui.ctx());
         palette_delete::window(self, ui.ctx());
-        side_doc::closing_window(self, ui.ctx());
+        if !self.desktop.closing_drawn {
+            if !self.side_closing.is_empty() && self.has_desktop() && !ui.input(|i| i.focused) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            side_doc::closing_window(self, ui.ctx());
+        }
         table_view::open_table_ui(self, ui.ctx());
-        hak_view::adding_window(self, ui.ctx());
-        model_view::export_window(self, ui.ctx());
-        module_props::attach_window(self, ui.ctx());
-        talk_typed::window(self, ui.ctx());
         nwsync_view::window(self, ui.ctx());
         nwsync_content_view::window(self, ui.ctx());
         levelup_view::window(self, ui.ctx());
@@ -3073,7 +3131,6 @@ impl Moonglow {
         plugins::project_window(self, ui.ctx());
         plugins::settings_window(self, ui.ctx());
         plugins::remove_window(self, ui.ctx());
-        tileset_view::windows(self, ui.ctx());
         jobs::window(self, ui.ctx());
         // (What the Status Bar shows, made once a frame after the editor area
         // and all dialog windows have drawn so dialog closing does not lag by
@@ -3124,6 +3181,11 @@ impl Moonglow {
         // them this frame: set now, on the lines they were made on.)
         dialog_view::flush_panels(self);
         if !self.actions.is_empty() || !self.closing_cancels.is_empty() {
+            // A command from the main menu can precede the losing
+            // field's commit in a child drawn later in this pass.
+            if self.has_desktop() && self.actions.iter().any(desktop::project_action) {
+                self.actions.sort_by_key(desktop::project_action);
+            }
             self.run_actions();
             // Show the result now, not at the next input event.
             ui.ctx().request_repaint();
@@ -3134,6 +3196,24 @@ impl Moonglow {
         widgets::text_menus_end(ui.ctx());
         widgets::dialogs_end(ui.ctx());
         self.focus_was = ui.ctx().memory(|m| m.focused());
+    }
+
+    // Editor-local windows share the launching viewport. Project prompts
+    // and the job queue stay on the main window.
+    fn editor_dialogs(&mut self, ui: &mut egui::Ui) {
+        widgets::ui(self, ui);
+        script_view::windows(self, ui);
+        nui_view::windows(self, ui);
+        dialog_view::windows(self, ui);
+        dialog_view::test_window(self, ui);
+        area_tools::windows(self, ui);
+        bake_view::save_window(self, ui.ctx());
+        area_reshape::windows(self, ui.ctx());
+        hak_view::adding_window(self, ui.ctx());
+        model_view::export_window(self, ui.ctx());
+        module_props::attach_window(self, ui.ctx());
+        talk_typed::window(self, ui.ctx());
+        tileset_view::windows(self, ui.ctx());
     }
 
     /// The debug log's start of a frame: once, the settings and the
@@ -3546,6 +3626,9 @@ impl Moonglow {
         self.tab_places.retain(|t, _| open.contains(t));
         // (Not while one is dragged, or made to fill the pane.)
         for tab in open {
+            if self.desktop_of(&tab).is_some() {
+                continue;
+            }
             let Some(now) = self.place_of(&tab) else { continue };
             let before = self.tab_places.insert(tab.clone(), now);
             if before.is_some_and(|b| b != now) && !self.maximized.contains_key(&tab) {
@@ -3641,6 +3724,12 @@ impl Moonglow {
     /// is drawn: a tab brought to the front is the active editor from the
     /// next frame.
     pub fn active_editor(&self) -> Option<&Tab> {
+        // A native area still owns the main Palette and Outliner. Its
+        // Properties stay in the native host. Other editors bring their
+        // own panes without replacing the editor behind the main docks.
+        if let Some(area) = self.desktop_area() {
+            return Some(area);
+        }
         let main = egui_dock::SurfaceIndex::main();
         let focused = (self.dock.main_surface().focused_leaf())
             .map(|node| egui_dock::NodePath { surface: main, node })
@@ -4003,6 +4092,7 @@ impl Moonglow {
     /// widths, the Bottom Dock closed, its first height kept for when it
     /// is opened.
     pub(crate) fn reset_layout(&mut self, ctx: &egui::Context) {
+        self.bring_back(ctx);
         for id in ["tree", "log", shell::RIGHT_DOCK_ID, shell::MODULE_PANEL_ID] {
             let id = panel_id(ctx, id);
             ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
@@ -4081,6 +4171,13 @@ impl Moonglow {
         if *tab == Tab::Plugins {
             self.plugins.install_note = None;
         }
+        // (Edit Areas Together's tab closed by its close button or menu:
+        // the tool closes, as its Close does, and is not reopened by
+        // Reopen Closed Tab without its state. BR89.)
+        if *tab == Tab::AreasTogether {
+            crate::tool_sections::close(self, crate::shell::Panel::AreasTogether);
+            return;
+        }
         if side_doc::is_side(tab) || matches!(tab, Tab::Options) {
             return;
         }
@@ -4128,7 +4225,7 @@ impl Moonglow {
     pub(crate) fn front_window_tab(&self) -> Option<Tab> {
         let tab = self.front_tab()?;
         let path = self.dock.find_tab(&tab)?;
-        (!path.surface.is_main()).then_some(tab)
+        (!path.surface.is_main() && self.desktop_of(&tab).is_none()).then_some(tab)
     }
 
     /// Next Tab and Previous Tab: the pane's next tab brought to the
@@ -4284,6 +4381,19 @@ impl Moonglow {
             ctx.memory_mut(|m| m.surrender_focus(focused));
         }
         // (A talk table's lines: the tab's, M4's U17.)
+        if self.has_desktop() {
+            let target = match next {
+                Keys::Tree | Keys::Outliner | Keys::Palette | Keys::Log => {
+                    Some(egui::ViewportId::ROOT)
+                }
+                _ => self.front_tab().and_then(|t| self.desktop_of(&t)),
+            };
+            if let Some(id) = target
+                && id != ctx.viewport_id()
+            {
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
+        }
         if next == Keys::Talk
             && let Some(which) =
                 self.tabs_recent.first().and_then(|t| talk_view::Which::of(self, t))
@@ -4454,7 +4564,7 @@ impl Moonglow {
     /// editor area (GitHub issues 11 and 20's last part, settled by the
     /// editor groups of M3's T9: the boards' editor area holds editors
     /// alone, the placeholder only where it has none).
-    fn keep_middle(&mut self) {
+    pub(crate) fn keep_middle(&mut self) {
         if self.ws.is_none() {
             return;
         }
@@ -4818,6 +4928,10 @@ impl Moonglow {
     /// The window `surface` shown again where it was, in front, with the
     /// keys (its chip's click, a resource of it opened again).
     pub(crate) fn restore_window(&mut self, surface: egui_dock::SurfaceIndex) {
+        if let Some(id) = desktop::host(&self.dock, surface) {
+            self.desktop.focus = Some(id);
+            return;
+        }
         let Some(state) = self.dock.get_window_state_mut(surface) else { return };
         if !state.hidden() {
             return;
@@ -4853,7 +4967,11 @@ impl Moonglow {
         let mut out: Vec<(egui_dock::SurfaceIndex, Tab, egui::Rect)> = Vec::new();
         for (path, leaf) in self.dock.iter_leaves() {
             let Some(tab) = leaf.tabs.first() else { continue };
-            if path.surface.is_main() || !leaf.rect.is_positive() || !leaf.rect.is_finite() {
+            if path.surface.is_main()
+                || self.desktop_of(tab).is_some()
+                || !leaf.rect.is_positive()
+                || !leaf.rect.is_finite()
+            {
                 continue;
             }
             match out.iter_mut().find(|(s, ..)| *s == path.surface) {
@@ -5855,6 +5973,7 @@ impl Moonglow {
         self.resize_area = None;
         self.rotate_area = None;
         self.shift_height = None;
+        self.flatten = None;
         self.change_tileset = None;
         self.adjust = None;
         self.light_draft = None;
@@ -5868,6 +5987,8 @@ impl Moonglow {
         self.new_dialog_for = None;
         self.new_script = None;
         self.script_save_as = None;
+        self.dialog_save_as = None;
+        self.dialog_saves.clear();
         self.update_draft = None;
         self.palette_delete = None;
         self.delete_found = None;
@@ -6448,6 +6569,13 @@ impl Moonglow {
                 draft.project_commands = project_commands::key_rows(self);
                 self.options = Some(draft);
             }
+            Action::OptionsDialogAt(page, section) => {
+                self.run_matched(Action::OptionsDialog);
+                if let Some(draft) = &mut self.options {
+                    draft.page = page;
+                    draft.scroll_to = Some(section);
+                }
+            }
             Action::ApplyOptions(draft) => {
                 self.apply_options(*draft);
                 // (The Viewer looked for again, with the path OK set.)
@@ -6465,6 +6593,26 @@ impl Moonglow {
             Action::Claim(area) => claims::claim(self, area, false),
             Action::ReleaseClaim(area) => claims::claim(self, area, true),
             Action::ProjectCommand(name) => project_commands::run(self, &name),
+            Action::SaveAsFolderDialog => {
+                if self.ws.is_none() || self.refuse_save_under_hak() {
+                    return;
+                }
+                let start = self
+                    .module_path()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+                    .or_else(|| self.install.as_ref()?.user_folder("modules"));
+                if let Some(dir) = self.dialogs.pick_folder("Save As Folder", start.as_deref()) {
+                    let location = ModuleLocation::Folder(dir);
+                    // Saving in place must still ask about other builders' claims.
+                    if self.ws.as_ref().and_then(|ws| ws.module.location.as_ref())
+                        == Some(&location)
+                    {
+                        self.run_now(Action::Save);
+                    } else {
+                        self.run_now(Action::SaveAt(location));
+                    }
+                }
+            }
             Action::SaveAsDialog => {
                 // A new module is offered as <name>.mod in the modules folder.
                 let suggested = self.module_path().or_else(|| {
@@ -6498,6 +6646,21 @@ impl Moonglow {
                 if !self.refuse_save_under_hak()
                     && !plugin_events::hold_save(self, Action::SaveAt(loc.clone()))
                 {
+                    // Check after a plugin's Save Anyway, before committing any
+                    // pending edits or writing side files. A folder picker has
+                    // no overwrite prompt, even for the companion archive.
+                    if let ModuleLocation::Folder(dir) = &loc
+                        && let Some(ws) = &self.ws
+                        && ws.module.location.as_ref() != Some(&loc)
+                        && let Err(e) = mg_module::folder::check_new_destination(
+                            dir,
+                            !self.settings.no_mod_beside_folder,
+                            !self.settings.no_backups,
+                        )
+                    {
+                        self.log.error(format!("Cannot save to {}: {e}", dir.display()));
+                        return;
+                    }
                     self.save(Some(loc));
                 }
             }
@@ -6544,6 +6707,9 @@ impl Moonglow {
                     Ok(Some(label)) => {
                         talk_typed::stepped(self, action == Action::Redo, depth);
                         blueprint::follow::retarget(self, followed);
+                        if let Some(step) = step {
+                            dialog_view::save_as_stepped(self, step, redo);
+                        }
                         // (A script's editor reads its text again where
                         // the step changed it; one with unsaved text
                         // keeps it, as it does when its file changes.)
@@ -6553,6 +6719,7 @@ impl Moonglow {
                         // made as it.)
                         self.plugin_haks_follow(step, redo);
                         bake_view::follow(self, step, redo);
+                        area_reshape::follow(self, step, redo);
                         self.fixes_follow(step, redo);
                         self.sync_haks();
                         self.follow_module_sets();
@@ -6640,6 +6807,7 @@ impl Moonglow {
                 // when the module opened) moves to a window of its own
                 // rather than come to the front over the area.
                 if !tab.docks()
+                    && self.desktop_of(&tab).is_none()
                     && matches!(self.place_for(&tab), Some(Place::Window | Place::Split(..)))
                     && let Some(path) = self.dock.find_tab(&tab)
                     && let Ok(leaf) = self
@@ -6686,6 +6854,7 @@ impl Moonglow {
                             .and_then(|kind| {
                                 self.dock.iter_leaves().find(|(p, leaf)| {
                                     !p.surface.is_main()
+                                        && desktop::host(&self.dock, p.surface).is_none()
                                         && leaf.tabs.iter().any(|t| t.gathers() == Some(kind))
                                 })
                             })
@@ -6733,7 +6902,7 @@ impl Moonglow {
                         self.restore_window(path.surface);
                     }
                     let _ = self.dock.set_active_tab(path);
-                    if path.surface.is_main() {
+                    if path.surface.is_main() || self.desktop_of(&tab).is_some() {
                         let (surface, node) = (path.surface, path.node);
                         self.dock
                             .set_focused_node_and_surface(egui_dock::NodePath { surface, node });
@@ -7161,6 +7330,7 @@ impl Moonglow {
         let module_saved = result.is_ok();
         match result {
             Ok(()) => {
+                self.properties_changed.values_mut().for_each(|c| c.saved = true);
                 let path = self.module_path().unwrap_or_default();
                 self.log.info(format!("Saved {}", path.display()));
                 self.settings.remember_saved(&path);
@@ -7302,7 +7472,12 @@ impl Moonglow {
             }
         }
         let Some(project) = ws.module.project.as_mut() else { return };
-        for w in std::mem::take(&mut project.warnings) {
+        // (The left-out files are counted there, and listed in Problems.)
+        let left_out = project.left_out_lines();
+        for mut w in std::mem::take(&mut project.warnings) {
+            if left_out.contains(&w) {
+                w = format!("{w} Problems ({}) shows which.", problems::NASHER);
+            }
             self.log.warn(w);
         }
     }
@@ -7316,7 +7491,11 @@ impl Moonglow {
         };
         match project.take_in_left_out() {
             Ok(Some(line)) => {
-                self.log.info(format!("nasher.cfg: added {line}"));
+                let said = match line.matches("include = ").count() {
+                    1 => line,
+                    n => format!("{n} include lines"),
+                };
+                self.log.info(format!("nasher.cfg: added {said}"));
                 self.reload_project_files();
             }
             Ok(None) => self.log.info("The project's include leaves no file out"),
@@ -8151,6 +8330,12 @@ impl Moonglow {
     #[doc(hidden)]
     pub fn areas_held_for_tests(&self) -> bool {
         self.areas_held
+    }
+
+    /// The Outliner's keys' cursor, as words: for the tests.
+    #[doc(hidden)]
+    pub fn outliner_cursor_for_test(&self) -> Option<String> {
+        self.outliner.cursor.as_ref().map(|c| format!("{c:?}"))
     }
 
     /// The area views held while a command had the haks closed

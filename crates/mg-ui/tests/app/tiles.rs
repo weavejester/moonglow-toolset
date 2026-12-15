@@ -675,7 +675,7 @@ fn area_viewer_paints_terrain() {
     assert!(!refused.0.is_empty());
 
     // The Eraser on the road's middle tile takes the road away.
-    h.get_by_label("Eraser").click();
+    beside_header(&h, "Eraser").click();
     h.run_steps(2);
     click(&mut h, Vec3::new(15.0, 5.0, 0.0));
     let l = lattice(&mut h);
@@ -1763,7 +1763,7 @@ fn cursors_that_only_choose_tiles_again_are_blue() {
     assert_eq!(colors(&h), [CYCLE]);
     // The Eraser erases, and with Shift steps the tile through those that
     // fit: blue then.
-    h.get_by_label("Eraser").click();
+    beside_header(&h, "Eraser").click();
     h.run_steps(2);
     h.hover_at(at);
     h.run_steps(3);
@@ -1963,7 +1963,7 @@ fn the_eraser_erases_every_tile_it_is_dragged_across() {
     assert!(road(&roads, 0) && road(&roads, 2), "two roads drawn");
 
     // One Eraser drag down across both: each is erased.
-    h.get_by_label("Eraser").click();
+    beside_header(&h, "Eraser").click();
     h.run_steps(2);
     let path: Vec<Vec3> =
         [5.0, 10.0, 15.0, 20.0, 25.0].iter().map(|&y| Vec3::new(15.0, y, 0.0)).collect();
@@ -2158,6 +2158,7 @@ fn a_right_click_on_a_tile_opens_its_menu_without_select_tiles() {
             "Previous Tile Appearance",
             "Rotate Tile",
             "Shift Height…",
+            "Flatten Tiles…",
             "Paste Ctrl+V",
             "Add Light Here",
             "Set Start Location Here",
@@ -2200,6 +2201,7 @@ fn a_right_click_on_a_tile_opens_its_menu_without_select_tiles() {
             "Previous Tile Appearance",
             "Rotate Tile",
             "Shift Height…",
+            "Flatten Tiles…",
             "Show Another Tile…",
             "Tile Properties"
         ]
@@ -2692,7 +2694,7 @@ fn refine_eraser_and_the_tile_tools_keys_act_on_the_selected_tiles() {
         let g = grid(h);
         [(1, 1), (2, 1), (1, 2), (2, 2)].iter().all(|&(x, y)| !index.is_grouped(g.tile(x, y).tile))
     };
-    h.get_by_label("Eraser").click();
+    beside_header(&h, "Eraser").click();
     h.run_steps(3);
     assert!(erased(&mut h), "the barn gone whole");
     assert_eq!(undo_label(&h).as_deref(), Some("Delete tiles"));
@@ -2748,7 +2750,7 @@ fn the_eraser_s_key_chooses_the_palette_s_eraser() {
     palette_type(&mut h, "Tiles");
     h.run_steps(2);
     let name = brush.label.to_string();
-    let row = h.get_by_label(&name);
+    let row = beside_header(&h, &name);
     let chosen = Some(egui::accesskit::Toggled::True);
     assert_eq!(row.accesskit_node().toggled(), chosen, "its row shows it chosen");
 }
@@ -4887,12 +4889,29 @@ fn a_tile_s_textures_show_where_the_tile_is_looked_at() {
     assert!(h.query_all_by_label(&first).next().is_some(), "{first} shown");
     assert!(h.query_all_by_label_contains("diffuse of ").next().is_some(), "its uses");
     // A texture's menu: what it opens (its materials, its TXI, the Viewer),
-    // then Copy Name.
+    // then Copy Name and Copy All Names.
     h.query_all_by_label(&first).last().unwrap().click_secondary();
     h.run_steps(3);
-    let items = menu_items(&h, "Copy Name");
-    assert_eq!(items, [format!("View {}.txi", first), "Copy Name".to_string()]);
-    h.key_press(egui::Key::Escape);
+    let items = menu_items(&h, "Copy All Names");
+    assert_eq!(items, [format!("View {}.txi", first), "Copy Name".into(), "Copy All Names".into()]);
+    // Copy All Names: every texture listed, one to a line.
+    h.get_all_by_label("Copy All Names").next_back().unwrap().click();
+    h.step();
+    let copied: Vec<String> = (h.output().platform_output.commands.iter())
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    // (The model's own, and the area's environment map the list adds.)
+    let [copied] = &copied[..] else { panic!("one copy: {copied:?}") };
+    let lines: Vec<&str> = copied.lines().collect();
+    for name in listed("ttr01_b01_01") {
+        assert!(lines.contains(&name.as_str()), "{name} copied: {lines:?}");
+    }
+    for line in &lines {
+        assert!(h.query_all_by_label(line).next().is_some(), "{line} is a row shown");
+    }
     h.run();
     // A variant put in: the textures its model draws.
     let props = h.state().tile_props.clone().unwrap();

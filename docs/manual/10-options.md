@@ -3,7 +3,14 @@ type: Manual Page
 title: Options
 description: The Options tab page by page (folders and the NWSync upload command, area, general with Open editors (as tabs or as floating windows), the theme, the graphics backend, script editor with its tips over names, conversation editor, sounds, verify, language, keyboard, updates with installing them automatically and pre-releases), theme files, and where the settings are kept.
 tags: [manual, options]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T10:11:00Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-13T15:52:55Z }
+status: stable
+stale_after: 2027-03-13T00:00:00Z
+sources:
+  - id: area-options
+    resource: "crates/mg-ui/src/options.rs, OptionsPage::Area"
+  - id: animation-focus
+    resource: "crates/mg-ui/src/area_view.rs, animates_now, and crates/mg-ui/src/model_view.rs"
 ---
 
 # Options
@@ -259,12 +266,11 @@ unsaved work. Then it opens the module again from its file.
   test area at 3440×1400, 8× held 110 MB more than 4× (397 MB allocated
   against 287, and Off 178). It took about a millisecond more of the GPU
   a frame (5.4 ms against 4.3, seen close).
-- **Keep animating behind other windows** (off by default): the area
-  views and the model viewer continue to play their animations while
-  another program's window has the focus. This is for watching an area
-  on one screen while you work in another program. If the option is off,
-  they hold still until Moonglow's window has the focus again, which
-  spares the GPU.
+- **Keep animating behind other windows** lets an area or model keep
+  playing while you work in another program or another
+  [Moonglow desktop window](02-main-window.md#moving-an-editor-to-another-monitor).
+  By default, animations pause when their window loses focus. This
+  reduces GPU use.
 
 ### Editing
 
@@ -278,6 +284,10 @@ unsaved work. Then it opens the module again from its file.
   the feature shows except this option. A project's `moonglow.toml` can
   set it for the team (`[lights] generated`). The project's setting wins
   over this option.
+- **Allow dragging outside area** is off by default. Turn it on to drag
+  existing placeables beyond the last tile. Select only placeables.
+  New objects and pasted copies still go inside the area.
+  See [Dragging outside the area](04-areas.md#dragging-outside-the-area).
 - **Allow editing tiles of groups and features** (off by default): this
   is Moonglow's own option. If it is off, a group or feature (a barn, a
   gate, a statue) is one thing:
@@ -296,21 +306,21 @@ unsaved work. Then it opens the module again from its file.
 
 ### Header
 
-This group of options sets which controls the area's header shows: on its row, in
-its popovers, and in the wide row where they unfold. It has a check box
-for each control. All of them are shown at first. Some controls have
-these names on the page:
+This group of options sets which controls the area's header shows: on
+its row, in its popovers, and in the wide row where they unfold. It also
+sets which tools the tool shelf shows, and which buttons are under the
+compass. It has a check box for each control, under headings in the
+order of the row: Tools, Placing, Show, View, Lighting, Overlays, Audio,
+Area, and Camera. All of them are shown at first. Each control has the
+same name here as on the header and in its tip. **Walkmesh** hides both
+walkmeshes.
 
-- the objects' filters, as **Show Creatures**…;
-- the switch that plays placed sounds, as **Play Sounds**;
-- both walkmeshes, as **Walkmesh…**;
-- **Select Tiles** and **Paint**, which are on the view's tool shelf;
-- **Reorient Camera** and **Go to Start Location**, which are the
-  buttons under its compass.
-
-**Show All** puts back every control. A right-click anywhere on the
-header opens the same list. This group of options is Moonglow's own (see
-[Areas](04-areas.md#the-header)).
+**Show Every Control** puts back every control. To hide one control,
+you can also right-click it and choose **Hide**. **Customize Header…**
+on that menu opens this group of options. A hidden control is still a
+command: its key and Quick Open still work. This group of options is
+Moonglow's own (see [The header's
+menus](04-areas.md#the-headers-menus)).
 
 ## General
 
@@ -545,8 +555,8 @@ window:
   size that Ctrl with + and - made before 5.2, without this setting,
   becomes its nearest size here the first time 5.2 starts.
 - **Theme**: the colors of the interface. The list shows **Dark** (the
-  default), **Light** (light gray panels and bars, dark text, the same
-  blue for what is chosen), and then each theme file in the themes
+  default), **Light** (white panels and fields on a light gray
+  ground, dark text, the same blue for what is chosen), and then each theme file in the themes
   folder, by its name (see [Theme Files](#theme-files)). The theme
   changes when OK closes Options, in every window, as Interface size
   does. Cancel leaves it as it was. What a 3D view, a model preview, or a
@@ -564,7 +574,7 @@ window:
     not checked, because it must be faint. If the file does not read,
     Options tells you why, with the line.
   - **Save Theme As…** writes the theme in use (Dark, Light, or a theme
-    file) to a new file, with all 89 colors. The file has the name that
+    file) to a new file, with all 90 colors. The file has the name that
     you give it. Use it as a start for a theme of your own.
   - **Open Themes Folder** opens the themes folder in your file manager.
     Moonglow makes the folder if it is not there.
@@ -616,7 +626,9 @@ window:
   here, even if the check finds it drawing nothing. A notice under the
   Top Bar then says so, and offers the other backend. OpenGL is not
   offered. Moonglow draws with OpenGL only where nothing else is there:
-  with one sample a pixel, and no anti-aliasing. The choice takes effect
+  with one sample a pixel, and no anti-aliasing. It starts OpenGL's
+  driver only then, and a backend chosen here is the only one it starts.
+  The choice takes effect
   the next time Moonglow starts, and the page says what this run draws
   with. If a backend has no adapter on this machine, Moonglow falls back
   to Automatic, and the log says so. The `WGPU_BACKEND` environment
@@ -1112,11 +1124,11 @@ pc = "#7fc8ff"
 ```
 
 - **`base`** is necessary. A theme file changes only one theme.
-- **`[colors]`** sets any of the 89 colors of the interface, by the
+- **`[colors]`** sets any of the 90 colors of the interface, by the
   name of each. Write each color as `"#rrggbb"`, or as `"#rrggbbaa"`
   with an opacity. A color that the file does not set keeps the color
   of the base theme. To see all the names, choose a theme and click
-  **Save Theme As…**. The file that it writes has all 89 names. Some names:
+  **Save Theme As…**. The file that it writes has all 90 names. Some names:
   `base` (behind the docks), `panel` (the panels and windows), `bar`
   (the bars and tab bars), `raised` (buttons), `inset` (text fields),
   `text`, `text-2`, `text-3` (strong to weak text), `accent` (lines

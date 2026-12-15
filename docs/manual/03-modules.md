@@ -3,7 +3,12 @@ type: Manual Page
 title: Modules
 description: Modules - opening and saving, where things are used and renaming, find and replace, advanced search, nasher projects, merging in git (mg merge-gff as the merge driver), the project file (moonglow.toml) and its field names ([fields.<type>]), your builder code, described variables (variables.toml, and their fields on the Project Variables page), claimed and protected areas (the claims table), the project's commands (File › Project, update and submit, one run as the module opens), recovering unsaved work, Module Properties, haks and talk tables, the hak editor, the 2DA editor, import and export.
 tags: [manual, modules, haks, nasher]
-generated: { by: claude-code/claude-sonnet-5-5, at: 2026-12-08T21:29:38Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-14T11:57:57Z }
+sources:
+  - id: folder-save
+    resource: "crates/mg-ui/src/lib.rs, Action::SaveAsFolderDialog and Action::SaveAt"
+  - id: folder-destination
+    resource: "crates/mg-module/src/folder.rs, check_new_destination"
 ---
 
 # Modules
@@ -139,11 +144,22 @@ The sections below tell how to open and save a module.
   that it leaves the folder beside the `.mod` as it is.
 - **File › Save** (Ctrl+S) writes the module where it came from, as an
   archive or as a folder.
-  - **Save As…** writes the module as a `.mod` in another place. If you
-    give a name with no extension, it writes a module folder.
-  - Moonglow does not save into a folder that holds resources that are
-    not the module's, and it deletes nothing in that folder. Choose an
-    empty folder or the module's own folder.
+  - **File › Save As Folder…** saves the module as loose files, even
+    straight from the New Module wizard. Create a folder in the picker
+    or select an empty one. A name such as `Castle.v2` works. The folder
+    becomes the open module, and Ctrl+S saves there from then on.
+  - **Save As…** writes a `.mod` in another place. A name without an
+    extension still saves a folder if the file picker accepts it. Some
+    systems add `.mod` automatically.
+  - Both **Save As Folder…** and **Save As…** with no extension require a
+    new or empty folder for a copy. By default, saving `Castle.v2/` also
+    writes `Castle.v2.mod` beside it. Moonglow stops before saving the copy
+    if the archive, its temporary file or a backup it would use already
+    exists. Choose another folder name or turn off **Write a .mod beside
+    a module folder on save** in **Tools › Options › General**.
+  - These checks apply to copies. **Save** updates the open folder and
+    its companion archive as usual when that option is on. Choosing the
+    open folder in **Save As Folder…** works like **Save**.
   - For a new module, Moonglow offers `<name>.mod` in the user folder's
     `modules` folder. The game (and Test Module) finds it there.
 - **A `.mod` that another program saves while the module is open** (for
@@ -593,21 +609,50 @@ into it directly. You do not unpack or pack between the toolset and git.
   that file, and the project would not read it back when you open the
   project again. Add the file's extension to the include (for example, a
   NUI window's `jui` and `txt`).
-- **Moonglow names the files that the include leaves out.** When you open
-  a project, and when a file is moved to a folder that the include does
-  not look in, the log lists these files. They are the files in the
-  source folders that Moonglow would read and that the include leaves
-  out. An example is a NUI window's `.txt` only beside its `.jui`.
-  Moonglow does not touch what an `exclude` leaves out.
-  - **Build › Add Left-Out Files to
-    nasher.cfg** adds a line for their kinds beside the include that they
-    lie under (`include = "src/**/*.{jui,txt}"`). Then Moonglow reads the
+- **Moonglow tells you about the files that the include leaves out.**
+  These are the files in the source folders that Moonglow would read,
+  that the edited target's include leaves out, and that no other target
+  of `nasher.cfg` packs. An example is a NUI window's `.txt` only beside
+  its `.jui`. When you open a project, and when a file is moved to a
+  folder that the include does not look in, the log counts these files by
+  type. **Problems** lists each of them under **nasher Sources**.
+- **Files that another target packs** are not listed. You can keep a
+  hak's files beside the module's scripts. The module's own kinds are the
+  exception, so that a NUI window moved out of the module's sources does
+  not go unnoticed. These kinds are `jui`, its `txt`, `nss`, `ncs`, the
+  files that nasher keeps as JSON, and `2da` if the module target packs
+  2DAs. If only another target packs such a file, the log and **Problems**
+  say which target.
+  - **Add Left-Out Files** (the button beside **nasher Sources** in
+    Problems, or **Build › Add Left-Out Files to nasher.cfg**) adds an
+    `include` line for the files' kinds beside the include that they lie
+    under (`include = "src/**/*.{jui,txt}"`). Then Moonglow reads the
     files, and nasher packs them from then on too.
+  - It never takes in a file that another target packs. Where one line
+    would, it adds a line for each folder, or for each file.
   - The line goes into the sources of the target that you edit. If that
     target has no includes of its own, it goes into the package's
     sources.
-  - If the line would not take the files in, Moonglow writes nothing, and
-    the log says so.
+  - If no line would take the files in, Moonglow writes nothing, and the
+    log says so.
+- **To quiet files that you leave out on purpose**, add an `exclude` to
+  the sources of the module target:
+
+  ```toml
+  [target]
+  name = "default"
+  file = "mymodule.mod"
+
+    [target.sources]
+    include = "src/**/*.{nss,json}"
+    exclude = "src/art/**"
+  ```
+
+  - Put it in the target's own `[target.sources]`, not in
+    `[package.sources]`. A hak target that has no `exclude` of its own
+    takes the package's, and would then leave those files out of the hak.
+  - A target's own `exclude` replaces the ones that it took from the
+    package or its parent. Write those lines in the target too.
 - **A file that Moonglow cannot read** (for example, JSON broken by a
   merge's conflict markers) stays out of the module, and the log says so.
   The rest of the project opens. Repair or delete the file. A save never
@@ -3308,6 +3353,17 @@ tables:
   **Browse…** there takes a file anywhere else (for example, in an
   `override` or `development` folder). With no module open, Moonglow
   asks for the file at once.
+
+The tab of a table that you edit in a hak names the hak, as the tab of
+a read-only copy names its layer: `appearance.2da from hak:myhak`. For a
+hak that you did not save yet, the tab says `from New hak`. The tooltip
+of the tab says the hak's file: `appearance.2da in the hak myhak.hak`.
+Thus you can tell apart two tables of one name that you edit in two
+haks. If two haks that you edit tables in have one file name (for
+example, `x.hak` in two folders), the tooltip also says the folder of
+the hak. For a hak that you did not save yet, it says `not saved yet`.
+The tab of a table of the module, or of a file, shows the name of the
+table alone.
 
 The table is a grid. As it scrolls, the column names stay at the top,
 and the rows' numbers stay at the left. Over the grid is the editor's

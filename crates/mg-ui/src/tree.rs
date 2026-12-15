@@ -972,6 +972,7 @@ pub(crate) fn contents_ui(
                 header = header.open(Some(true));
             }
             let links = keys.links.as_deref();
+            let (menu, cursor) = (keys.menu, keys.cursor);
             let (clicked, hovered) = (&mut keys.clicked, &mut keys.hovered);
             let (picked, together) = (&mut keys.picked, &mut keys.together);
             let (shown_header, eye) = header.show_eyed(ui, |ui| {
@@ -1070,7 +1071,8 @@ pub(crate) fn contents_ui(
                     if r.hovered() {
                         *hovered = Some(TreeAt::Object(area, *kind, index));
                     }
-                    mg_uikit::context_menu(&r, |ui| {
+                    let keyed = keys_menu(ui, menu, cursor, TreeAt::Object(area, *kind, index));
+                    mg_uikit::context_menu_keyed(&r, keyed, |ui| {
                         use crate::menu::{self, MenuGroup, labels};
                         // (The kinds of those chosen, for the plugins'
                         // commands: its own, or of all chosen.)
@@ -1266,7 +1268,8 @@ fn start_row(
     if keys.cursor == Some(at) && keys.moved {
         bring_into_view(ui, r.rect);
     }
-    mg_uikit::context_menu(&r, |ui| {
+    let keyed = keys_menu(ui, keys.menu, keys.cursor, at);
+    mg_uikit::context_menu_keyed(&r, keyed, |ui| {
         use crate::menu::{self, MenuGroup};
         menu::menu_groups(ui, |ui, group| match group {
             MenuGroup::Open => {
@@ -1343,6 +1346,9 @@ pub(crate) fn object_label(name: &str, tag: &str) -> String {
 pub(crate) struct ContentKeys {
     pub(crate) cursor: Option<TreeAt>,
     pub(crate) moved: bool,
+    /// The list whose keys these are: its cursor row opens its menu by
+    /// the context menu's key (`palette_view::menu_asked`).
+    pub(crate) menu: Option<crate::palette_view::Keys>,
     pub(crate) fold: Option<(TreeAt, bool)>,
     pub(crate) clicked: Option<TreeAt>,
     pub(crate) hovered: Option<TreeAt>,
@@ -1387,6 +1393,17 @@ fn spacing_gap(ui: &Ui) -> f32 {
 /// window F2 opens, Delete's question): what is typed there is the
 /// dialog's alone, its Escape and Enter too, and the tree is as it was
 /// once it closes (its cursor at the same row, the keys still its own).
+/// Whether the row `at` is to open its menu by the context menu's key:
+/// the cursor's row of `list` ([`crate::palette_view::menu_asked`]).
+fn keys_menu(
+    ui: &Ui,
+    list: Option<crate::palette_view::Keys>,
+    cursor: Option<TreeAt>,
+    at: TreeAt,
+) -> bool {
+    cursor == Some(at) && list.is_some_and(|l| crate::palette_view::menu_asked(ui.ctx(), l))
+}
+
 pub(crate) fn keys_free(ui: &Ui) -> bool {
     !ui.ctx().egui_wants_keyboard_input() && !crate::widgets::dialog_open(ui.ctx())
 }
@@ -1632,7 +1649,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         ui.data_mut(|d| d.insert_temp(typed_hidden, alone && typed));
     }
     let late = !alone && ui.data_mut(|d| d.remove_temp(typed_hidden).unwrap_or(false));
-    let fold = fold.or((typed || late).then_some(true));
+    let fold = fold.or(typed.then_some(true));
     // (The tree's whole height, for the Areas group's well: a scroll bar
     // across its foot, there or not, leaves the well's rows as they are.)
     let view = ui.available_height();
@@ -1665,7 +1682,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         // only widening the pane showed long names whole).
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let left = ui.min_rect().left();
-        tree_rows(app, ui, &filter, fold, view);
+        tree_rows(app, ui, &filter, fold, late, view);
         // (Rows out of sight are not laid out: the widest drawn since the
         // filter changed keeps the width scrolled through, which then
         // doesn't change as rows go by.)
@@ -1697,19 +1714,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     // would be over it).
     let seen = rows.inner_rect;
     let foot = ui.data(|d| d.get_temp::<WellFoot>(well_foot()));
-    let foot = match shown_hidden(app, ui) {
-        false => foot,
-        // (With the groups hidden, a bar at the panel's foot, whatever the
-        // areas are: closed, few, none. It is the way back.)
-        true => {
-            let row = mg_uikit::row_height(ui);
-            let y = (seen.top() + (view / row).floor() * row).min(seen.bottom() - 3.0);
-            Some(WellFoot { foot: y, ..foot.unwrap_or_default() })
-        }
-    };
-    if let Some(foot) = foot {
-        well_handle(app, ui, foot, seen, (!filter.is_empty(), view));
-    }
+    well_handle(app, ui, foot, seen, (!filter.is_empty(), view));
     crate::palette_view::keys_outline(ui, rows.inner_rect, crate::palette_view::Keys::Tree);
     let pitch = mg_uikit::row_pitch(ui);
     crate::list_keys::keep_page(ui.ctx(), page_id("module-tree"), rows.inner_rect.height(), pitch);
@@ -1810,8 +1815,7 @@ const WELL_HANDLE_ALONE_TIP: &str = "Drag up or double-click to show the other g
 /// [`WELL_LEAST_ROWS`]), down to the tree's foot (the owner's ruling of
 /// 2026-12-01): taller than the fitted well, the groups under it are
 /// pushed down ([`under_the_well`]), and in the last row
-/// ([`WELL_SNAP_ROWS`]) they are hidden. Opened out it is not dragged: no
-/// resize cursor, not lit. A double click, as that drag,
+/// ([`WELL_SNAP_ROWS`]) they are hidden. A double click, as that drag,
 /// hides the groups under the areas ([`Settings::areas_alone`]),
 /// the handle then a bar at the tree's foot, whose double click shows them
 /// again as they were, and a drag up as far as it is dragged. Its right click has the Areas group's heights and
@@ -1826,7 +1830,7 @@ const WELL_HANDLE_ALONE_TIP: &str = "Drag up or double-click to show the other g
 fn well_handle(
     app: &mut Moonglow,
     ui: &mut Ui,
-    foot: WellFoot,
+    foot: Option<WellFoot>,
     view: egui::Rect,
     (filtered, tree): (bool, f32),
 ) {
@@ -1834,10 +1838,16 @@ fn well_handle(
     let row = mg_uikit::row_height(ui);
     let height = app.settings.areas_height;
     let least = WELL_LEAST_ROWS * row;
-    let given = height != AreasHeight::Fit && foot.content > foot.auto + 0.5;
     let id = egui::Id::unique("tree-well-handle");
-    // (Held, kept whatever the well becomes and wherever its foot goes.)
     let held = ui.ctx().dragged_id() == Some(id) || ui.ctx().drag_stopped_id() == Some(id);
+    // A folded group has no well. Keep the bottom bar alive for the
+    // entire gesture, even after the first move brings the groups back.
+    let folded = foot.is_none();
+    if folded && !alone && !held {
+        return;
+    }
+    let foot = foot.unwrap_or_default();
+    let given = height != AreasHeight::Fit && foot.content > foot.auto + 0.5;
     let fits =
         !held && !alone && !foot.tall && (foot.content <= least + 0.5 || !(foot.scrolls || given));
     if fits {
@@ -1847,7 +1857,16 @@ fn well_handle(
             return;
         }
     }
-    let y = foot.foot;
+    // Two rows above the well for Module Properties and Areas.
+    let y = if alone || folded {
+        let rows = match (alone, height) {
+            (false, AreasHeight::Rows(n)) => f32::from(n),
+            _ => well_room(tree, row),
+        };
+        (view.top() + (rows + 2.0) * row).min(view.bottom() - 3.0)
+    } else {
+        foot.foot
+    };
     if !held && !view.y_range().contains(y) {
         return;
     }
@@ -1857,8 +1876,7 @@ fn well_handle(
     }
     // (A press and a drag alone, never the keyboard's Tab: the docks'
     // seams'.)
-    // (Not dragged opened out, the owner's ruling: there is no well to
-    // size. Nor where what the Filter finds fits.)
+    // A short filtered list still takes a double click.
     let fixed = !alone && fits;
     let sense = match fixed {
         true => egui::Sense::CLICK,
@@ -1883,6 +1901,16 @@ fn well_handle(
     painter.rect_filled(line_at, 0.0, line);
     let pill = egui::Rect::from_center_size(egui::pos2(view.center().x, y), egui::vec2(28.0, 4.0));
     painter.rect_filled(pill, 2.0, grip_color);
+    if folded && r.dragged_by(egui::PointerButton::Primary) {
+        let text = match (alone, height) {
+            (false, AreasHeight::Rows(n)) => format!("Areas: {n} rows"),
+            _ => "Open Out".to_owned(),
+        };
+        let badge = mg_uikit::Badge::new(text).kind(mg_uikit::BadgeKind::Accent).tag();
+        let size = egui::vec2(badge.width(ui), mg_uikit::marks::MARK_HEIGHT);
+        let pos = egui::pos2(view.left() + 6.0, (y - size.y - 4.0).max(view.top()));
+        badge.paint(&painter, &t, egui::Rect::from_min_size(pos, size));
+    }
     let tip = match (alone, height) {
         (true, _) => WELL_HANDLE_ALONE_TIP,
         (false, _) if fits => WELL_HANDLE_FITS_TIP,
@@ -1905,7 +1933,7 @@ fn well_handle(
     // them, as fitted.)
     let most = well_most(tree, row);
     let all = (foot.content / row).ceil().max(WELL_LEAST_ROWS);
-    let short = !alone && !foot.tall && foot.content <= foot.auto + 0.5;
+    let short = !folded && !alone && !foot.tall && foot.content <= foot.auto + 0.5;
     let Some(at) = r.interact_pointer_pos() else { return };
     // (By how far the pointer has gone since it was pressed (not since the
     // drag began, a few points on), from the rows shown then: taken from
@@ -1923,7 +1951,8 @@ fn well_handle(
     let start = ui.ctx().data(|d| d.get_temp::<(f32, f32, AreasHeight, bool)>(taken));
     let Some((from, shown, before, was_alone)) = start else { return };
     let rows = shown + ((at.y - from) / row).round();
-    if r.dragged_by(egui::PointerButton::Primary) {
+    if r.dragged_by(egui::PointerButton::Primary) || r.drag_stopped_by(egui::PointerButton::Primary)
+    {
         // (In a panel too low for the least well, down from where it is.)
         let last = if was_alone { most } else { most.max(WELL_LEAST_ROWS) };
         let hide = rows > last;
@@ -2592,12 +2621,24 @@ fn past_deleted_resource(was: &[ResKey], now: &[ResKey], gone: ResKey) -> Option
     next.or_else(|| was[..at].iter().rev().find(|k| still.contains(k))).copied()
 }
 
-fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool>, view: f32) {
+fn tree_rows(
+    app: &mut Moonglow,
+    ui: &mut Ui,
+    filter: &Needle,
+    fold: Option<bool>,
+    late: bool,
+    view: f32,
+) {
     follow_selection(app);
     // A group the keys opened or closed (the rows shown, for the keys,
     // once the groups' lists are in hand).
     let mut outs = Outs::new();
     let folded = app.tree_fold.take();
+    // (The context menu's key: the cursor's row brought into view, its
+    // menu opened as it is drawn.)
+    if crate::palette_view::ask_menu(ui.ctx(), crate::palette_view::Keys::Tree) {
+        app.tree_cursor_moved = true;
+    }
     let cursor = app.tree_cursor;
     let cursor_moved = std::mem::take(&mut app.tree_cursor_moved);
     let mut clicked = None;
@@ -2881,7 +2922,9 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                     (app.tree_reveal.is_some_and(|(k, _)| types.contains(&k.restype)))
                         .then_some(true)
                         .or(folded.filter(|(g, _)| *g == TreeAt::Group(name)).map(|(_, open)| open))
-                        .or(fold),
+                        .or(fold)
+                        // Only the other groups missed the filter while hidden.
+                        .or((late && *name != "Areas").then_some(true)),
                 )
                 .show(ui, |ui| {
                     // (The Areas group's rows scroll by themselves.)
@@ -3194,6 +3237,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                                             let mut keys = ContentKeys {
                                                 cursor,
                                                 moved: cursor_moved,
+                                                menu: Some(crate::palette_view::Keys::Tree),
                                                 fold: folded,
                                                 clicked: None,
                                                 hovered: None,
@@ -3271,7 +3315,14 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                                 {
                                     app.actions.push(delete_asked(&app.tree_selected, k));
                                 }
-                                mg_uikit::context_menu(&r, |ui| {
+                                let at = TreeAt::Resource(k);
+                                let keyed = keys_menu(
+                                    ui,
+                                    Some(crate::palette_view::Keys::Tree),
+                                    cursor,
+                                    at,
+                                );
+                                mg_uikit::context_menu_keyed(&r, keyed, |ui| {
                                     use crate::menu::{self, MenuGroup, labels, rulings};
                                     if chosen {
                                         let keys: Vec<ResKey> =
@@ -3473,6 +3524,13 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                 if header.openness < 1.0 {
                     ui.data_mut(|d| d.remove::<WellFoot>(well_foot()));
                 }
+                if alone && header.fully_closed() {
+                    ui.add_space(4.0);
+                    if ui.button("Show Other Groups").clicked() {
+                        app.settings.set_areas_hidden(false);
+                        ui.ctx().request_repaint();
+                    }
+                }
                 // The object selected was gone to if its area is opened out;
                 // if not (or the areas are folded away), the tree stays as it
                 // is. (One whose area is being read again is gone to then.)
@@ -3518,7 +3576,13 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             if new.is_some() || group_has {
                 use crate::menu::{self, MenuGroup, rulings};
                 let areas = types.contains(&ResType::ARE);
-                mg_uikit::context_menu(&header.header_response, |ui| {
+                let keyed = keys_menu(
+                    ui,
+                    Some(crate::palette_view::Keys::Tree),
+                    cursor,
+                    TreeAt::Group(name),
+                );
+                mg_uikit::context_menu_keyed(&header.header_response, keyed, |ui| {
                     menu::menu_groups(ui, |ui, group| {
                         if group == rulings::NEW_IN_A_CONTAINER
                             && let (Some(id), Some(label)) = (new, &new_label)
@@ -4048,7 +4112,13 @@ pub(crate) fn act_on_object(
             if let Some(anchor) = objects.first().map(|o| o.0.position) {
                 let n = objects.len();
                 let what = if n == 1 { "1 object".to_string() } else { format!("{n} objects") };
-                app.object_clip = Some(crate::area_view::ObjectClip { objects, anchor });
+                match crate::area_view::ObjectClip::capture(ws, area, objects, anchor) {
+                    Ok(clip) => app.object_clip = Some(clip),
+                    Err(e) => {
+                        app.log.error(e.to_string());
+                        return;
+                    }
+                }
                 crate::widgets::mark_clipboard(ui.ctx(), &what);
                 app.log.info(format!("{what} copied: paste in an area (Ctrl+V)"));
             }

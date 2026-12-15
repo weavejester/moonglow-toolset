@@ -1450,7 +1450,7 @@ fn add_to_palette_create_waypoint_and_set() {
 #[test]
 fn update_instances_remakes_placed_sounds() {
     use mg_edit::{Command, Edit, GffPath};
-    let Some((mut h, area)) = area_harness("update-instances") else { return };
+    let Some((mut h, area)) = area_ui_harness("update-instances") else { return };
     // A custom sound blueprint (a copy of hawkcry) placed twice, then its
     // volume changed.
     let game = h.state().game.as_deref().unwrap();
@@ -2010,7 +2010,7 @@ fn prefabs_are_offered_on_the_toolbar_and_in_the_palette() {
 /// The Prefabs list by the keyboard: a click on a prefab gives the list the
 /// keys (outlined, its cursor on the row); Up, Down, Home and End move the
 /// cursor through the rows as they are drawn; Enter places the prefab, as a
-/// click does.
+/// click does; the context menu's key opens its row's menu.
 #[test]
 fn the_prefabs_list_is_moved_through_by_the_keys() {
     use mg_area::ObjectKind::Waypoint;
@@ -2068,6 +2068,28 @@ fn the_prefabs_list_is_moved_through_by_the_keys() {
     settle(&mut h);
     assert_eq!(placed(&h, "Bravo"), 2, "Enter placed it");
     assert_eq!(placed(&h, "Alpha") + placed(&h, "Charlie") + placed(&h, "Delta"), 0);
+    // The context menu's key opens the cursor's row's menu, a right
+    // click's; Escape closes it and the keys are the list's again.
+    let at = palette_row(&h, "Bravo").rect().center();
+    crate::menu_groups::right_click_at(&mut h, at);
+    let clicked = menu_items(&h, "Place");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    palette_row(&h, "Bravo").click();
+    settle(&mut h);
+    for menu in [false, true] {
+        crate::menu_groups::press_menu_key(&mut h, menu);
+        assert_eq!(menu_items(&h, "Place"), clicked, "menu key {menu}");
+        let focused = crate::menu_groups::focused_label(&h);
+        assert_eq!(focused.as_deref(), Some(clicked[0].as_str()), "its first row");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(h.query_all_by_label("Place").next().is_none(), "closed");
+        assert_eq!(cursor(&h).as_deref(), Some("Bravo"));
+    }
+    h.key_press(egui::Key::ArrowDown);
+    settle(&mut h);
+    assert_eq!(cursor(&h).as_deref(), Some("Charlie"), "the list's keys again");
 }
 
 /// The tiles palette by the keyboard: Down in its search goes to its first
@@ -3264,7 +3286,7 @@ fn palette_labels(
 /// Gallery's pictures made plain). One opened before it stays open.
 #[test]
 fn a_search_cleared_leaves_the_categories_as_they_were() {
-    let Some((mut h, _area)) = area_harness("palette-search-folds") else { return };
+    let Some((mut h, _area)) = area_ui_harness("palette-search-folds") else { return };
     {
         let p = &mut h.state_mut().palette;
         p.kind = mg_module::palette::BlueprintKind::Placeable;
@@ -3395,7 +3417,7 @@ fn a_search_s_categories_out_of_sight_keep_their_room() {
 /// was before the search.
 #[test]
 fn the_tiles_palette_s_search_cleared_leaves_its_headings_as_they_were() {
-    let Some((mut h, _area)) = area_harness("tiles-search-folds") else { return };
+    let Some((mut h, _area)) = area_ui_harness("tiles-search-folds") else { return };
     h.state_mut().palette.tiles = true;
     h.state_mut().palette.filter.clear();
     h.state_mut().settings.palette_gallery = true;

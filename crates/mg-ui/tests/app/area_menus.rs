@@ -132,8 +132,13 @@ fn the_area_menu_s_rows_are_in_the_groups_order() {
     h.state_mut().area_views.get_mut(&area).unwrap().selection.clear();
     h.run_steps(2);
     let (ground, _) = menu_on(&mut h, Vec3::new(15.0, 15.0, 0.0));
-    let steps =
-        ["Next Tile Appearance", "Previous Tile Appearance", "Rotate Tile", "Shift Height…"];
+    let steps = [
+        "Next Tile Appearance",
+        "Previous Tile Appearance",
+        "Rotate Tile",
+        "Shift Height…",
+        "Flatten Tiles…",
+    ];
     let tile = ["Show Another Tile…", "Tile Properties"];
     assert_eq!(ground, rows(&[&steps, &["Paste Ctrl+V"], &here, &tile]));
     // The ground, a waypoint selected: the tile's rows in its submenu,
@@ -192,6 +197,7 @@ fn the_tile_s_rows_are_a_submenu_with_a_selection() {
             "Previous Tile Appearance",
             "Rotate Tile",
             "Shift Height…",
+            "Flatten Tiles…",
             "Show Another Tile…",
             "Tile Properties"
         ]
@@ -326,4 +332,140 @@ fn a_read_only_area_s_menu_has_the_open_group() {
     right_click(&mut h, area, Vec3::new(15.0, 15.0, 0.0));
     let items = menu_items(&h, "Show Another Tile…");
     assert_eq!(items, ["Show Another Tile…"]);
+}
+
+/// A creature's menu at the least window size (420 by 320) is taller than
+/// the window and scrolls (ruling EM-2 A): the menu inside the window, its
+/// last row, Properties, brought in by the wheel without the camera
+/// moving under it; every row the keys choose in view, Properties among
+/// them.
+#[test]
+fn a_creature_s_menu_scrolls_at_the_least_size() {
+    let Some((mut h, area)) = placed_harness("ui-menu-creature-scrolls") else { return };
+    h.set_size(egui::vec2(420.0, 320.0));
+    settle(&mut h);
+    let window = h.ctx.content_rect();
+    let badger = Vec3::new(28.0, 10.0, 0.5);
+    assert!(window.contains(screen(&h, area, badger)), "the badger in view");
+    right_click(&mut h, area, badger);
+    settle(&mut h);
+    let properties = menu_row(&h, "Properties").expect("the creature's Properties").1;
+    assert!(!window.contains_rect(properties), "the menu taller than the window: {properties:?}");
+    let first = menu_row(&h, "Preview").expect("the creature's Preview").1;
+    assert!(window.contains_rect(first), "the menu's first row in the window: {first:?}");
+    let camera = |h: &Harness<'_, Moonglow>| format!("{:?}", h.state().area_views[&area].camera());
+    let before = camera(&h);
+    assert!(wheel_menu_to(&mut h, "Properties"), "the wheel reaches Properties");
+    assert_eq!(camera(&h), before, "the wheel over the menu leaves the camera");
+    assert!(menu_row(&h, "Preview").is_none_or(|(_, r)| !window.contains_rect(r)));
+    close(&mut h);
+    right_click(&mut h, area, badger);
+    settle(&mut h);
+    // (The pointer, left where it was right-clicked, may rest on a
+    // submenu's entry of the menu pushed up into the window: brought to
+    // the first row, as a builder's hand would be.)
+    let first = menu_row(&h, "Preview").expect("opened at its top").1;
+    assert!(window.contains_rect(first), "opened again at its top: {first:?}");
+    h.hover_at(first.center());
+    h.run_steps(2);
+    let walked = walk_menu(&mut h);
+    for want in ["Preview", "Cut", "Delete", "Properties"] {
+        assert!(walked.iter().any(|l| l.starts_with(want)), "{want} by the keys: {walked:?}");
+    }
+    close(&mut h);
+}
+
+/// The view with the keys: the context menu's key opens the menu of what
+/// is selected, the rows a right click on it gives, at it, its first row
+/// with the keyboard; Escape closes it, the selection kept.
+#[test]
+fn the_context_menu_s_key_opens_the_selection_s_menu() {
+    use crate::menu_groups::{focused_label, press_menu_key};
+    let Some((mut h, area)) = placed_harness("menu-key-area") else { return };
+    let badger = Vec3::new(28.0, 10.0, 0.5);
+    right_click(&mut h, area, badger);
+    assert_eq!(h.state().area_views[&area].selection, [(ObjectKind::Creature, 0)]);
+    let clicked = menu_items(&h, "Properties");
+    close(&mut h);
+    for menu in [false, true] {
+        // (A click on it: selected, the keys the view's.)
+        let at = screen(&h, area, badger);
+        click_pos(&h, at);
+        settle(&mut h);
+        h.hover_at(egui::pos2(5.0, 5.0));
+        press_menu_key(&mut h, menu);
+        assert_eq!(menu_items(&h, "Properties"), clicked, "menu key {menu}");
+        assert_eq!(focused_label(&h).as_deref(), Some(clicked[0].as_str()), "its first row");
+        // (At the badger's side: the menu taller than the room under it,
+        // moved up into the window.)
+        let first = h.query_all_by_label(&clicked[0]).find(in_menu).expect("its first row").rect();
+        assert!((first.left() - at.x).abs() < 8.0, "at the badger: {first:?} {at:?}");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(menu_row(&h, "Properties").is_none(), "closed");
+        assert_eq!(h.state().area_views[&area].selection, [(ObjectKind::Creature, 0)]);
+    }
+    // Nothing selected: the ground's menu, as a right click on bare
+    // ground gives (the key opens the selection's menu, never that of
+    // what lies under the view's middle).
+    h.state_mut().area_views.get_mut(&area).unwrap().selection.clear();
+    settle(&mut h);
+    right_click(&mut h, area, Vec3::new(5.0, 5.0, 0.0));
+    assert!(h.state().area_views[&area].selection.is_empty(), "bare ground");
+    let ground = rows_open(&h);
+    assert!(!ground.is_empty(), "the ground's menu");
+    close(&mut h);
+    h.state_mut().area_views.get_mut(&area).unwrap().selection.clear();
+    h.hover_at(egui::pos2(5.0, 5.0));
+    settle(&mut h);
+    press_menu_key(&mut h, true);
+    assert_eq!(rows_open(&h), ground, "nothing selected: the ground's");
+    close(&mut h);
+}
+
+/// The rows of the menu open (not the menu bar's).
+fn rows_open(h: &Harness<'_, Moonglow>) -> Vec<String> {
+    let bar = |n: &egui_kittest::Node<'_>| {
+        std::iter::successors(n.accesskit_node().parent(), |p| p.parent())
+            .any(|p| p.label().as_deref() == Some("Top Bar"))
+    };
+    let button =
+        |n: &egui_kittest::kittest::AccessKitNode<'_>| n.role() == egui::accesskit::Role::Button;
+    let mut buttons = h.query_all_by(button).filter(|n| in_menu(n) && !bar(n));
+    let row = buttons.find_map(|n| n.accesskit_node().label());
+    row.map(|r| menu_items(h, &r)).unwrap_or_default()
+}
+
+/// In Select Tiles, the context menu's key opens the menu of the first
+/// tile selected, at it: the rows a right click on that tile gives.
+#[test]
+fn the_context_menu_s_key_opens_the_selected_tile_s_menu() {
+    use crate::menu_groups::{focused_label, press_menu_key};
+    let Some((mut h, area)) = placed_harness("menu-key-tiles") else { return };
+    let ground = Vec3::new(15.0, 15.0, 0.0);
+    {
+        let view = h.state_mut().area_views.get_mut(&area).unwrap();
+        view.tile_mode = true;
+        view.selection.clear();
+        view.tile_selection = vec![(1, 1)];
+    }
+    settle(&mut h);
+    right_click(&mut h, area, ground);
+    let row = "Tile Properties";
+    let clicked = menu_items(&h, row);
+    close(&mut h);
+    h.state_mut().area_views.get_mut(&area).unwrap().tile_selection = vec![(1, 1)];
+    settle(&mut h);
+    for menu in [false, true] {
+        h.hover_at(egui::pos2(5.0, 5.0));
+        press_menu_key(&mut h, menu);
+        assert_eq!(menu_items(&h, row), clicked, "menu key {menu}");
+        assert_eq!(focused_label(&h).as_deref(), Some(clicked[0].as_str()), "its first row");
+        let first = h.query_all_by_label(&clicked[0]).find(in_menu).unwrap().rect();
+        let at = screen(&h, area, ground);
+        assert!((first.left() - at.x).abs() < 8.0, "at the tile: {first:?} {at:?}");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(h.query_all_by_label(row).all(|n| !in_menu(&n)), "closed");
+    }
 }
